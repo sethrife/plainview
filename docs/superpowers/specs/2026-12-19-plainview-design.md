@@ -17,13 +17,13 @@ Plainview is a native macOS text editor. It opens any text file as plain text. L
 | Bundles | Compiled in, behind an interface that could support external bundles later |
 | Windows | Standard macOS windows with tabs |
 | Saving | Always automatic, including files with invalid syntax |
+| Distribution | Downloadable builds on GitHub Releases |
 
 ### Assumptions to confirm
 
-These were not discussed during brainstorming:
-
 - Minimum version is macOS 26.
-- The app is built and run locally. It is not sandboxed and not prepared for the App Store.
+- The app is not sandboxed and not prepared for the App Store.
+- Releases are signed with a Developer ID certificate and notarized by Apple. This needs a paid Apple Developer account.
 
 ## Architecture
 
@@ -88,7 +88,7 @@ Saved files do not reopen at launch. They are available in File > Open Recent.
 
 ## Interface
 
-- **Window:** tabs on top, line numbers and collapse arrows on the left, status bar at the bottom.
+- **Window:** tabs on top, line numbers and collapse controls on the left, status bar at the bottom.
 - **Status bar:** validity, cursor position, file type and encoding.
 - **Errors:** underlined in the text, with a marker beside the line number. Clicking the validity status jumps to the first error.
 - **Commands:** a menu named after the current file type, and a command palette on Shift-Cmd-P.
@@ -97,7 +97,8 @@ Saved files do not reopen at launch. They are available in File > Open Recent.
 
 ### Collapsing
 
-- Bundles supply fold queries. The app computes the ranges and draws the arrows.
+- Bundles supply fold queries. The app computes the ranges and draws the controls.
+- The control beside a range's first line is a minus sign when expanded and a plus sign when collapsed. Clicking it toggles the range.
 - Only ranges spanning more than one line can collapse.
 - A collapsed range shows its first line followed by an ellipsis. The goal is to show the closing delimiter on the same line, as in `{ … }`. If the prototype shows this is impractical in TextKit 2, the closing line may stay visible on its own row.
 - Collapsing is visual only. Saving, copying and Find use the full text. Find expands a collapsed match.
@@ -133,6 +134,14 @@ Saved files do not reopen at launch. They are available in File > Open Recent.
 - Files over 10 MB open as plain text with a notice. This limit will be adjusted after measurement.
 - Files that cannot be decoded as text are refused, so autosave cannot damage them.
 
+## Releases
+
+- A release script, run locally, takes a version number, runs the tests, builds a universal app (Apple silicon and Intel), signs and notarizes it, and packages it as a DMG.
+- A separate publish step tags the version and uploads the DMG to GitHub Releases with release notes. It runs only when the user asks.
+- Versions follow semantic versioning, starting at 0.1.0.
+- The project stays in local git until the user decides to create the GitHub repository. Publishing depends on that; building the DMG does not.
+- Anyone can download releases only if the repository is public.
+
 ## Testing
 
 - **Bundles:** sample files with expected results, including broken input. Checks that formatting never changes data and that formatting twice gives the same result as once.
@@ -145,7 +154,8 @@ Saved files do not reopen at launch. They are available in File > Open Recent.
 2. Plain text editor with autosave, drafts and tabs.
 3. Bundle interface and JSON bundle.
 4. YAML bundle.
+5. Release script and first GitHub release.
 
 ## Not in v1
 
-External plugins, folder sidebar, structure outline, alternate views such as Markdown preview, autocomplete, format on save, iCloud sync.
+External plugins, folder sidebar, structure outline, alternate views such as Markdown preview, autocomplete, format on save, iCloud sync, automatic updates.
