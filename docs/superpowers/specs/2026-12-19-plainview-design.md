@@ -91,7 +91,7 @@ Saved files do not reopen at launch. They are available in File > Open Recent.
 - **Status bar:** validity, cursor position, file type and encoding.
 - **Errors:** underlined in the text, with a marker beside the line number. Clicking the validity status jumps to the first error.
 - **Commands:** a menu named after the current file type, and a command palette on Shift-Cmd-P.
-- **Format:** runs only on request, from a menu item and shortcut.
+- **Format:** runs only on request, from a menu item and Shift-Cmd-F.
 - **Settings:** font, tab width, line wrapping, appearance (light, dark, system), bundles on or off.
 
 ### Collapsing
@@ -111,7 +111,8 @@ Saved files do not reopen at launch. They are available in File > Open Recent.
 - **Collapse:** objects and arrays.
 - **Format:** re-indents, keeping key order and exact number text. Duplicate keys are kept.
 - **Validate:** syntax errors; warnings for duplicate keys. Comments are syntax errors.
-- **Commands:** Minify, Sort Keys, Convert to YAML.
+- **Commands:** Minify, Sort Keys, Convert to YAML. Sort Keys also formats the document. Convert to YAML refuses duplicate keys.
+- Nesting deeper than 500 levels is reported as an error.
 
 ### YAML (`.yaml`, `.yml`)
 
@@ -139,6 +140,7 @@ Saved files do not reopen at launch. They are available in File > Open Recent.
 - Signing has two modes. Without a Developer ID certificate, the script signs ad hoc, and the release notes explain how to allow the app in System Settings > Privacy & Security. With a certificate configured, it signs with Developer ID and notarizes the app and DMG.
 - There is no Apple Developer account yet. Early releases use ad hoc signing. Getting an account is recommended before sharing Plainview widely, and needs no code changes.
 - A separate publish step tags the version and uploads the DMG to GitHub Releases with release notes. It runs only when the user asks.
+- Each release includes the license notices of the Tree-sitter packages it contains.
 - Versions follow semantic versioning, starting at 0.1.0.
 - The project stays in local git until the user decides to create the GitHub repository. Publishing depends on that; building the DMG does not.
 - Anyone can download releases only if the repository is public.
