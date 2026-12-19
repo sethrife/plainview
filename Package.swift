@@ -6,6 +6,8 @@ let package = Package(
     platforms: [.macOS(.v26)],
     targets: [
         .target(name: "PlainviewKit"),
+        .target(name: "PlainviewEditor", dependencies: ["PlainviewKit"]),
         .testTarget(name: "PlainviewKitTests", dependencies: ["PlainviewKit"]),
+        .testTarget(name: "PlainviewEditorTests", dependencies: ["PlainviewEditor", "PlainviewKit"]),
     ]
 )
