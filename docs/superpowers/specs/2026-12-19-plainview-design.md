@@ -12,7 +12,7 @@ Plainview is a native macOS text editor. It opens any text file as plain text. L
 | Topic | Decision |
 |---|---|
 | Platform | Native macOS, Swift, AppKit with SwiftUI where it fits |
-| Text view | `NSTextView` on TextKit 2 |
+| Text view | `NSTextView` on TextKit 2; TextKit 1 for files over 5 MB |
 | Parsing | Tree-sitter, for highlighting and collapsing |
 | Bundles | Compiled in, behind an interface that could support external bundles later |
 | Windows | Standard macOS windows with tabs |
@@ -130,7 +130,7 @@ Saved files do not reopen at launch. They are available in File > Open Recent.
 ## Reliability
 
 - Parsing, validation, formatting and commands run off the main thread. Results for outdated text are discarded.
-- Files over 10 MB open as plain text with a notice. This limit will be adjusted after measurement.
+- Files over 5 MB open as plain text with a notice, without highlighting, collapsing, formatting, validation or commands. They use a text view on TextKit 1, because typing in TextKit 2 became very slow somewhere between 6 and 8 MB in early measurements. The limit may be adjusted after more measurement.
 - Files that cannot be decoded as text are refused, so autosave cannot damage them.
 
 ## Releases
