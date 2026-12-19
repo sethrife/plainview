@@ -1,21 +1,21 @@
 # Collapsing prototype: results
 
 Date: 2026-12-19
-Decision: pending the on-screen checks below
+Decision: **Go.** The user tried the prototype with the small sample and a 5 MB file and reported that everything felt smooth.
 
 ## Checklist
 
 | # | Check | Automated | On screen |
 |---|---|---|---|
-| 1 | − collapses, + expands, no leftover drawing | Toggle and click pass | Pending |
-| 2 | Selecting across a collapsed line and copying gives the full text | Copy and selection pass | Pending (mouse drag) |
-| 3 | Find expands a collapsed match | Passes for selecting a hidden match | Pending (real Find bar) |
+| 1 | − collapses, + expands, no leftover drawing | Toggle and click pass | Passed |
+| 2 | Selecting across a collapsed line and copying gives the full text | Copy and selection pass | Passed |
+| 3 | Find expands a collapsed match | Passes for selecting a hidden match | Passed |
 | 4 | Arrow, Option-arrow and Shift-arrow | Pass | Not needed |
 | 5 | Edits beside a collapsed line never lose hidden text; Undo restores | Pass | Not needed |
 | 6 | Line numbers stay aligned when lines wrap | Pass | Not needed |
 | 7 | Dark mode is readable | Picture checked | Not needed |
-| 8 | Scrolling a 5 MB file is smooth | Cannot be automated here | Pending |
-| 9 | Input methods and emoji above a collapsed line | Pass, simulated | Optional |
+| 8 | Scrolling a 5 MB file is smooth | Cannot be automated here | Passed |
+| 9 | Input methods and emoji above a collapsed line | Pass, simulated | Not tried |
 
 ## Flaws found and fixed
 
