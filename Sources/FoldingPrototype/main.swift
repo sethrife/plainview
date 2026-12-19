@@ -78,6 +78,16 @@ func largeSample(megabytes: Int) -> String {
         _ = editor.gutter.visibleLines()
     }
     print("  open:              \(clock.measure { editor = EditorView(text: text, parse: BracketScanner.ranges); window = makeWindow(editor); show() })")
+    let plain = EditorView(text: text)
+    let plainWindow = makeWindow(plain)
+    plainWindow.layoutIfNeeded()
+    for attempt in 1...3 {
+        let time = clock.measure {
+            plain.textView.insertText(" ", replacementRange: NSRange(location: attempt, length: 0))
+            plain.textView.textLayoutManager?.textViewportLayoutController.layoutViewport()
+        }
+        print("  type, plain #\(attempt):    \(time)")
+    }
     print("  collapse one item: \(clock.measure { editor.controller.toggle(line: 1); show() })")
     print("  expand one item:   \(clock.measure { editor.controller.toggle(line: 1); show() })")
     print("  type one letter:   \(clock.measure { editor.textView.insertText(" ", replacementRange: NSRange(location: 1, length: 0)); show() })")

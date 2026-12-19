@@ -11,11 +11,11 @@ public final class FoldingController: NSObject {
 
     /// The text as of the last parse.
     private var parsedText = ""
-    private let parse: (String) -> [FoldRange]
+    private let parse: ((String) -> [FoldRange])?
     private let layoutManager: NSTextLayoutManager
     private let contentStorage: NSTextContentStorage
 
-    public init(textView: NSTextView, parse: @escaping (String) -> [FoldRange]) {
+    public init(textView: NSTextView, parse: ((String) -> [FoldRange])? = nil) {
         guard let layoutManager = textView.textLayoutManager,
               let contentStorage = textView.textContentStorage else {
             preconditionFailure("FoldingController needs a TextKit 2 text view")
@@ -29,6 +29,7 @@ public final class FoldingController: NSObject {
         layoutManager.delegate = self
         textView.delegate = self
         textView.textStorage?.delegate = self
+        lines = LineIndex(textView.string)
         reparse()
     }
 
@@ -49,9 +50,9 @@ public final class FoldingController: NSObject {
     }
 
     private func reparse() {
+        guard let parse else { return }
         let text = textView.string
         parsedText = text
-        lines = LineIndex(text)
         state.setFolds(Fold.resolve(parse(text), in: text, lines: lines))
     }
 
@@ -143,6 +144,11 @@ extension FoldingController: @MainActor NSTextStorageDelegate {
         changeInLength delta: Int
     ) {
         guard editedMask.contains(.editedCharacters) else { return }
+        lines.update(text: textStorage.string as NSString, editedRange: editedRange, delta: delta)
+        guard parse != nil else {
+            onChange?()
+            return
+        }
         let hadHidden = !state.hiddenRanges.isEmpty
         let exact = TextEdit.exactRange(
             old: parsedText as NSString, new: textStorage.string as NSString, editedRange: editedRange, delta: delta)
