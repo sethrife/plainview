@@ -1,0 +1,179 @@
+import AppKit
+import PlainviewKit
+
+/// One open file or draft. Saves itself about a second after typing stops.
+public final class Document: NSDocument {
+    public enum Problem: Equatable {
+        case saveFailed(String)
+        case changedOnDisk
+    }
+
+    static let saveDelay: Duration = .seconds(1)
+
+    /// Text read from disk, or the text view's text once a window exists.
+    public var text: String {
+        get { textSource?() ?? loadedText }
+        set { loadedText = newValue }
+    }
+    private var loadedText = ""
+    var textSource: (() -> String)?
+    public private(set) var format = TextFormat.standard
+    public private(set) var problem: Problem? { didSet { onStateChange?() } }
+    var onReload: (() -> Void)?
+    var onStateChange: (() -> Void)?
+
+    private var drafts: DraftStore { (NSDocumentController.shared as? DocumentController)?.drafts ?? .standard }
+    private var pendingSave: Task<Void, Never>?
+
+    public override class var autosavesInPlace: Bool { true }
+    public override class func canConcurrentlyReadDocuments(ofType typeName: String) -> Bool { false }
+
+    public var isPlainviewDraft: Bool { drafts.contains(fileURL) }
+
+    public override var displayName: String! {
+        get { isPlainviewDraft ? DraftStore.name(for: text.prefix(4096)) : super.displayName }
+        set { super.displayName = newValue }
+    }
+
+    /// The text as last read from disk.
+    var reloadedText: String { loadedText }
+
+    public override func makeWindowControllers() {
+        addWindowController(DocumentWindowController(document: self))
+    }
+
+    // MARK: Reading and writing
+
+    public override nonisolated func read(from data: Data, ofType typeName: String) throws {
+        let (text, format) = try TextFile.decode(data)
+        MainActor.assumeIsolated {
+            self.loadedText = text
+            self.format = format
+            self.onReload?()
+        }
+    }
+
+    public override func data(ofType typeName: String) throws -> Data {
+        try TextFile.encode(text, as: format)
+    }
+
+    /// Called by the window after every edit.
+    func textDidChange() {
+        pendingSave?.cancel()
+        pendingSave = Task { [weak self] in
+            try? await Task.sleep(for: Self.saveDelay)
+            guard !Task.isCancelled else { return }
+            self?.saveNow()
+        }
+        onStateChange?()
+    }
+
+    /// Saves pending edits without showing any alert. Failures appear in `problem`.
+    public func saveNow(completion: (() -> Void)? = nil) {
+        pendingSave?.cancel()
+        guard hasUnautosavedChanges, fileURL != nil else { completion?(); return }
+        if problem == .changedOnDisk || hasChangedOnDisk {
+            problem = .changedOnDisk
+            completion?()
+            return
+        }
+        autosave(withImplicitCancellability: false) { _ in completion?() }
+    }
+
+    public override func save(
+        to url: URL, ofType typeName: String, for operation: NSDocument.SaveOperationType,
+        completionHandler: @escaping ((any Error)?) -> Void
+    ) {
+        let draft = isPlainviewDraft ? fileURL : nil
+        super.save(to: url, ofType: typeName, for: operation) { error in
+            if let error {
+                self.problem = .saveFailed(error.localizedDescription)
+            } else {
+                self.problem = nil
+                // The text now lives where the user chose, so the draft is no longer needed.
+                if operation == .saveAsOperation, let draft, draft != url { try? FileManager.default.removeItem(at: draft) }
+            }
+            completionHandler(error)
+        }
+    }
+
+    func retrySave() {
+        updateChangeCount(.changeDone)
+        saveNow()
+    }
+
+    public func convertToUTF8() {
+        format.encoding = .utf8
+        format.byteOrderMark = []
+        updateChangeCount(.changeDone)
+        problem = nil
+        saveNow()
+    }
+
+    // MARK: Changes made by other programs
+
+    private var diskDate: Date? {
+        guard var url = fileURL else { return nil }
+        url.removeAllCachedResourceValues()
+        return try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+    }
+
+    private var hasChangedOnDisk: Bool {
+        guard let diskDate, let known = fileModificationDate else { return false }
+        return diskDate != known
+    }
+
+    public override nonisolated func presentedItemDidChange() {
+        DispatchQueue.main.async { self.checkDisk() }
+    }
+
+    func checkDisk() {
+        guard hasChangedOnDisk, let url = fileURL else { return }
+        if hasUnautosavedChanges {
+            problem = .changedOnDisk
+        } else {
+            do { try revert(toContentsOf: url, ofType: fileType ?? "public.data") }
+            catch { problem = .changedOnDisk }
+        }
+    }
+
+    public func keepMine() {
+        fileModificationDate = diskDate
+        problem = nil
+        updateChangeCount(.changeDone)
+        saveNow()
+    }
+
+    public func useDiskVersion() {
+        guard let url = fileURL else { return }
+        do {
+            try revert(toContentsOf: url, ofType: fileType ?? "public.data")
+            problem = nil
+        } catch { problem = .saveFailed(error.localizedDescription) }
+    }
+
+    // MARK: Closing and drafts
+
+    public override func close() {
+        pendingSave?.cancel()
+        let emptyDraft = isPlainviewDraft && text.isEmpty ? fileURL : nil
+        super.close()
+        if let emptyDraft { try? FileManager.default.removeItem(at: emptyDraft) }
+    }
+
+    @IBAction public override func save(_ sender: Any?) {
+        if isPlainviewDraft { saveAs(sender) } else { saveNow() }
+    }
+
+    public override func prepareSavePanel(_ savePanel: NSSavePanel) -> Bool {
+        savePanel.allowedContentTypes = []
+        savePanel.allowsOtherFileTypes = true
+        savePanel.isExtensionHidden = false
+        if isPlainviewDraft {
+            let name = displayName.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+            savePanel.nameFieldStringValue = name + ".txt"
+            savePanel.directoryURL = .documentsDirectory
+        }
+        return true
+    }
+}
