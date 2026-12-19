@@ -22,3 +22,22 @@ import PlainviewKit
 @Test func lineIndexCountsUTF16() {
     #expect(LineIndex("😀\nx").starts == [0, 3])
 }
+
+@Test func incrementalUpdatesMatchAFreshIndex() {
+    var random = SystemRandomNumberGenerator()
+    let pieces = ["a", "\n", "\r", "\r\n", "\u{2028}", "xyz", ""]
+    func sample(_ count: Int) -> String { (0..<count).map { _ in pieces.randomElement(using: &random)! }.joined() }
+    for _ in 0..<3000 {
+        let text = NSMutableString(string: sample(8))
+        var index = LineIndex(text as String)
+        for _ in 0..<4 {
+            let start = Int.random(in: 0...text.length, using: &random)
+            let removed = Int.random(in: 0...(text.length - start), using: &random)
+            let inserted = sample(Int.random(in: 0...3, using: &random))
+            text.replaceCharacters(in: NSRange(location: start, length: removed), with: inserted)
+            let count = (inserted as NSString).length
+            index.update(text: text, editedRange: NSRange(location: start, length: count), delta: count - removed)
+            #expect(index == LineIndex(text as String))
+        }
+    }
+}
