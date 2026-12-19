@@ -79,7 +79,7 @@ Invalid JSON or YAML is saved like any other text. A program watching the file m
 - Closing a draft's tab keeps the draft and asks nothing. Empty drafts are discarded on close.
 - At launch, every draft opens as a tab, including drafts whose tabs were closed earlier. With no drafts, one empty tab opens. If the app is launched by opening a file, that file is the selected tab.
 - File > Drafts lists all drafts and reopens closed ones.
-- Delete Draft is in the File menu and the tab's right-click menu. It moves the draft to the Trash, and Undo restores it.
+- Delete Draft is in the File menu. It moves the draft to the Trash. File > Restore Deleted Draft brings back the last one, so it does not mix with text undo in other tabs.
 - Cmd-S on a draft asks for a location. The file is written there first, then the draft is removed. The tab continues with the new file.
 - Cmd-S on an existing file saves immediately.
 
@@ -130,7 +130,7 @@ Saved files do not reopen at launch. They are available in File > Open Recent.
 ## Reliability
 
 - Parsing, validation, formatting and commands run off the main thread. Results for outdated text are discarded.
-- Files over 5 MB open as plain text with a notice, without highlighting, collapsing, formatting, validation or commands. They use a text view on TextKit 1, because typing in TextKit 2 became very slow somewhere between 6 and 8 MB in early measurements. The limit may be adjusted after more measurement.
+- Files over 5 MB open as plain text with a notice, without highlighting, collapsing, formatting, validation or commands. They also have no line numbers or cursor position. They use a text view on TextKit 1, because typing in TextKit 2 became very slow somewhere between 6 and 8 MB in early measurements. The limit may be adjusted after more measurement.
 - Files that cannot be decoded as text are refused, so autosave cannot damage them.
 
 ## Releases
