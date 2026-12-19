@@ -1,7 +1,7 @@
 # Plain text editor: results
 
 Date: 2026-12-19
-Decision: pending the user's hands-on checks
+Decision: **Go.** After trying the fixed app, the user reported that it looks good.
 
 ## Checked by driving the real app code
 
@@ -24,6 +24,8 @@ A temporary driver started the app with its own drafts folder, typed, and then a
 
 The code in the plan predates these fixes. The repository is the current version.
 
-## Still to check by hand
+## Hands-on checks
+
+The user gave an overall go and did not report on each of these separately:
 
 The save panel, Browse All Versions, Finder's Open With, settings, refusing an image, and the feel of a file over 5 MB.
