@@ -32,7 +32,7 @@ public final class GutterView: NSRulerView {
         var result: [(line: Int, y: CGFloat, height: CGFloat)] = []
         let first = layout.textLayoutFragment(for: CGPoint(x: 0, y: max(0, visible.minY - textView.textContainerOrigin.y)))
         layout.enumerateTextLayoutFragments(
-            from: first?.rangeInElement.location ?? layout.documentRange.location, options: [.ensuresLayout]
+            from: first?.rangeInElement.location ?? layout.documentRange.location, options: [.ensuresLayout, .ensuresExtraLineFragment]
         ) { fragment in
             let frame = fragment.layoutFragmentFrame
             let top = frame.minY + textView.textContainerOrigin.y
@@ -41,7 +41,17 @@ public final class GutterView: NSRulerView {
             let height = fragment.textLineFragments.first?.typographicBounds.height ?? frame.height
             let y = self.convert(CGPoint(x: 0, y: top), from: textView).y
             result.append((self.controller.lines.line(at: offset), y, height))
+            // The empty line after a final line break belongs to the last fragment.
+            if let extra = fragment.textLineFragments.last, fragment.textLineFragments.count > 1,
+               extra.characterRange.length == 0 {
+                result.append((self.controller.lines.count - 1, y + extra.typographicBounds.minY,
+                               extra.typographicBounds.height))
+            }
             return true
+        }
+        if result.isEmpty, controller.lines.length == 0 {
+            let y = convert(textView.textContainerOrigin, from: textView).y
+            result.append((0, y, font.boundingRectForFont.height))
         }
         return result
     }

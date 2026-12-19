@@ -158,6 +158,16 @@ private let sample = """
         #expect(rows[1].y - rows[0].y > rows[0].height * 3)
     }
 
+    @Test(arguments: [("", [1]), ("a", [1]), ("a\n", [1, 2]), ("a\n\n", [1, 2, 3]), ("\n", [1, 2])])
+    func gutterNumbersTheEmptyLastLine(text: String, expected: [Int]) {
+        let editor = EditorView(text: text)
+        window.contentView = editor.scrollView
+        window.layoutIfNeeded()
+        let rows = editor.gutter.visibleLines()
+        #expect(rows.map { $0.line + 1 } == expected)
+        #expect(zip(rows, rows.dropFirst()).allSatisfy { $0.y < $1.y })
+    }
+
     @Test func clickingTheControlToggles() throws {
         let gutter = editor.gutter
         func click() throws {
