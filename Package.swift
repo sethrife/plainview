@@ -8,6 +8,7 @@ let package = Package(
         .target(name: "PlainviewKit"),
         .target(name: "PlainviewEditor", dependencies: ["PlainviewKit"]),
         .target(name: "PlainviewApp", dependencies: ["PlainviewEditor", "PlainviewKit"]),
+        .executableTarget(name: "Plainview", dependencies: ["PlainviewApp"]),
         .executableTarget(name: "FoldingPrototype", dependencies: ["PlainviewEditor"]),
         .testTarget(name: "PlainviewKitTests", dependencies: ["PlainviewKit"]),
         .testTarget(name: "PlainviewEditorTests", dependencies: ["PlainviewEditor", "PlainviewKit"]),
