@@ -1,0 +1,89 @@
+import Foundation
+
+/// Tracks which folds are collapsed. Never changes the text.
+public struct FoldState: Sendable {
+    public private(set) var folds: [Fold] = []
+    private var collapsed: Set<Int> = []
+    /// Hidden ranges, sorted and merged.
+    public private(set) var hiddenRanges: [NSRange] = []
+
+    public init() {}
+
+    public func fold(atLine line: Int) -> Fold? {
+        var low = 0
+        var high = folds.count
+        while low < high {
+            let middle = (low + high) / 2
+            if folds[middle].headerLine < line { low = middle + 1 } else { high = middle }
+        }
+        return low < folds.count && folds[low].headerLine == line ? folds[low] : nil
+    }
+
+    public func isCollapsed(_ fold: Fold) -> Bool { collapsed.contains(fold.id) }
+
+    public mutating func toggle(_ fold: Fold) {
+        if collapsed.remove(fold.id) == nil { collapsed.insert(fold.id) }
+        rebuild()
+    }
+
+    /// Replaces the folds, dropping collapsed entries that no longer exist.
+    public mutating func setFolds(_ newFolds: [Fold]) {
+        folds = newFolds
+        collapsed.formIntersection(newFolds.map(\.id))
+        rebuild()
+    }
+
+    /// Moves collapsed folds to follow an edit. Folds whose hidden text was edited expand.
+    /// `editedRange` is in the new text; `delta` is the change in length.
+    /// Call `setFolds` with freshly parsed folds straight afterwards.
+    public mutating func applyEdit(editedRange: NSRange, delta: Int) {
+        let oldEnd = editedRange.location + editedRange.length - delta
+        var moved: Set<Int> = []
+        for fold in folds where collapsed.contains(fold.id) {
+            let hidden = fold.hiddenRange
+            let touchesHidden = editedRange.location < NSMaxRange(hidden) && oldEnd > hidden.location
+                || editedRange.location >= hidden.location && editedRange.location < NSMaxRange(hidden)
+            if touchesHidden { continue }
+            moved.insert(oldEnd <= fold.id ? fold.id + delta : fold.id)
+        }
+        collapsed = moved
+    }
+
+    /// Expands every fold hiding any part of `range`. Returns whether anything changed.
+    public mutating func reveal(_ range: NSRange) -> Bool {
+        let before = collapsed.count
+        for fold in folds where collapsed.contains(fold.id) {
+            let hidden = fold.hiddenRange
+            if range.location < NSMaxRange(hidden) && max(NSMaxRange(range), range.location + 1) > hidden.location {
+                collapsed.remove(fold.id)
+            }
+        }
+        guard collapsed.count != before else { return false }
+        rebuild()
+        return true
+    }
+
+    /// The hidden range containing `offset`, if any.
+    public func hiddenRange(containing offset: Int) -> NSRange? {
+        var low = 0
+        var high = hiddenRanges.count
+        while low < high {
+            let middle = (low + high) / 2
+            if NSMaxRange(hiddenRanges[middle]) <= offset { low = middle + 1 } else { high = middle }
+        }
+        guard low < hiddenRanges.count, hiddenRanges[low].location <= offset else { return nil }
+        return hiddenRanges[low]
+    }
+
+    private mutating func rebuild() {
+        var merged: [NSRange] = []
+        for fold in folds where collapsed.contains(fold.id) {
+            if let last = merged.last, fold.hiddenRange.location <= NSMaxRange(last) {
+                merged[merged.count - 1] = NSUnionRange(last, fold.hiddenRange)
+            } else {
+                merged.append(fold.hiddenRange)
+            }
+        }
+        hiddenRanges = merged
+    }
+}
