@@ -9,6 +9,8 @@ public final class FoldingController: NSObject {
     public private(set) var lines = LineIndex("")
     public var onChange: (() -> Void)?
 
+    /// The text as of the last parse.
+    private var parsedText = ""
     private let parse: (String) -> [FoldRange]
     private let layoutManager: NSTextLayoutManager
     private let contentStorage: NSTextContentStorage
@@ -48,6 +50,7 @@ public final class FoldingController: NSObject {
 
     private func reparse() {
         let text = textView.string
+        parsedText = text
         lines = LineIndex(text)
         state.setFolds(Fold.resolve(parse(text), in: text, lines: lines))
     }
@@ -58,6 +61,22 @@ public final class FoldingController: NSObject {
         let caretInside = selection.location >= hidden.location && selection.location < NSMaxRange(hidden)
         guard caretInside || NSIntersectionRange(selection, hidden).length > 0 else { return }
         textView.setSelectedRange(NSRange(location: endOfHeader(before: hidden), length: 0))
+    }
+
+    /// When one end of the selection moves into collapsed text, carries it across to the far side.
+    /// Returns nil when neither end stayed put, or the moving end is in visible text.
+    private func extending(_ old: NSRange, to new: NSRange) -> NSRange? {
+        let start = new.location
+        let end = NSMaxRange(new)
+        if start == old.location, let hidden = state.hiddenRange(containing: end) {
+            let target = end > NSMaxRange(old) ? NSMaxRange(hidden) : max(start, endOfHeader(before: hidden))
+            return NSRange(location: start, length: target - start)
+        }
+        if end == NSMaxRange(old), let hidden = state.hiddenRange(containing: start) {
+            let target = start < old.location ? endOfHeader(before: hidden) : min(end, NSMaxRange(hidden))
+            return NSRange(location: target, length: end - target)
+        }
+        return nil
     }
 
     /// The caret position at the end of the visible line before a hidden range.
@@ -125,7 +144,9 @@ extension FoldingController: @MainActor NSTextStorageDelegate {
     ) {
         guard editedMask.contains(.editedCharacters) else { return }
         let hadHidden = !state.hiddenRanges.isEmpty
-        state.applyEdit(editedRange: editedRange, delta: delta)
+        let exact = TextEdit.exactRange(
+            old: parsedText as NSString, new: textStorage.string as NSString, editedRange: editedRange, delta: delta)
+        state.applyEdit(editedRange: exact, delta: delta)
         reparse()
         if hadHidden {
             // Editing can expand or move folds; refresh once this edit has finished.
@@ -145,8 +166,12 @@ extension FoldingController: NSTextViewDelegate {
         willChangeSelectionFromCharacterRanges oldRanges: [NSValue],
         toCharacterRanges newRanges: [NSValue]
     ) -> [NSValue] {
-        guard newRanges.count == 1, let new = newRanges.first?.rangeValue,
-              let hidden = state.hiddenRange(containing: new.location) else { return newRanges }
+        guard newRanges.count == 1, let new = newRanges.first?.rangeValue else { return newRanges }
+        if new.length > 0, let old = oldRanges.first?.rangeValue,
+           let extended = extending(old, to: new) {
+            return [NSValue(range: extended)]
+        }
+        guard let hidden = state.hiddenRange(containing: new.location) else { return newRanges }
         if new.length > 0 {
             // Find selects its match: show it.
             if NSMaxRange(new) <= NSMaxRange(hidden) { reveal(new) }

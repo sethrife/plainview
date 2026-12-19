@@ -86,10 +86,10 @@ func largeSample(megabytes: Int) -> String {
 }
 
 /// Writes a picture of the sample with "window" collapsed.
-@MainActor func snapshot(to path: String) throws {
+@MainActor func snapshot(to path: String, dark: Bool) throws {
     let editor = EditorView(text: sample, parse: BracketScanner.ranges)
     let window = makeWindow(editor)
-    window.appearance = NSAppearance(named: .aqua)
+    window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
     editor.controller.toggle(line: 2)
     window.layoutIfNeeded()
     let view = editor.scrollView
@@ -103,8 +103,8 @@ if arguments.count == 3, arguments[1] == "--measure", let megabytes = Int(argume
     measure(megabytes: megabytes)
     exit(0)
 }
-if arguments.count == 3, arguments[1] == "--snapshot" {
-    try snapshot(to: arguments[2])
+if arguments.count >= 3, arguments[1] == "--snapshot" {
+    try snapshot(to: arguments[2], dark: arguments.last == "--dark")
     exit(0)
 }
 

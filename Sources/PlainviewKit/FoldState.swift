@@ -33,7 +33,7 @@ public struct FoldState: Sendable {
         rebuild()
     }
 
-    /// Moves collapsed folds to follow an edit. Folds whose hidden text was edited expand.
+    /// Moves collapsed folds to follow an edit. Folds whose hidden text was edited, or joined to the header line, expand.
     /// `editedRange` is in the new text; `delta` is the change in length.
     /// Call `setFolds` with freshly parsed folds straight afterwards.
     public mutating func applyEdit(editedRange: NSRange, delta: Int) {
@@ -41,9 +41,8 @@ public struct FoldState: Sendable {
         var moved: Set<Int> = []
         for fold in folds where collapsed.contains(fold.id) {
             let hidden = fold.hiddenRange
-            let touchesHidden = editedRange.location < NSMaxRange(hidden) && oldEnd > hidden.location
-                || editedRange.location >= hidden.location && editedRange.location < NSMaxRange(hidden)
-            if touchesHidden { continue }
+            // `>=` also catches deleting the line break just before the hidden text.
+            if editedRange.location < NSMaxRange(hidden) && oldEnd >= hidden.location { continue }
             moved.insert(oldEnd <= fold.id ? fold.id + delta : fold.id)
         }
         collapsed = moved
