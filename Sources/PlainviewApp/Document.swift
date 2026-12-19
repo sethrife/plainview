@@ -25,6 +25,25 @@ public final class Document: NSDocument {
     private var drafts: DraftStore { (NSDocumentController.shared as? DocumentController)?.drafts ?? .standard }
     private var pendingSave: Task<Void, Never>?
 
+    // AppKit notices edits through the undo manager, which is late (the end of the event) and can miss
+    // edits after a reload. Counting edits here means no edit is ever mistaken for saved.
+    private var editCount = 0
+    private var writtenEditCount = 0
+    private var savedEditCount = 0
+
+    public override var hasUnautosavedChanges: Bool { editCount != savedEditCount }
+    public override var isDocumentEdited: Bool { hasUnautosavedChanges }
+
+    /// Counts the edit at once, so quitting right away still saves it. Telling AppKit redraws the title bar,
+    /// which must wait: laying out a text view in the middle of an edit crashes.
+    private func markEdited() {
+        editCount += 1
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.hasUnautosavedChanges else { return }
+            self.updateChangeCount(.changeDone)
+        }
+    }
+
     public override class var autosavesInPlace: Bool { true }
     public override class func canConcurrentlyReadDocuments(ofType typeName: String) -> Bool { false }
 
@@ -49,23 +68,25 @@ public final class Document: NSDocument {
         MainActor.assumeIsolated {
             self.loadedText = text
             self.format = format
+            self.savedEditCount = self.editCount
             self.onReload?()
         }
     }
 
     public override func data(ofType typeName: String) throws -> Data {
-        try TextFile.encode(text, as: format)
+        writtenEditCount = editCount
+        return try TextFile.encode(text, as: format)
     }
 
-    /// Called by the window after every edit.
+    /// Called by the window after every change to the text, including undo.
     func textDidChange() {
+        markEdited()
         pendingSave?.cancel()
         pendingSave = Task { [weak self] in
             try? await Task.sleep(for: Self.saveDelay)
             guard !Task.isCancelled else { return }
             self?.saveNow()
         }
-        onStateChange?()
     }
 
     /// Saves pending edits without showing any alert. Failures appear in `problem`.
@@ -90,6 +111,7 @@ public final class Document: NSDocument {
                 self.problem = .saveFailed(error.localizedDescription)
             } else {
                 self.problem = nil
+                self.savedEditCount = self.writtenEditCount
                 // The text now lives where the user chose, so the draft is no longer needed.
                 if operation == .saveAsOperation, let draft, draft != url { try? FileManager.default.removeItem(at: draft) }
             }
@@ -98,14 +120,14 @@ public final class Document: NSDocument {
     }
 
     func retrySave() {
-        updateChangeCount(.changeDone)
+        markEdited()
         saveNow()
     }
 
     public func convertToUTF8() {
         format.encoding = .utf8
         format.byteOrderMark = []
-        updateChangeCount(.changeDone)
+        markEdited()
         problem = nil
         saveNow()
     }
@@ -140,7 +162,7 @@ public final class Document: NSDocument {
     public func keepMine() {
         fileModificationDate = diskDate
         problem = nil
-        updateChangeCount(.changeDone)
+        markEdited()
         saveNow()
     }
 

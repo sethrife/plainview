@@ -14,6 +14,7 @@ public final class DocumentWindowController: NSWindowController {
     private let source: Document
     private let settings: AppSettings
     private let stack = NSStackView()
+    private var isReloading = false
     private let banner: NSView
     let statusBar: NSView
 
@@ -71,7 +72,9 @@ public final class DocumentWindowController: NSWindowController {
         let textView = surface.textView
         source.textSource = { [unowned textView] in textView.string }
         let center = NotificationCenter.default
-        center.addObserver(self, selector: #selector(textChanged), name: NSText.didChangeNotification, object: textView)
+        // The storage reports every change. The text view's own notification can miss undo.
+        center.addObserver(self, selector: #selector(storageChanged(_:)),
+                           name: NSTextStorage.didProcessEditingNotification, object: textView.textStorage)
         center.addObserver(self, selector: #selector(selectionChanged),
                            name: NSTextView.didChangeSelectionNotification, object: textView)
         surface.scrollView.setContentHuggingPriority(.defaultLow, for: .vertical)
@@ -84,12 +87,15 @@ public final class DocumentWindowController: NSWindowController {
 
     /// Replaces the text after the file was reloaded, keeping the caret where possible.
     private func reload() {
+        isReloading = true
+        defer { isReloading = false }
         let text = source.reloadedText
         let caret = min(surface.textView.selectedRange().location, text.utf16.count)
         if (surface is LargeTextView) == (text.utf16.count > Self.largeFileLimit) {
             surface.textView.string = text
         } else {
             NotificationCenter.default.removeObserver(self, name: nil, object: surface.textView)
+            NotificationCenter.default.removeObserver(self, name: nil, object: surface.textView.textStorage)
             let index = stack.arrangedSubviews.firstIndex(of: surface.scrollView) ?? 1
             surface.scrollView.removeFromSuperview()
             surface = Self.makeSurface(text: text)
@@ -102,9 +108,16 @@ public final class DocumentWindowController: NSWindowController {
         refreshStatus()
     }
 
-    @objc private func textChanged() {
+    @objc private func storageChanged(_ notification: Notification) {
+        guard !isReloading, let storage = notification.object as? NSTextStorage,
+              storage.editedMask.contains(.editedCharacters) else { return }
         source.textDidChange()
-        if source.isPlainviewDraft { synchronizeWindowTitleWithDocumentName() }
+        // The text view is still in the middle of this edit, so the interface updates afterwards.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.refreshStatus()
+            if self.source.isPlainviewDraft { self.synchronizeWindowTitleWithDocumentName() }
+        }
     }
 
     @objc private func selectionChanged() { refreshPosition() }

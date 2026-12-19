@@ -71,6 +71,36 @@ extension AppTests {
             #expect(!document.hasUnautosavedChanges)
         }
 
+        @Test func typingIsMarkedAtOnce() throws {
+            let (document, window, _) = try open("a")
+            window.surface.textView.insertText("b", replacementRange: NSRange(location: 1, length: 0))
+            #expect(document.hasUnautosavedChanges)
+        }
+
+        @Test func typingAfterAReloadIsSaved() async throws {
+            let (document, window, url) = try open("a")
+            try await Task.sleep(for: .milliseconds(50))
+            try Data("outside".utf8).write(to: url)
+            document.checkDisk()
+            window.surface.textView.insertText("mine ", replacementRange: NSRange(location: 0, length: 0))
+            #expect(document.hasUnautosavedChanges)
+            await save(document)
+            #expect(try Data(contentsOf: url) == Data("mine outside".utf8))
+            #expect(!document.hasUnautosavedChanges)
+        }
+
+        @Test func undoingBackToTheSavedTextIsStillSaved() async throws {
+            let (document, window, url) = try open("a")
+            window.surface.textView.insertText("b", replacementRange: NSRange(location: 1, length: 0))
+            await save(document)
+            try await Task.sleep(for: .milliseconds(20)) // lets the undo group close with its event
+            document.undoManager?.undo()
+            try await Task.sleep(for: .milliseconds(20))
+            #expect(document.hasUnautosavedChanges)
+            await save(document)
+            #expect(try Data(contentsOf: url) == Data("a".utf8))
+        }
+
         @Test func conflictShowsTheBannerUntilResolved() async throws {
             let (document, window, url) = try open("a")
             window.surface.textView.insertText("b", replacementRange: NSRange(location: 1, length: 0))
