@@ -26,7 +26,7 @@ let package = Package(
             .product(name: "Yams", package: "Yams"),
         ]),
         .target(name: "PlainviewEditor", dependencies: ["PlainviewKit"]),
-        .target(name: "PlainviewApp", dependencies: ["PlainviewEditor", "PlainviewKit", "JSONBundle"]),
+        .target(name: "PlainviewApp", dependencies: ["PlainviewEditor", "PlainviewKit", "JSONBundle", "YAMLBundle"]),
         .executableTarget(name: "Plainview", dependencies: ["PlainviewApp"]),
         .testTarget(name: "PlainviewKitTests", dependencies: ["PlainviewKit"]),
         .testTarget(name: "JSONBundleTests", dependencies: ["JSONBundle", "PlainviewKit"]),
