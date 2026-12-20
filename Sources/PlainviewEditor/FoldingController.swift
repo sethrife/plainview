@@ -12,6 +12,9 @@ public final class FoldingController: NSObject {
     /// Shorter texts parse at once, so colors never lag. Longer ones parse in the background.
     public var immediateParseLimit = 100_000
 
+    /// How many spaces the Tab key indents by. Nil inserts a tab.
+    public var indentWidth: Int?
+
     /// The language used for coloring and collapsing. Nil for plain text.
     public var grammar: Grammar? {
         didSet {
@@ -287,6 +290,14 @@ extension Diagnostic {
 }
 
 extension FoldingController: NSTextViewDelegate {
+    public func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        guard selector == #selector(NSResponder.insertTab(_:)), let indentWidth else { return false }
+        let selection = textView.selectedRange()
+        let column = selection.location - lines.starts[lines.line(at: selection.location)]
+        textView.insertText(String(repeating: " ", count: indentWidth - column % indentWidth), replacementRange: selection)
+        return true
+    }
+
     public func textView(
         _ textView: NSTextView,
         willChangeSelectionFromCharacterRanges oldRanges: [NSValue],

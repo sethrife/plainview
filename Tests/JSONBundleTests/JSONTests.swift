@@ -154,23 +154,31 @@ func reportsTheFirstError(text: String, location: Int) throws {
     #expect(tree.foldRanges().count == 2)
 }
 
+/// Edits usually break the text, and undoing them repairs it. Both must look like a fresh parse.
 @Test func reparsingAfterEditsMatchesAFreshParse() throws {
     let grammar = try #require(json.grammar)
     for _ in 0..<300 {
-        let text = NSMutableString(string: randomJSON())
-        var tree = try #require(SyntaxTree.parse(text as String, grammar: grammar))
+        let original = randomJSON()
+        let text = NSMutableString(string: original)
+        var tree = try #require(SyntaxTree.parse(original, grammar: grammar))
+        func replace(_ range: NSRange, with new: String) throws {
+            text.replaceCharacters(in: range, with: new)
+            let count = new.utf16.count
+            tree = tree.edited(NSRange(location: range.location, length: count), delta: count - range.length)
+            tree = try #require(SyntaxTree.parse(text as String, grammar: grammar, reusing: tree))
+            let fresh = try #require(SyntaxTree.parse(text as String, grammar: grammar))
+            let all = NSRange(location: 0, length: text.length)
+            #expect(tree.tokens(in: all) == fresh.tokens(in: all), "\(text)")
+            #expect(tree.foldRanges() == fresh.foldRanges(), "\(text)")
+        }
+        var undo: [(range: NSRange, text: String)] = []
         for _ in 0..<4 {
             let start = Int.random(in: 0...text.length)
-            let removed = Int.random(in: 0...min(4, text.length - start))
+            let range = NSRange(location: start, length: Int.random(in: 0...min(4, text.length - start)))
             let inserted = ["", "{", "\"", "1", "],", "\n", "é"].randomElement()!
-            text.replaceCharacters(in: NSRange(location: start, length: removed), with: inserted)
-            let count = inserted.utf16.count
-            tree = tree.edited(NSRange(location: start, length: count), delta: count - removed)
-            tree = try #require(SyntaxTree.parse(text as String, grammar: grammar, reusing: tree))
+            undo.append((NSRange(location: start, length: inserted.utf16.count), text.substring(with: range)))
+            try replace(range, with: inserted)
         }
-        let fresh = try #require(SyntaxTree.parse(text as String, grammar: grammar))
-        let all = NSRange(location: 0, length: text.length)
-        #expect(tree.tokens(in: all) == fresh.tokens(in: all))
-        #expect(tree.foldRanges() == fresh.foldRanges())
+        for step in undo.reversed() { try replace(step.range, with: step.text) }
     }
 }
