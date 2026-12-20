@@ -33,19 +33,34 @@ public struct FoldState: Sendable {
         rebuild()
     }
 
-    /// Moves collapsed folds to follow an edit. Folds whose hidden text was edited, or joined to the header line, expand.
-    /// `editedRange` is in the new text; `delta` is the change in length.
-    /// Call `setFolds` with freshly parsed folds straight afterwards.
-    public mutating func applyEdit(editedRange: NSRange, delta: Int) {
-        let oldEnd = editedRange.location + editedRange.length - delta
-        var moved: Set<Int> = []
-        for fold in folds where collapsed.contains(fold.id) {
+    /// Moves every fold to follow an edit, until freshly parsed folds arrive through `setFolds`.
+    /// Folds whose hidden text was edited, or joined to the header line, expand.
+    /// `editedRange` is in the new text; `delta` and `lineDelta` are the changes in length and line count.
+    public mutating func applyEdit(editedRange: NSRange, delta: Int, lineDelta: Int = 0) {
+        let start = editedRange.location
+        let oldEnd = NSMaxRange(editedRange) - delta
+        var stillCollapsed: Set<Int> = []
+        folds = folds.compactMap { fold in
+            var moved = fold
             let hidden = fold.hiddenRange
-            // `>=` also catches deleting the line break just before the hidden text.
-            if editedRange.location < NSMaxRange(hidden) && oldEnd >= hidden.location { continue }
-            moved.insert(oldEnd <= fold.id ? fold.id + delta : fold.id)
+            if oldEnd <= fold.id {
+                moved.id += delta
+                moved.headerLine += lineDelta
+                moved.hiddenRange.location += delta
+            } else if start <= fold.id {
+                return nil // The opening character itself was replaced.
+            } else if oldEnd < hidden.location {
+                moved.hiddenRange.location += delta
+            } else if start < NSMaxRange(hidden) {
+                guard start >= hidden.location, oldEnd <= NSMaxRange(hidden) else { return nil }
+                moved.hiddenRange.length += delta
+                return moved
+            }
+            if collapsed.contains(fold.id) { stillCollapsed.insert(moved.id) }
+            return moved
         }
-        collapsed = moved
+        collapsed = stillCollapsed
+        rebuild()
     }
 
     /// Expands every fold hiding any part of `range`. Returns whether anything changed.

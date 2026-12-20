@@ -48,6 +48,24 @@ public struct DraftStore: Sendable {
         return Self.name(for: String(decoding: data, as: UTF8.self))
     }
 
+    // MARK: File types chosen for drafts
+
+    private var typesURL: URL { directory.appending(path: "Types.plist") }
+
+    /// The bundle id chosen for a draft, if any.
+    public func type(of url: URL) -> String? { types()[url.lastPathComponent] }
+
+    public func setType(_ id: String?, of url: URL) throws {
+        var types = types().filter { FileManager.default.fileExists(atPath: directory.appending(path: $0.key).path) }
+        types[url.lastPathComponent] = id
+        try PropertyListEncoder().encode(types).write(to: typesURL, options: .atomic)
+    }
+
+    private func types() -> [String: String] {
+        guard let data = try? Data(contentsOf: typesURL) else { return [:] }
+        return (try? PropertyListDecoder().decode([String: String].self, from: data)) ?? [:]
+    }
+
     /// Moves a draft to the Trash and returns its new location.
     public func trash(_ url: URL) throws -> URL? {
         var result: NSURL?

@@ -1,5 +1,6 @@
 import AppKit
 import Testing
+import JSONBundle
 import PlainviewKit
 @testable import PlainviewEditor
 
@@ -16,7 +17,7 @@ private let sample = """
 
 /// Edits, input methods, wrapping and clicks around a collapsed "window" section.
 @MainActor @Suite(.serialized) final class CollapsedEditingTests {
-    let editor = EditorView(text: sample, parse: BracketScanner.ranges)
+    let editor = EditorView(text: sample, grammar: JSONLanguage().grammar)
     let window: NSWindow
     var textView: NSTextView { editor.textView }
     let headerEnd = (sample as NSString).range(of: "\"window\": {").location + 11

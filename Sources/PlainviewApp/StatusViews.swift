@@ -1,3 +1,4 @@
+import PlainviewKit
 import SwiftUI
 
 @MainActor @Observable
@@ -9,20 +10,55 @@ final class WindowStatus {
     var lineEnding = ""
     var problem: Document.Problem?
     var canConvertToUTF8 = false
+    var typeID = Document.plainTextID
+    /// Nil when the type has no validator or the text has not been checked yet.
+    var diagnostics: [Diagnostic]?
+
+    var validity: String? {
+        guard let diagnostics else { return nil }
+        guard let first = diagnostics.first(where: { $0.severity == .error }) ?? diagnostics.first else { return "Valid" }
+        return diagnostics.count == 1 ? first.message : "\(diagnostics.count) problems. \(first.message)"
+    }
 }
 
 struct StatusBar: View {
     let status: WindowStatus
+    let chooseType: (String) -> Void
+    let showFirstProblem: () -> Void
 
     var body: some View {
         HStack(spacing: 14) {
+            if let validity = status.validity {
+                let isValid = status.diagnostics?.isEmpty == true
+                let hasError = status.diagnostics?.contains { $0.severity == .error } == true
+                Button(action: showFirstProblem) {
+                    Label(validity, systemImage: isValid ? "checkmark.circle" : hasError ? "xmark.octagon.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(isValid ? AnyShapeStyle(.secondary) : hasError ? AnyShapeStyle(.red) : AnyShapeStyle(.orange))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.plain)
+                .disabled(isValid)
+                .help(isValid ? "No problems found" : "Go to the first problem")
+            }
             if let position = status.position { Text("Line \(position.line), Column \(position.column)") }
             if status.isLarge {
                 Text("Large file: simplified view")
                     .help("Files over 5 MB open without line numbers or language features, so typing stays fast.")
             }
             Spacer()
-            Text("Plain Text")
+            if status.isLarge {
+                Text("Plain Text")
+            } else {
+                Picker("File type", selection: Binding(get: { status.typeID }, set: chooseType)) {
+                    Text("Plain Text").tag(Document.plainTextID)
+                    ForEach(BundleRegistry.builtIn.bundles.map(\.info)) { Text($0.name).tag($0.id) }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .fixedSize()
+            }
             Text(status.encoding)
             Text(status.lineEnding)
         }
@@ -55,6 +91,10 @@ struct ProblemBanner: View {
                 Spacer()
                 Button("Use Their Version") { document.useDiskVersion() }
                 Button("Keep Mine") { document.keepMine() }
+            case .notice(let message):
+                Text(message)
+                Spacer()
+                Button("OK") { document.dismissNotice() }
             case nil:
                 EmptyView()
             }

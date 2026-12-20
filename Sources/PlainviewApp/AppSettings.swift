@@ -26,6 +26,11 @@ public final class AppSettings {
     public var wrapsLines: Bool { didSet { defaults.set(wrapsLines, forKey: "wrapsLines") } }
     public var appearance: Appearance { didSet { defaults.set(appearance.rawValue, forKey: "appearance") } }
 
+    /// Bundles the user turned off, by id.
+    public var disabledBundles: Set<String> {
+        didSet { defaults.set(disabledBundles.sorted(), forKey: "disabledBundles") }
+    }
+
     @ObservationIgnored private let defaults: UserDefaults
 
     public init(defaults: UserDefaults) {
@@ -35,6 +40,7 @@ public final class AppSettings {
         fontSize = defaults.double(forKey: "fontSize")
         tabWidth = defaults.integer(forKey: "tabWidth")
         wrapsLines = defaults.bool(forKey: "wrapsLines")
+        disabledBundles = Set(defaults.stringArray(forKey: "disabledBundles") ?? [])
         appearance = defaults.string(forKey: "appearance").flatMap(Appearance.init) ?? .system
     }
 

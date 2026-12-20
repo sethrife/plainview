@@ -1,4 +1,5 @@
 import AppKit
+import PlainviewKit
 import SwiftUI
 
 struct SettingsView: View {
@@ -21,6 +22,15 @@ struct SettingsView: View {
             Toggle("Wrap lines", isOn: $settings.wrapsLines)
             Picker("Appearance", selection: $settings.appearance) {
                 ForEach(AppSettings.Appearance.allCases) { Text($0.title).tag($0) }
+            }
+            Section("Language Bundles") {
+                ForEach(BundleRegistry.builtIn.bundles.map(\.info)) { info in
+                    Toggle(info.name, isOn: Binding(
+                        get: { !settings.disabledBundles.contains(info.id) },
+                        set: { isOn in
+                            if isOn { settings.disabledBundles.remove(info.id) } else { settings.disabledBundles.insert(info.id) }
+                        }))
+                }
             }
         }
         .formStyle(.grouped)

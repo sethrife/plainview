@@ -24,6 +24,15 @@ public final class DocumentController: NSDocumentController {
         if !drafts.contains(url) { super.noteNewRecentDocumentURL(url) }
     }
 
+    /// Opens new text in its own draft, such as the result of a conversion.
+    @discardableResult
+    func openDraft(text: String, type: String, display: Bool = true) throws -> Document {
+        let url = try drafts.create()
+        try Data(text.utf8).write(to: url)
+        try drafts.setType(type, of: url)
+        return try openDraft(url, display: display)
+    }
+
     // MARK: Drafts
 
     @discardableResult
