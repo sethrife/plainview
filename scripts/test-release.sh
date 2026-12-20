@@ -19,7 +19,7 @@ stub codesign 'echo "codesign $*" >> "$CALLS"; args=(); while [ $# -gt 0 ]; do c
 export PATH="$work/bin:$PATH"
 
 git clone -q . "$work/repo"
-cp -R scripts docs "$work/repo/" # Includes changes that are not committed yet.
+cp -R scripts docs Icon "$work/repo/" # Includes changes that are not committed yet.
 cd "$work/repo"
 git remote remove origin
 echo "Test notes" > docs/releases/9.9.9.md

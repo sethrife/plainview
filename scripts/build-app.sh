@@ -19,6 +19,14 @@ if [ -n "${VERSION:-}" ]; then
     plutil -replace CFBundleShortVersionString -string "$VERSION" "$app/Contents/Info.plist"
     plutil -replace CFBundleVersion -string "$VERSION" "$app/Contents/Info.plist"
 fi
+# Compiles the Icon Composer file. actool needs the full path, because its background service has its own folder.
+# It can succeed without writing anything, so cp checks for its files.
+icon="$(mktemp -d)"
+trap 'rm -rf "$icon"' EXIT
+xcrun actool "$PWD/Icon/AppIcon.icon" --compile "$icon" --platform macosx --minimum-deployment-target 26.0 --app-icon AppIcon \
+    --output-partial-info-plist "$icon/partial.plist" --output-format human-readable-text --errors --warnings > "$icon/log" 2>&1 \
+    || { cat "$icon/log" >&2; exit 1; }
+cp "$icon/Assets.car" "$icon/AppIcon.icns" "$app/Contents/Resources/"
 # The About window shows Credits.html.
 scripts/licenses.sh > "$app/Contents/Resources/Credits.html"
 
