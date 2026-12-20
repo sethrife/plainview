@@ -1,0 +1,88 @@
+import Foundation
+
+/// Support for one file type. Bundles receive text and return results; they never touch views or files.
+public protocol LanguageBundle: Sendable {
+    var info: BundleInfo { get }
+    var grammar: Grammar? { get }
+    var formatter: (any TextFormatter)? { get }
+    var validator: (any TextValidator)? { get }
+    var commands: [BundleCommand] { get }
+}
+
+public struct BundleInfo: Sendable, Hashable, Identifiable {
+    public let id: String
+    public let name: String
+    /// Lowercase, without the dot.
+    public let fileExtensions: [String]
+
+    public init(id: String, name: String, fileExtensions: [String]) {
+        self.id = id
+        self.name = name
+        self.fileExtensions = fileExtensions
+    }
+}
+
+public struct FormatOptions: Sendable, Equatable {
+    public var tabWidth: Int
+    public init(tabWidth: Int = 4) { self.tabWidth = tabWidth }
+}
+
+/// A problem in the text. Ranges are UTF-16.
+public struct Diagnostic: Sendable, Equatable, Error {
+    public enum Severity: Sendable { case error, warning }
+    public let range: NSRange
+    public let severity: Severity
+    public let message: String
+
+    public init(range: NSRange, severity: Severity = .error, message: String) {
+        self.range = range
+        self.severity = severity
+        self.message = message
+    }
+}
+
+/// Throws a `Diagnostic` when the text is invalid, and never changes what the text means.
+public protocol TextFormatter: Sendable {
+    func format(_ text: String, options: FormatOptions) throws -> String
+}
+
+public protocol TextValidator: Sendable {
+    func validate(_ text: String) -> [Diagnostic]
+}
+
+/// An action such as Minify. `run` throws a `Diagnostic` when the text is invalid.
+public struct BundleCommand: Sendable, Identifiable {
+    public enum Scope: Sendable { case document, selection }
+    public enum Result: Sendable, Equatable {
+        case replace(String)
+        /// Opens a new draft of the given file type, with an optional message for the user.
+        case newDraft(text: String, bundleID: String, notice: String?)
+    }
+
+    public let id: String
+    public let title: String
+    public let scope: Scope
+    public let run: @Sendable (String, FormatOptions) throws -> Result
+
+    public init(id: String, title: String, scope: Scope = .document,
+                run: @escaping @Sendable (String, FormatOptions) throws -> Result) {
+        self.id = id
+        self.title = title
+        self.scope = scope
+        self.run = run
+    }
+}
+
+/// The bundles built into the app.
+public struct BundleRegistry: Sendable {
+    public let bundles: [any LanguageBundle]
+
+    public init(_ bundles: [any LanguageBundle]) { self.bundles = bundles }
+
+    public func bundle(id: String) -> (any LanguageBundle)? { bundles.first { $0.info.id == id } }
+
+    public func bundle(forExtension fileExtension: String) -> (any LanguageBundle)? {
+        let wanted = fileExtension.lowercased()
+        return bundles.first { $0.info.fileExtensions.contains(wanted) }
+    }
+}

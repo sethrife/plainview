@@ -16,10 +16,10 @@ public struct FoldRange: Hashable, Sendable {
 /// A collapsible region resolved to whole lines.
 public struct Fold: Hashable, Sendable {
     /// Offset of the opening character. Identifies the fold.
-    public let id: Int
-    public let headerLine: Int
+    public internal(set) var id: Int
+    public internal(set) var headerLine: Int
     /// The whole lines to hide when collapsed.
-    public let hiddenRange: NSRange
+    public internal(set) var hiddenRange: NSRange
     /// Text drawn after the header line when collapsed, such as ` … },`.
     public let suffix: String
 

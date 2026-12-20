@@ -66,6 +66,18 @@ private func makeState(_ text: String = text) -> FoldState {
     #expect(state.isCollapsed(inner))
 }
 
+@Test func foldsMoveThemselvesUntilTheNextParse() throws {
+    var state = makeState()
+    let inner = try #require(state.fold(atLine: 1))
+    state.toggle(inner)
+    // Two lines added at the top.
+    state.applyEdit(editedRange: NSRange(location: 0, length: 2), delta: 2, lineDelta: 2)
+    let moved = try #require(state.fold(atLine: 3))
+    #expect(moved.id == inner.id + 2)
+    #expect(state.isCollapsed(moved))
+    #expect(state.hiddenRanges == [NSRange(location: inner.hiddenRange.location + 2, length: inner.hiddenRange.length)])
+}
+
 @Test func editInsideHiddenTextExpandsTheFold() throws {
     var state = makeState()
     state.toggle(try #require(state.fold(atLine: 1)))
