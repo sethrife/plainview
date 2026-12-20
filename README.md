@@ -1,0 +1,51 @@
+<img src="docs/images/icon.png" width="96" alt="">
+
+# Plainview
+
+A plain text editor for the Mac that saves as you type.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/window-dark.png">
+  <img src="docs/images/window-light.png" width="760" alt="A Plainview window showing a YAML file with colors, line numbers and collapse controls">
+</picture>
+
+## Features
+
+- **Never save by hand.** Files save as you type. New documents are kept as drafts until you give them a place, and drafts reopen as tabs the next time you start Plainview.
+- **JSON and YAML.** Colors, collapsible sections, error checking, formatting and sorting by key. You can also convert from one to the other.
+- **Formatting that keeps your work.** YAML comments stay, JSON numbers keep every digit, and each format is a single undo step.
+- **Any text file.** Other files open as plain text. Encoding and line endings stay as they were. Files over 5 MB open in a simplified view that stays fast.
+
+## Install
+
+Plainview needs macOS 26 or later, on Apple silicon or Intel.
+
+Download the disk image from [Releases](../../releases), open it, and drag Plainview to Applications.
+
+Plainview isn't notarized by Apple yet, so macOS blocks it the first time. Open it once and close the warning, then go to System Settings > Privacy & Security and click Open Anyway.
+
+## Shortcuts
+
+| Action | Keys |
+|---|---|
+| Command palette | ⇧⌘P |
+| Format | ⇧⌘F |
+| Collapse all sections | ⌥⇧⌘← |
+| Expand all sections | ⌥⇧⌘→ |
+| Find | ⌘F |
+| Find and replace | ⌥⌘F |
+
+## Build it yourself
+
+You need Xcode with Swift 6.2 or later. The first build downloads a few open source packages.
+
+```bash
+swift test             # run the tests
+scripts/build-app.sh   # build build/Plainview.app
+```
+
+Each file type is a bundle that implements [`LanguageBundle`](Sources/PlainviewKit/LanguageBundle.swift). [`JSONBundle`](Sources/JSONBundle) is a good example to start from. The design is described in [docs](docs/superpowers/specs/2026-12-19-plainview-design.md).
+
+## License
+
+[MIT](LICENSE). Plainview also includes open source software by others. Its licenses are listed in Plainview > About Plainview.
