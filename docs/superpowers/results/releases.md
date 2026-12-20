@@ -10,10 +10,6 @@ Date: 2026-12-19. Branch: `releases`.
 
 Not tested: signing with a real Developer ID, real notarization, publishing to the real GitHub, and opening a downloaded copy that macOS blocks.
 
-## Checks by hand
-
-Waiting for the user.
-
 ## Decision
 
-Waiting for the user. Nothing was published.
+Go: the user asked to merge. They did not report on the checks by hand separately. Nothing was published.
