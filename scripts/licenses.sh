@@ -1,5 +1,5 @@
 #!/bin/bash
-# Prints the license notices of everything built into the app, as HTML. Needs the packages `swift build` downloads.
+# Prints the license notices of Plainview and everything built into the app, as HTML. Needs the packages `swift build` downloads.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -11,6 +11,7 @@ notice() {
 }
 
 echo '<!DOCTYPE html><html><head><meta charset="utf-8"><style>body { font: 11px -apple-system; } pre { font: 10px Menlo; white-space: pre-wrap; }</style></head><body>'
+notice "Plainview" LICENSE
 echo '<p>Plainview includes this open source software:</p>'
 notice "SwiftTreeSitter" .build/checkouts/SwiftTreeSitter/LICENSE
 notice "Tree-sitter" .build/checkouts/tree-sitter/LICENSE
