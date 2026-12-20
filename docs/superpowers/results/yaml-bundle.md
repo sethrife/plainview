@@ -17,8 +17,8 @@ Measured or checked on the trial version of the same code:
 
 ## Checks by hand
 
-Waiting for the user.
+The user tried the app with a sample YAML file: "looks good".
 
 ## Decision
 
-Waiting for the user.
+Go.
