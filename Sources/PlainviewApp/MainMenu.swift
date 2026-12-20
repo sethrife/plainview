@@ -1,4 +1,5 @@
 import AppKit
+import PlainviewKit
 
 /// Builds the menu bar. The Drafts and Open Recent menus are filled when opened.
 @MainActor
@@ -8,6 +9,10 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
     let servicesMenu = NSMenu(title: "Services")
     let draftsMenu = NSMenu(title: "Drafts")
     let recentMenu = NSMenu(title: "Open Recent")
+    /// Named after the current file type. Holds Format and the bundle's commands.
+    let languageMenu = NSMenu(title: "Plain Text")
+    private let languageItem = NSMenuItem()
+    private let palette = CommandPalette()
     private let controller: DocumentController
 
     init(controller: DocumentController) {
@@ -15,7 +20,16 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
         super.init()
         draftsMenu.delegate = self
         recentMenu.delegate = self
-        add(appMenu()); add(fileMenu()); add(editMenu()); add(windowMenu)
+        add(appMenu()); add(fileMenu()); add(editMenu()); add(viewMenu())
+        languageItem.submenu = languageMenu
+        menu.addItem(languageItem)
+        add(windowMenu)
+        languageMenu.delegate = self
+        updateLanguageMenu()
+        let center = NotificationCenter.default
+        for name in [NSWindow.didBecomeMainNotification, NSWindow.willCloseNotification, DocumentWindowController.typeDidChange] {
+            center.addObserver(self, selector: #selector(documentChanged), name: name, object: nil)
+        }
 
         item(windowMenu, "Minimize", #selector(NSWindow.performMiniaturize(_:)), "m")
         item(windowMenu, "Zoom", #selector(NSWindow.performZoom(_:)))
@@ -99,9 +113,56 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
         return menu
     }
 
+    private func viewMenu() -> NSMenu {
+        let menu = NSMenu(title: "View")
+        item(menu, "Command Palette…", #selector(showPalette(_:)), "P", target: self)
+        return menu
+    }
+
+    // MARK: Language menu
+
+    private var currentWindow: DocumentWindowController? {
+        (NSApp.mainWindow ?? NSApp.keyWindow)?.windowController as? DocumentWindowController
+    }
+
+    @objc private func documentChanged() {
+        // After a closing window has gone.
+        DispatchQueue.main.async { [weak self] in self?.updateLanguageMenu() }
+    }
+
+    func updateLanguageMenu(for window: DocumentWindowController? = nil) {
+        let bundle = (window ?? currentWindow)?.bundle
+        languageMenu.title = bundle?.info.name ?? "Plain Text"
+        languageItem.title = languageMenu.title
+        languageMenu.removeAllItems()
+        item(languageMenu, "Format", #selector(format(_:)), "F", target: self)
+        guard let commands = bundle?.commands, !commands.isEmpty else { return }
+        languageMenu.addItem(.separator())
+        for command in commands {
+            item(languageMenu, command.title, #selector(runCommand(_:)), target: self).representedObject = command.id
+        }
+    }
+
+    @objc private func format(_ sender: Any?) {
+        guard let window = currentWindow else { return }
+        Task { await window.format() }
+    }
+
+    @objc private func runCommand(_ item: NSMenuItem) {
+        guard let window = currentWindow, let id = item.representedObject as? String,
+              let command = window.bundle?.commands.first(where: { $0.id == id }) else { return }
+        Task { await window.run(command) }
+    }
+
+    @objc private func showPalette(_ sender: Any?) { palette.show() }
+
     // MARK: Menus filled on demand
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu === languageMenu {
+            updateLanguageMenu()
+            return
+        }
         menu.removeAllItems()
         let urls = menu === draftsMenu ? controller.drafts.all() : controller.recentDocumentURLs
         for url in urls {
@@ -127,6 +188,7 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
         case #selector(deleteDraft(_:)): currentDraft != nil
+        case #selector(format(_:)): currentWindow?.bundle?.formatter != nil
         case #selector(restoreDraft(_:)): controller.canRestoreDraft
         default: true
         }

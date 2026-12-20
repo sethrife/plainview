@@ -6,7 +6,14 @@ public func writeSnapshot(of file: URL, to output: URL, dark: Bool) throws {
     _ = DocumentController(drafts: DraftStore(directory: .temporaryDirectory.appending(path: "plainview-snapshot")))
     let document = try Document(contentsOf: file, ofType: "public.data")
     document.makeWindowControllers()
-    guard let window = document.windowControllers.first?.window, let view = window.contentView else { return }
+    guard let controller = document.windowControllers.first as? DocumentWindowController,
+          let window = controller.window, let view = window.contentView else { return }
+    // Let validation finish, for at most five seconds.
+    let deadline = Date(timeIntervalSinceNow: 5)
+    while controller.bundle?.validator != nil, controller.status.diagnostics == nil, Date() < deadline {
+        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
+    }
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
     window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
     window.layoutIfNeeded()
     guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }

@@ -6,6 +6,8 @@ public final class Document: NSDocument {
     public enum Problem: Equatable {
         case saveFailed(String)
         case changedOnDisk
+        /// Something to tell the user once, such as comments lost in a conversion.
+        case notice(String)
     }
 
     static let saveDelay: Duration = .seconds(1)
@@ -61,6 +63,42 @@ public final class Document: NSDocument {
         addWindowController(DocumentWindowController(document: self))
     }
 
+    // MARK: File type
+
+    /// Stands for plain text where a bundle id is expected.
+    static let plainTextID = "plain"
+
+    /// The type chosen in the status bar. Nil follows the file extension.
+    private var chosenType: String?
+    var onTypeChange: (() -> Void)?
+
+    /// The bundle for this document, or nil for plain text.
+    public var bundle: (any LanguageBundle)? {
+        let registry = BundleRegistry.builtIn
+        let found = if let chosenType { registry.bundle(id: chosenType) } else {
+            registry.bundle(forExtension: fileURL?.pathExtension ?? "")
+        }
+        return found.flatMap { AppSettings.shared.disabledBundles.contains($0.info.id) ? nil : $0 }
+    }
+
+    /// Chooses a bundle by id. Drafts remember the choice.
+    public func chooseType(_ id: String) {
+        chosenType = id
+        if isPlainviewDraft, let fileURL { try? drafts.setType(id, of: fileURL) }
+        onTypeChange?()
+    }
+
+    public override var fileURL: URL? {
+        didSet {
+            guard fileURL != oldValue else { return }
+            if let fileURL, isPlainviewDraft { chosenType = drafts.type(of: fileURL) }
+            onTypeChange?()
+        }
+    }
+
+    func show(notice: String) { problem = .notice(notice) }
+    func dismissNotice() { if case .notice = problem { problem = nil } }
+
     // MARK: Reading and writing
 
     public override nonisolated func read(from data: Data, ofType typeName: String) throws {
@@ -110,7 +148,8 @@ public final class Document: NSDocument {
             if let error {
                 self.problem = .saveFailed(error.localizedDescription)
             } else {
-                self.problem = nil
+                // A notice stays until it is dismissed.
+                if case .notice = self.problem {} else { self.problem = nil }
                 self.savedEditCount = self.writtenEditCount
                 // The text now lives where the user chose, so the draft is no longer needed.
                 if operation == .saveAsOperation, let draft, draft != url { try? FileManager.default.removeItem(at: draft) }

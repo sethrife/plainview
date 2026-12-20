@@ -1,0 +1,155 @@
+import AppKit
+import Testing
+import PlainviewEditor
+import PlainviewKit
+@testable import PlainviewApp
+
+extension AppTests {
+    @MainActor @Suite(.serialized) final class LanguageTests {
+        let folder = FileManager.default.temporaryDirectory
+            .appending(path: "plainview-language-\(UUID().uuidString)").resolvingSymlinksInPath()
+
+        init() throws {
+            _ = testController
+            AppSettings.shared.disabledBundles = []
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+
+        func open(_ contents: String, name: String = "a.json") throws -> (Document, DocumentWindowController) {
+            let url = folder.appending(path: name)
+            try Data(contents.utf8).write(to: url)
+            let document = try Document(contentsOf: url, ofType: "public.data")
+            testController.addDocument(document)
+            document.makeWindowControllers()
+            let window = try #require(document.windowControllers.first as? DocumentWindowController)
+            return (document, window)
+        }
+
+        func waitUntil(_ condition: () -> Bool) async -> Bool {
+            for _ in 0..<400 {
+                if condition() { return true }
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            return false
+        }
+
+        func command(_ id: String, _ window: DocumentWindowController) throws -> BundleCommand {
+            try #require(window.bundle?.commands.first { $0.id == id })
+        }
+
+        @Test func extensionChoosesTheBundleAndTheUserCanOverride() throws {
+            let (document, window) = try open("{}", name: "a.JSON")
+            #expect(window.status.typeID == "json")
+            document.chooseType(Document.plainTextID)
+            #expect(window.status.typeID == "plain")
+            #expect(window.bundle == nil)
+            let (_, plain) = try open("{}", name: "a.txt")
+            #expect(plain.status.typeID == "plain")
+        }
+
+        @Test func disabledBundlesOpenAsPlainText() async throws {
+            let (_, window) = try open("{}")
+            AppSettings.shared.disabledBundles = ["json"]
+            defer { AppSettings.shared.disabledBundles = [] }
+            #expect(await waitUntil { window.status.typeID == "plain" })
+            let (_, second) = try open("{}", name: "b.json")
+            #expect(second.status.typeID == "plain")
+        }
+
+        @Test func draftsRememberTheirType() throws {
+            let url = try testController.drafts.create()
+            try Data("{}".utf8).write(to: url)
+            let draft = try testController.openDraft(url, display: false)
+            #expect(draft.bundle == nil)
+            draft.chooseType("json")
+            draft.close()
+            let again = try testController.openDraft(url, display: false)
+            #expect(again.bundle?.info.id == "json")
+            again.close()
+            try FileManager.default.removeItem(at: url)
+            #expect(!testController.drafts.all().contains { $0.lastPathComponent == "Types.plist" })
+        }
+
+        @Test func validityFollowsTheText() async throws {
+            let (_, window) = try open("[1]")
+            #expect(await waitUntil { window.status.validity == "Valid" })
+            window.surface.textView.insertText(",", replacementRange: NSRange(location: 2, length: 0))
+            #expect(await waitUntil { window.status.diagnostics?.count == 1 })
+            let editor = try #require(window.surface as? EditorView)
+            #expect(editor.controller.diagnostics.count == 1)
+        }
+
+        @Test func formatIsOneUndoStepAndKeepsTheCaret() async throws {
+            let text = #"{"a":1,"b":[true]}"#
+            let (document, window) = try open(text)
+            let textView = window.surface.textView
+            textView.setSelectedRange((text as NSString).range(of: "true"))
+            await window.format()
+            #expect(textView.string == "{\n    \"a\": 1,\n    \"b\": [\n        true\n    ]\n}")
+            #expect(textView.selectedRange().location == (textView.string as NSString).range(of: "[").location + 1)
+            #expect(document.hasUnautosavedChanges)
+            document.undoManager?.undo()
+            #expect(textView.string == text)
+            #expect(document.undoManager?.canUndo == false)
+        }
+
+        @Test func formattingInvalidTextOnlyShowsTheProblem() async throws {
+            let (document, window) = try open("[1,\n 2 3]")
+            await window.format()
+            #expect(window.surface.textView.string == "[1,\n 2 3]")
+            #expect(!document.hasUnautosavedChanges)
+            #expect(window.surface.textView.selectedRange() == NSRange(location: 7, length: 1))
+            #expect(window.status.diagnostics?.count == 1)
+        }
+
+        @Test func formattingTextThatChangedMeanwhileIsDiscarded() async throws {
+            let (_, window) = try open("[1]")
+            async let formatting: Void = window.format()
+            await Task.yield()
+            window.surface.textView.insertText("2", replacementRange: NSRange(location: 2, length: 0))
+            await formatting
+            let text = window.surface.textView.string
+            // Either the edit came first and was formatted, or the older result was dropped. Never a mix.
+            #expect(text == "[12]" || text == "[\n    12\n]")
+        }
+
+        @Test func convertOpensADraftAndLeavesTheOriginal() async throws {
+            let (_, window) = try open(#"{"a":1}"#)
+            await window.run(try command("json.toYAML", window))
+            #expect(window.surface.textView.string == #"{"a":1}"#)
+            let draft = try #require(testController.documents.compactMap { $0 as? Document }.first { $0.text == "a: 1\n" })
+            #expect(draft.isPlainviewDraft)
+            draft.close()
+            try FileManager.default.removeItem(at: try #require(draft.fileURL))
+        }
+
+        @Test func languageMenuIsNamedAfterTheType() throws {
+            let (document, window) = try open("{}")
+            let menu = MainMenu(controller: testController)
+            menu.updateLanguageMenu(for: window)
+            #expect(menu.languageMenu.title == "JSON")
+            #expect(menu.languageMenu.items.map(\.title) == ["Format", "", "Minify", "Sort Keys", "Convert to YAML"])
+            document.chooseType(Document.plainTextID)
+            menu.updateLanguageMenu(for: window)
+            #expect(menu.languageMenu.title == "Plain Text")
+        }
+
+        @Test func noticesStayUntilDismissed() async throws {
+            let (document, window) = try open("[]")
+            document.show(notice: "Comments were removed.")
+            window.surface.textView.insertText(" ", replacementRange: NSRange(location: 1, length: 0))
+            await withCheckedContinuation { done in document.saveNow { done.resume() } }
+            #expect(window.status.problem == .notice("Comments were removed."))
+            document.dismissNotice()
+            #expect(window.status.problem == nil)
+        }
+
+        @Test func paletteFindsCommandsByWords() {
+            let entries = ["File: Open…", "JSON: Sort Keys", "Edit: Find: Find Next"].enumerated()
+                .map { PaletteEntry(id: $0.offset, title: $0.element, shortcut: "", item: nil) }
+            #expect(PaletteEntry.matching("sort js", in: entries).map(\.id) == [1])
+            #expect(PaletteEntry.matching("", in: entries).count == 3)
+            #expect(PaletteEntry.matching("zzz", in: entries).isEmpty)
+        }
+    }
+}

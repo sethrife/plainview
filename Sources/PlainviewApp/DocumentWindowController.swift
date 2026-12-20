@@ -4,6 +4,12 @@ import PlainviewEditor
 import PlainviewKit
 import SwiftUI
 
+/// Lets the status bar, which is created first, call the window controller.
+@MainActor
+private final class StatusActions {
+    var showFirstProblem: (() -> Void)?
+}
+
 /// Shows one document: problem banner, editing area and status bar.
 public final class DocumentWindowController: NSWindowController {
     /// Larger files use `LargeTextView`. TextKit 2 becomes very slow somewhere above 6 MB.
@@ -15,6 +21,8 @@ public final class DocumentWindowController: NSWindowController {
     private let settings: AppSettings
     private let stack = NSStackView()
     private var isReloading = false
+    private var editCount = 0
+    private var validation: Task<Void, Never>?
     private let banner: NSView
     let statusBar: NSView
 
@@ -23,7 +31,9 @@ public final class DocumentWindowController: NSWindowController {
         self.settings = settings
         surface = Self.makeSurface(text: document.text)
         banner = NSHostingView(rootView: ProblemBanner(status: status, document: document))
-        statusBar = NSHostingView(rootView: StatusBar(status: status))
+        let actions = StatusActions()
+        statusBar = NSHostingView(rootView: StatusBar(
+            status: status, chooseType: { document.chooseType($0) }, showFirstProblem: { actions.showFirstProblem?() }))
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 760, height: 560),
@@ -48,10 +58,13 @@ public final class DocumentWindowController: NSWindowController {
         banner.isHidden = true
         window.contentView = stack
 
+        actions.showFirstProblem = { [weak self] in self?.showFirstProblem() }
+        document.onTypeChange = { [weak self] in self?.applyType() }
         document.onStateChange = { [weak self] in self?.refreshStatus() }
         document.onReload = { [weak self] in self?.reload() }
         connectSurface()
         observeSettings()
+        applyType()
         refreshStatus()
     }
 
@@ -105,6 +118,7 @@ public final class DocumentWindowController: NSWindowController {
         surface.textView.setSelectedRange(NSRange(location: caret, length: 0))
         settings.apply(to: surface.textView, in: surface.scrollView)
         source.undoManager?.removeAllActions()
+        applyType()
         refreshStatus()
     }
 
@@ -112,12 +126,134 @@ public final class DocumentWindowController: NSWindowController {
         guard !isReloading, let storage = notification.object as? NSTextStorage,
               storage.editedMask.contains(.editedCharacters) else { return }
         source.textDidChange()
+        editCount += 1
+        scheduleValidation()
         // The text view is still in the middle of this edit, so the interface updates afterwards.
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.refreshStatus()
             if self.source.isPlainviewDraft { self.synchronizeWindowTitleWithDocumentName() }
         }
+    }
+
+    // MARK: Language features
+
+    /// The bundle in use. Large files have none.
+    var bundle: (any LanguageBundle)? { surface is EditorView ? source.bundle : nil }
+
+    private func applyType() {
+        status.typeID = bundle?.info.id ?? Document.plainTextID
+        guard let editor = surface as? EditorView else { return }
+        editor.controller.grammar = bundle?.grammar
+        editor.controller.diagnostics = []
+        status.diagnostics = nil
+        validate()
+        NotificationCenter.default.post(name: Self.typeDidChange, object: self)
+    }
+
+    static let typeDidChange = Notification.Name("PlainviewTypeDidChange")
+
+    private func scheduleValidation() {
+        validation?.cancel()
+        validation = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            if !Task.isCancelled { self?.validate() }
+        }
+    }
+
+    private func validate() {
+        validation?.cancel()
+        guard let validator = bundle?.validator else { return }
+        let text = surface.textView.string
+        let count = editCount
+        validation = Task { [weak self] in
+            let found = await Task.detached(priority: .utility) { validator.validate(text) }.value
+            guard let self, !Task.isCancelled, count == self.editCount else { return }
+            self.show(found)
+        }
+    }
+
+    private func show(_ diagnostics: [Diagnostic]) {
+        status.diagnostics = diagnostics
+        (surface as? EditorView)?.controller.diagnostics = diagnostics
+    }
+
+    private func showFirstProblem() {
+        guard let problems = status.diagnostics else { return }
+        if let first = problems.first(where: { $0.severity == .error }) ?? problems.first { go(to: first) }
+    }
+
+    private func go(to problem: Diagnostic) {
+        let length = surface.textView.string.utf16.count
+        let start = min(problem.range.location, length)
+        let range = NSRange(location: start, length: min(problem.range.length, length - start))
+        (surface as? EditorView)?.controller.reveal(range)
+        surface.textView.setSelectedRange(range)
+        surface.textView.scrollRangeToVisible(range)
+        window?.makeFirstResponder(surface.textView)
+    }
+
+    /// Formats the document. Does nothing if the type has no formatter.
+    func format() async {
+        guard let formatter = bundle?.formatter else { return }
+        await transform(keepsCharacters: true) { .replace(try formatter.format($0, options: $1)) }
+    }
+
+    func run(_ command: BundleCommand) async {
+        await transform(selectionOnly: command.scope == .selection, command.run)
+    }
+
+    /// Runs `work` in the background, then applies the result as one undo step.
+    /// An invalid document stays as it is, and the problem is shown instead.
+    private func transform(
+        selectionOnly: Bool = false, keepsCharacters: Bool = false,
+        _ work: @escaping @Sendable (String, FormatOptions) throws -> BundleCommand.Result
+    ) async {
+        let textView = surface.textView
+        let all = NSRange(location: 0, length: textView.string.utf16.count)
+        let selected = textView.selectedRange()
+        let target = selectionOnly && selected.length > 0 ? selected : all
+        let text = (textView.string as NSString).substring(with: target)
+        let options = FormatOptions(tabWidth: settings.tabWidth)
+        let count = editCount
+        let result = await Task.detached(priority: .userInitiated) { Result { try work(text, options) } }.value
+        guard count == editCount else { return } // The text changed meanwhile.
+
+        switch result {
+        case .success(.replace(let new)):
+            guard new != text, textView.shouldChangeText(in: target, replacementString: new) else { return }
+            let caret = keepsCharacters ? Self.matchingCaret(selected.location, in: text, new) : selected.location
+            textView.textStorage?.replaceCharacters(in: target, with: new)
+            textView.didChangeText()
+            textView.setSelectedRange(NSRange(location: min(caret, textView.string.utf16.count), length: 0))
+            textView.scrollRangeToVisible(textView.selectedRange())
+        case .success(.newDraft(let new, let bundleID, let notice)):
+            guard let controller = NSDocumentController.shared as? DocumentController else { return }
+            do {
+                let draft = try controller.openDraft(text: new, type: bundleID, display: window?.isVisible == true)
+                if let notice { draft.show(notice: notice) }
+            } catch { controller.presentError(error) }
+        case .failure(let problem as Diagnostic):
+            NSSound.beep()
+            let moved = Diagnostic(range: NSRange(location: problem.range.location + target.location, length: problem.range.length),
+                                   severity: problem.severity, message: problem.message)
+            show([moved])
+            go(to: moved)
+        case .failure(let error):
+            NSDocumentController.shared.presentError(error)
+        }
+    }
+
+    /// Finds the same place after only spacing changed, by counting the other characters before it.
+    static func matchingCaret(_ caret: Int, in old: String, _ new: String) -> Int {
+        func isSpace(_ unit: UInt16) -> Bool { unit == 0x20 || (0x09...0x0D).contains(unit) }
+        var remaining = old.utf16.prefix(caret).count { !isSpace($0) }
+        if remaining == 0 { return 0 }
+        for (offset, unit) in new.utf16.enumerated() where !isSpace(unit) {
+            remaining -= 1
+            if remaining == 0 { return offset + 1 }
+        }
+        return new.utf16.count
     }
 
     @objc private func selectionChanged() { refreshPosition() }
@@ -149,11 +285,12 @@ public final class DocumentWindowController: NSWindowController {
 
     private func observeSettings() {
         withObservationTracking {
-            _ = (settings.fontName, settings.fontSize, settings.tabWidth, settings.wrapsLines)
+            _ = (settings.fontName, settings.fontSize, settings.tabWidth, settings.wrapsLines, settings.disabledBundles)
         } onChange: { [weak self] in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.settings.apply(to: self.surface.textView, in: self.surface.scrollView)
+                if self.status.typeID != (self.bundle?.info.id ?? Document.plainTextID) { self.applyType() }
                 self.observeSettings()
             }
         }
