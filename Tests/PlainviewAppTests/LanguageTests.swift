@@ -134,6 +134,41 @@ extension AppTests {
             #expect(menu.languageMenu.title == "Plain Text")
         }
 
+        @Test func toolbarButtonsWorkAndFollowTheType() async throws {
+            let (document, window) = try open(#"{"a":[1]}"#)
+            let items = try #require(window.window?.toolbar?.items.filter { $0.action != nil })
+            #expect(items.map(\.label) == ["Format", "Collapse All", "Expand All"])
+            #expect(items.compactMap(\.image).count == 3)
+            #expect(items.compactMap(\.toolTip).count == 3)
+            func press(_ index: Int) { NSApplication.shared.sendAction(items[index].action!, to: items[index].target, from: items[index]) }
+
+            press(0)
+            let formatted = "{\n    \"a\": [\n        1\n    ]\n}"
+            #expect(await waitUntil { window.surface.textView.string == formatted })
+            let controller = try #require(window.surface as? EditorView).controller
+            let edits = document.hasUnautosavedChanges
+            press(1)
+            #expect(controller.state.hiddenRanges.count == 1)
+            press(2)
+            #expect(controller.state.hiddenRanges.isEmpty)
+            #expect(window.surface.textView.string == formatted)
+            #expect(document.hasUnautosavedChanges == edits)
+
+            for item in items { item.validate() }
+            #expect(items.map(\.isEnabled) == [true, true, true])
+            document.chooseType(Document.plainTextID)
+            for item in items { item.validate() }
+            #expect(items.map(\.isEnabled) == [false, false, false])
+        }
+
+        @Test func viewMenuHasTheCollapseCommands() throws {
+            let menu = MainMenu(controller: testController).menu
+            let view = try #require(menu.items.first { $0.title == "View" }?.submenu)
+            #expect(view.items.map(\.title) == ["Command Palette…", "", "Collapse All", "Expand All"])
+            #expect(PaletteEntry.shortcut(of: view.items[2]) == "⌥⇧⌘←")
+            #expect(PaletteEntry.shortcut(of: view.items[3]) == "⌥⇧⌘→")
+        }
+
         @Test func noticesStayUntilDismissed() async throws {
             let (document, window) = try open("[]")
             document.show(notice: "Comments were removed.")

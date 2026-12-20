@@ -26,6 +26,23 @@ public struct FoldState: Sendable {
         rebuild()
     }
 
+    /// Collapses every fold. One that encloses all the others stays as it is,
+    /// because collapsing it would leave a single line.
+    public mutating func collapseAll() {
+        var targets = folds[...]
+        if let first = folds.first, let last = folds.last, first != last,
+           last.hiddenRange.location < NSMaxRange(first.hiddenRange) {
+            targets = targets.dropFirst()
+        }
+        collapsed.formUnion(targets.map(\.id))
+        rebuild()
+    }
+
+    public mutating func expandAll() {
+        collapsed = []
+        rebuild()
+    }
+
     /// Replaces the folds, dropping collapsed entries that no longer exist.
     public mutating func setFolds(_ newFolds: [Fold]) {
         folds = newFolds
