@@ -17,8 +17,8 @@ The light picture lacked the file type menu. The picture tool changed the appear
 
 ## Checks by hand
 
-Waiting for the user. The command palette, the JSON menu and the file type menu have not been used on screen yet.
+The user tried the app with a sample JSON file: "Everything looks good."
 
 ## Decision
 
-Waiting for the user.
+Go. The user also asked for quick access buttons for Format, Collapse All and Expand All.
