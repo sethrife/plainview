@@ -87,3 +87,30 @@ private func makeState(_ text: String = text) -> FoldState {
     state.setFolds(makeState(edited).folds)
     #expect(state.hiddenRanges.isEmpty)
 }
+
+@Test func collapseAllKeepsTheOutermostFoldOpen() throws {
+    var state = makeState()
+    let outer = try #require(state.fold(atLine: 0))
+    let inner = try #require(state.fold(atLine: 1))
+    state.collapseAll()
+    #expect(!state.isCollapsed(outer))
+    #expect(state.hiddenRanges == [inner.hiddenRange])
+    state.toggle(outer)
+    state.collapseAll()
+    #expect(state.isCollapsed(outer)) // Never expands anything.
+    state.expandAll()
+    #expect(state.hiddenRanges.isEmpty)
+    #expect(!state.isCollapsed(inner))
+}
+
+@Test func collapseAllWithoutAnOutermostFoldCollapsesEverything() {
+    let text = "{\n 1\n}\n{\n 2\n}"
+    var state = FoldState()
+    state.setFolds(Fold.resolve([FoldRange(start: 0, end: 6), FoldRange(start: 7, end: 13)], in: text, lines: LineIndex(text)))
+    state.collapseAll()
+    #expect(state.hiddenRanges.count == 2)
+    state.setFolds(Array(state.folds.prefix(1)))
+    state.expandAll()
+    state.collapseAll()
+    #expect(state.hiddenRanges.count == 1)
+}

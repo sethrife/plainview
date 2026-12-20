@@ -59,7 +59,29 @@ public final class FoldingController: NSObject {
         guard let fold = state.fold(atLine: line) else { return }
         state.toggle(fold)
         relayout(from: lines.range(ofLine: line).location, to: NSMaxRange(fold.hiddenRange))
-        if state.isCollapsed(fold) { moveSelectionOut(of: fold) }
+        if state.isCollapsed(fold) { moveSelectionOut(of: fold.hiddenRange) }
+        onChange?()
+    }
+
+    public func collapseAll() { changeAll { $0.collapseAll() } }
+
+    public func expandAll() { changeAll { $0.expandAll() } }
+
+    /// Keeps the text at the top of the view in sight.
+    private func changeAll(_ change: (inout FoldState) -> Void) {
+        let before = state.hiddenRanges
+        let visible = textView.visibleRect
+        let top = textView.characterIndexForInsertion(at: NSPoint(x: visible.minX, y: visible.minY + 1))
+        change(&state)
+        guard state.hiddenRanges != before else { return }
+        relayout(from: 0, to: lines.length)
+        let selection = textView.selectedRange()
+        if let hidden = state.hiddenRange(containing: selection.location)
+            ?? state.hiddenRanges.first(where: { NSIntersectionRange($0, selection).length > 0 }) {
+            moveSelectionOut(of: hidden)
+        }
+        let anchor = state.hiddenRange(containing: top).map(endOfHeader(before:)) ?? top
+        textView.scrollRangeToVisible(NSRange(location: anchor, length: 0))
         onChange?()
     }
 
@@ -126,9 +148,8 @@ public final class FoldingController: NSObject {
         }
     }
 
-    private func moveSelectionOut(of fold: Fold) {
+    private func moveSelectionOut(of hidden: NSRange) {
         let selection = textView.selectedRange()
-        let hidden = fold.hiddenRange
         let caretInside = selection.location >= hidden.location && selection.location < NSMaxRange(hidden)
         guard caretInside || NSIntersectionRange(selection, hidden).length > 0 else { return }
         textView.setSelectedRange(NSRange(location: endOfHeader(before: hidden), length: 0))

@@ -91,7 +91,8 @@ Saved files do not reopen at launch. They are available in File > Open Recent.
 - **Status bar:** validity, cursor position, file type and encoding.
 - **Errors:** underlined in the text, with a marker beside the line number. Clicking the validity status jumps to the first error.
 - **Commands:** a menu named after the current file type, and a command palette on Shift-Cmd-P.
-- **Format:** runs only on request, from a menu item and Shift-Cmd-F.
+- **Title bar buttons:** Format, Collapse All and Expand All. They are dimmed when the file type does not support them.
+- **Format:** runs only on request, from its button, a menu item and Shift-Cmd-F.
 - **Settings:** font, tab width, line wrapping, appearance (light, dark, system), bundles on or off.
 
 ### Collapsing
@@ -100,6 +101,7 @@ Saved files do not reopen at launch. They are available in File > Open Recent.
 - The control beside a range's first line is a minus sign when expanded and a plus sign when collapsed. Clicking it toggles the range.
 - Only ranges spanning more than one line can collapse.
 - A collapsed range shows its first line followed by an ellipsis. The goal is to show the closing delimiter on the same line, as in `{ … }`. If the prototype shows this is impractical in TextKit 2, the closing line may stay visible on its own row.
+- Collapse All and Expand All are also in the View menu (Option-Shift-Cmd-Left and Right). Collapse All leaves a range that encloses all the others as it is, because collapsing it would leave a single line.
 - Collapsing is visual only. Saving, copying and Find use the full text. Find expands a collapsed match.
 - Collapse state is not remembered after a document closes.
 

@@ -23,6 +23,7 @@ public final class DocumentWindowController: NSWindowController {
     private var isReloading = false
     private var editCount = 0
     private var validation: Task<Void, Never>?
+    private var toolbar: WindowToolbar?
     private let banner: NSView
     let statusBar: NSView
 
@@ -57,6 +58,10 @@ public final class DocumentWindowController: NSWindowController {
         for view in [banner, statusBar] { fillWidth(view) }
         banner.isHidden = true
         window.contentView = stack
+        let toolbar = WindowToolbar(target: self)
+        self.toolbar = toolbar
+        window.toolbarStyle = .unifiedCompact
+        window.toolbar = toolbar.toolbar
 
         actions.showFirstProblem = { [weak self] in self?.showFirstProblem() }
         document.onTypeChange = { [weak self] in self?.applyType() }
@@ -143,6 +148,7 @@ public final class DocumentWindowController: NSWindowController {
 
     private func applyType() {
         status.typeID = bundle?.info.id ?? Document.plainTextID
+        window?.toolbar?.validateVisibleItems()
         guard let editor = surface as? EditorView else { return }
         editor.controller.grammar = bundle?.grammar
         editor.controller.diagnostics = []
@@ -197,6 +203,20 @@ public final class DocumentWindowController: NSWindowController {
     func format() async {
         guard let formatter = bundle?.formatter else { return }
         await transform(keepsCharacters: true) { .replace(try formatter.format($0, options: $1)) }
+    }
+
+    @objc func formatDocument(_ sender: Any?) { Task { await format() } }
+
+    @objc func collapseAll(_ sender: Any?) { (surface as? EditorView)?.controller.collapseAll() }
+
+    @objc func expandAll(_ sender: Any?) { (surface as? EditorView)?.controller.expandAll() }
+
+    private func isAvailable(_ action: Selector?) -> Bool {
+        switch action {
+        case #selector(formatDocument(_:)): bundle?.formatter != nil
+        case #selector(collapseAll(_:)), #selector(expandAll(_:)): bundle?.grammar != nil
+        default: true
+        }
     }
 
     func run(_ command: BundleCommand) async {
@@ -300,4 +320,10 @@ public final class DocumentWindowController: NSWindowController {
     public override func newWindowForTab(_ sender: Any?) {
         NSDocumentController.shared.newDocument(sender)
     }
+}
+
+extension DocumentWindowController: NSToolbarItemValidation, NSMenuItemValidation {
+    public func validateToolbarItem(_ item: NSToolbarItem) -> Bool { isAvailable(item.action) }
+
+    public func validateMenuItem(_ item: NSMenuItem) -> Bool { isAvailable(item.action) }
 }

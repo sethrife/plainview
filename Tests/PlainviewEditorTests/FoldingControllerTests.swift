@@ -52,6 +52,17 @@ private final class Fixture {
         #expect(fixture.textView.textLayoutManager != nil)
     }
 
+    @Test func collapseAllAndExpandAllMoveTheCaretOut() {
+        let fixture = Fixture()
+        fixture.textView.setSelectedRange(NSRange(location: fixture.offset(of: "900"), length: 0))
+        fixture.editor.controller.collapseAll()
+        #expect(fixture.shownLines == [1, 2, 3, 7, 8])
+        #expect(fixture.textView.selectedRange() == NSRange(location: fixture.offset(of: "\n    \"width\""), length: 0))
+        #expect(fixture.textView.string == sample)
+        fixture.editor.controller.expandAll()
+        #expect(fixture.shownLines == [1, 2, 3, 4, 5, 6, 7, 8])
+    }
+
     @Test func collapsingHidesLinesAndExpandingRestoresThem() {
         let fixture = Fixture()
         #expect(fixture.shownLines == [1, 2, 3, 4, 5, 6, 7, 8])
