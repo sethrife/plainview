@@ -9,11 +9,11 @@ public final class EditorView: TextSurface {
     public let gutter: GutterView
     public var textView: NSTextView { controller.textView }
 
-    public init(text: String, parse: ((String) -> [FoldRange])? = nil) {
+    public init(text: String, grammar: Grammar? = nil) {
         let (scrollView, textView) = makeScrollingTextView(text: text, textKit2: true)
 
         self.scrollView = scrollView
-        controller = FoldingController(textView: textView, parse: parse)
+        controller = FoldingController(textView: textView, grammar: grammar)
         gutter = GutterView(scrollView: scrollView, controller: controller)
         scrollView.verticalRulerView = gutter
         scrollView.hasVerticalRuler = true

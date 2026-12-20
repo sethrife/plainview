@@ -19,7 +19,6 @@ let package = Package(
         .target(name: "PlainviewEditor", dependencies: ["PlainviewKit"]),
         .target(name: "PlainviewApp", dependencies: ["PlainviewEditor", "PlainviewKit", "JSONBundle"]),
         .executableTarget(name: "Plainview", dependencies: ["PlainviewApp"]),
-        .executableTarget(name: "FoldingPrototype", dependencies: ["PlainviewEditor"]),
         .testTarget(name: "PlainviewKitTests", dependencies: ["PlainviewKit"]),
         .testTarget(name: "JSONBundleTests", dependencies: ["JSONBundle", "PlainviewKit"]),
         .testTarget(name: "PlainviewEditorTests", dependencies: ["PlainviewEditor", "PlainviewKit", "JSONBundle"]),

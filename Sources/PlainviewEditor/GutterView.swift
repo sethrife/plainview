@@ -63,7 +63,16 @@ public final class GutterView: NSRulerView {
     }
 
     public override func drawHashMarksAndLabels(in rect: NSRect) {
+        var marks: [Int: Diagnostic.Severity] = [:]
+        for problem in controller.diagnostics {
+            let line = controller.lines.line(at: problem.range.location)
+            if marks[line] != .error { marks[line] = problem.severity }
+        }
         for (line, y, height) in visibleLines() {
+            if let mark = marks[line] {
+                (mark == .error ? NSColor.systemRed : NSColor.systemOrange).setFill()
+                NSBezierPath(ovalIn: NSRect(x: 4, y: y + height / 2 - 3, width: 6, height: 6)).fill()
+            }
             drawText("\(line + 1)", rightEdge: ruleThickness - 22, y: y, height: height, color: .tertiaryLabelColor)
             if let fold = controller.state.fold(atLine: line) {
                 let sign = controller.state.isCollapsed(fold) ? "+" : "−"

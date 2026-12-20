@@ -1,5 +1,6 @@
 import AppKit
 import Testing
+import JSONBundle
 import PlainviewKit
 @testable import PlainviewEditor
 
@@ -21,7 +22,7 @@ private final class Fixture {
     var textView: NSTextView { editor.textView }
 
     init(_ text: String = sample) {
-        editor = EditorView(text: text, parse: BracketScanner.ranges)
+        editor = EditorView(text: text, grammar: JSONLanguage().grammar)
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 500),
                           styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false

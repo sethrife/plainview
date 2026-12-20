@@ -1,7 +1,7 @@
 import AppKit
 import PlainviewKit
 
-/// Connects a TextKit 2 text view to a `FoldState`.
+/// Connects a TextKit 2 text view to collapsing, coloring and error underlines.
 @MainActor
 public final class FoldingController: NSObject {
     public let textView: NSTextView
@@ -9,19 +9,41 @@ public final class FoldingController: NSObject {
     public private(set) var lines = LineIndex("")
     public var onChange: (() -> Void)?
 
-    /// The text as of the last parse.
-    private var parsedText = ""
-    private let parse: ((String) -> [FoldRange])?
+    /// Shorter texts parse at once, so colors never lag. Longer ones parse in the background.
+    public var immediateParseLimit = 100_000
+
+    /// The language used for coloring and collapsing. Nil for plain text.
+    public var grammar: Grammar? {
+        didSet {
+            tree = nil
+            state.setFolds([])
+            parse(text: textView.string, afterEdit: false)
+        }
+    }
+
+    /// Problems to underline. They move with edits until new ones are set.
+    public var diagnostics: [Diagnostic] = [] {
+        didSet {
+            guard diagnostics != oldValue else { return }
+            for problem in oldValue + diagnostics { refresh(problem.range) }
+            onChange?()
+        }
+    }
+
+    private var tree: SyntaxTree?
+    private var editCount = 0
+    private var parseTask: Task<Void, Never>?
+    private var staleRange: NSRange?
     private let layoutManager: NSTextLayoutManager
     private let contentStorage: NSTextContentStorage
 
-    public init(textView: NSTextView, parse: ((String) -> [FoldRange])? = nil) {
+    public init(textView: NSTextView, grammar: Grammar? = nil) {
         guard let layoutManager = textView.textLayoutManager,
               let contentStorage = textView.textContentStorage else {
             preconditionFailure("FoldingController needs a TextKit 2 text view")
         }
         self.textView = textView
-        self.parse = parse
+        self.grammar = grammar
         self.layoutManager = layoutManager
         self.contentStorage = contentStorage
         super.init()
@@ -30,7 +52,7 @@ public final class FoldingController: NSObject {
         textView.delegate = self
         textView.textStorage?.delegate = self
         lines = LineIndex(textView.string)
-        reparse()
+        parse(text: textView.string, afterEdit: false)
     }
 
     public func toggle(line: Int) {
@@ -49,11 +71,59 @@ public final class FoldingController: NSObject {
         onChange?()
     }
 
-    private func reparse() {
-        guard let parse else { return }
-        let text = textView.string
-        parsedText = text
-        state.setFolds(Fold.resolve(parse(text), in: text, lines: lines))
+    // MARK: Parsing
+
+    private func parse(text: String, afterEdit: Bool) {
+        parseTask?.cancel()
+        guard let grammar else {
+            if !afterEdit { refresh(NSRange(location: 0, length: lines.length)) }
+            return
+        }
+        if lines.length <= immediateParseLimit {
+            guard let new = SyntaxTree.parse(text, grammar: grammar, reusing: tree) else { return }
+            install(new, folds: Fold.resolve(new.foldRanges(), in: text, lines: lines))
+            return
+        }
+        parseTask = Task { [weak self] in
+            // Waits for a pause in typing.
+            if afterEdit { try? await Task.sleep(for: .milliseconds(50)) }
+            guard !Task.isCancelled, let self else { return }
+            let (text, lines, old, count) = (self.textView.string, self.lines, self.tree, self.editCount)
+            let result = await Task.detached(priority: .userInitiated) { () -> (SyntaxTree, [Fold])? in
+                guard let new = SyntaxTree.parse(text, grammar: grammar, reusing: old) else { return nil }
+                return (new, Fold.resolve(new.foldRanges(), in: text, lines: lines))
+            }.value
+            // If the text changed meanwhile, a newer parse is already waiting.
+            guard !Task.isCancelled, count == self.editCount, let (new, folds) = result else { return }
+            self.install(new, folds: folds)
+        }
+    }
+
+    private func install(_ new: SyntaxTree, folds: [Fold]) {
+        let hiddenBefore = state.hiddenRanges
+        let changed = tree.map { new.changedRange(from: $0) } ?? NSRange(location: 0, length: lines.length)
+        tree = new
+        state.setFolds(folds)
+        if let changed { refresh(changed) }
+        if state.hiddenRanges != hiddenBefore { refresh(NSRange(location: 0, length: lines.length)) }
+        onChange?()
+    }
+
+    /// Redraws a range once the current edit has finished.
+    private func refresh(_ range: NSRange) {
+        if let stale = staleRange {
+            staleRange = NSUnionRange(stale, range)
+            return
+        }
+        staleRange = range
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let stale = self.staleRange else { return }
+            self.staleRange = nil
+            let length = self.textView.textStorage?.length ?? 0
+            let start = min(stale.location, length)
+            self.relayout(from: start, to: max(start, min(NSMaxRange(stale), length)))
+            self.onChange?()
+        }
     }
 
     private func moveSelectionOut(of fold: Fold) {
@@ -106,6 +176,29 @@ public final class FoldingController: NSObject {
 }
 
 extension FoldingController: @MainActor NSTextContentStorageDelegate {
+    /// Colors are added to what is displayed, never to the stored text.
+    public func textContentStorage(
+        _ textContentStorage: NSTextContentStorage, textParagraphWith range: NSRange
+    ) -> NSTextParagraph? {
+        guard let storage = textContentStorage.textStorage, range.length > 0 else { return nil }
+        let tokens = tree?.tokens(in: range) ?? []
+        let problems = diagnostics.filter { NSIntersectionRange($0.range, range).length > 0 }
+        guard !tokens.isEmpty || !problems.isEmpty else { return nil }
+
+        let text = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: range))
+        func add(_ attributes: [NSAttributedString.Key: Any], _ target: NSRange) {
+            let visible = NSIntersectionRange(target, range)
+            guard visible.length > 0 else { return }
+            text.addAttributes(attributes, range: NSRange(location: visible.location - range.location, length: visible.length))
+        }
+        for token in tokens { add([.foregroundColor: TokenColors.color(for: token.kind)], token.range) }
+        for problem in problems {
+            add([.underlineStyle: NSUnderlineStyle([.thick, .patternDot]).rawValue,
+                 .underlineColor: problem.severity == .error ? NSColor.systemRed : NSColor.systemOrange], problem.range)
+        }
+        return NSTextParagraph(attributedString: text)
+    }
+
     public func textContentManager(
         _ textContentManager: NSTextContentManager,
         shouldEnumerate textElement: NSTextElement,
@@ -137,32 +230,38 @@ extension FoldingController: @MainActor NSTextLayoutManagerDelegate {
 }
 
 extension FoldingController: @MainActor NSTextStorageDelegate {
+    /// Runs before AppKit widens the range to whole paragraphs, so `editedRange` is exact.
     public func textStorage(
         _ textStorage: NSTextStorage,
-        didProcessEditing editedMask: NSTextStorageEditActions,
+        willProcessEditing editedMask: NSTextStorageEditActions,
         range editedRange: NSRange,
         changeInLength delta: Int
     ) {
         guard editedMask.contains(.editedCharacters) else { return }
+        editCount += 1
+        let linesBefore = lines.count
         lines.update(text: textStorage.string as NSString, editedRange: editedRange, delta: delta)
-        guard parse != nil else {
-            onChange?()
-            return
-        }
-        let hadHidden = !state.hiddenRanges.isEmpty
-        let exact = TextEdit.exactRange(
-            old: parsedText as NSString, new: textStorage.string as NSString, editedRange: editedRange, delta: delta)
-        state.applyEdit(editedRange: exact, delta: delta)
-        reparse()
-        if hadHidden {
-            // Editing can expand or move folds; refresh once this edit has finished.
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.relayout(from: 0, to: self.textView.textStorage?.length ?? 0)
-                self.onChange?()
-            }
+        diagnostics = diagnostics.compactMap { $0.moved(by: editedRange, delta: delta) }
+
+        let hiddenBefore = state.hiddenRanges
+        state.applyEdit(editedRange: editedRange, delta: delta, lineDelta: lines.count - linesBefore)
+        if !hiddenBefore.isEmpty { refresh(NSRange(location: 0, length: lines.length)) }
+        tree = tree?.edited(editedRange, delta: delta)
+        if grammar != nil {
+            let text = lines.length <= immediateParseLimit ? textStorage.string : ""
+            parse(text: text, afterEdit: true)
         }
         onChange?()
+    }
+}
+
+extension Diagnostic {
+    /// Follows an edit. Nil when the edit touched the problem itself.
+    func moved(by editedRange: NSRange, delta: Int) -> Diagnostic? {
+        if editedRange.location >= NSMaxRange(range) { return self }
+        guard NSMaxRange(editedRange) - delta <= range.location else { return nil }
+        let moved = NSRange(location: range.location + delta, length: range.length)
+        return Diagnostic(range: moved, severity: severity, message: message)
     }
 }
 
