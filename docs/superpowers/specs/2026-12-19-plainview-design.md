@@ -87,6 +87,7 @@ Saved files do not reopen at launch. They are available in File > Open Recent.
 
 ## Interface
 
+- **Icon:** a yellow sun rising over two lines of text, on green. `Icon/AppIcon.icon` is an Icon Composer file, and the build compiles it.
 - **Window:** tabs on top, line numbers and collapse controls on the left, status bar at the bottom.
 - **Status bar:** validity, cursor position, file type and encoding.
 - **Errors:** underlined in the text, with a marker beside the line number. Clicking the validity status jumps to the first error.
