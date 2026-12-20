@@ -14,11 +14,14 @@ public struct BundleInfo: Sendable, Hashable, Identifiable {
     public let name: String
     /// Lowercase, without the dot.
     public let fileExtensions: [String]
+    /// How many spaces the Tab key indents by. Nil means it inserts a tab.
+    public let indentWidth: Int?
 
-    public init(id: String, name: String, fileExtensions: [String]) {
+    public init(id: String, name: String, fileExtensions: [String], indentWidth: Int? = nil) {
         self.id = id
         self.name = name
         self.fileExtensions = fileExtensions
+        self.indentWidth = indentWidth
     }
 }
 

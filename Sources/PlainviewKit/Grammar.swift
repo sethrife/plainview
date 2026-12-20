@@ -38,7 +38,10 @@ public struct SyntaxTree: Sendable {
         let result = parser.parse(tree: old?.tree) { byte, _ in
             byte < data.count ? data[byte..<min(byte + 65536, data.count)] : nil
         }
-        return result?.copy().map { SyntaxTree(tree: $0, grammar: grammar) }
+        guard let tree = result?.copy() else { return nil }
+        // Tree-sitter can reuse damaged parts of an old tree, even after the text is valid again.
+        if old != nil, tree.rootNode?.hasError != false { return parse(text, grammar: grammar) }
+        return SyntaxTree(tree: tree, grammar: grammar)
     }
 
     /// Moves everything after an edit. `editedRange` is in the new text; `delta` is the change in length.

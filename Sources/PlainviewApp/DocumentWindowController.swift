@@ -151,6 +151,7 @@ public final class DocumentWindowController: NSWindowController {
         window?.toolbar?.validateVisibleItems()
         guard let editor = surface as? EditorView else { return }
         editor.controller.grammar = bundle?.grammar
+        editor.controller.indentWidth = bundle?.info.indentWidth
         editor.controller.diagnostics = []
         status.diagnostics = nil
         validate()

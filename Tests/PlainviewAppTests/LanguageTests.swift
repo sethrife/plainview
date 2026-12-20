@@ -119,6 +119,19 @@ extension AppTests {
             #expect(window.surface.textView.string == #"{"a":1}"#)
             let draft = try #require(testController.documents.compactMap { $0 as? Document }.first { $0.text == "a: 1\n" })
             #expect(draft.isPlainviewDraft)
+            #expect(draft.bundle?.info.id == "yaml")
+            draft.close()
+            try FileManager.default.removeItem(at: try #require(draft.fileURL))
+        }
+
+        @Test func convertingYAMLSaysThatCommentsAreLost() async throws {
+            let (_, window) = try open("a: 1 # one\n", name: "a.yml")
+            #expect(window.status.typeID == "yaml")
+            #expect((window.surface as? EditorView)?.controller.indentWidth == 2)
+            await window.run(try command("yaml.toJSON", window))
+            let draft = try #require(testController.documents.compactMap { $0 as? Document }.first { $0.text == "{\n    \"a\": 1\n}\n" })
+            #expect(draft.bundle?.info.id == "json")
+            guard case .notice = draft.problem else { Issue.record("no notice"); return }
             draft.close()
             try FileManager.default.removeItem(at: try #require(draft.fileURL))
         }

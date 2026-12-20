@@ -63,6 +63,21 @@ import PlainviewKit
         #expect(controller.state.hiddenRanges.count == 1)
     }
 
+    @Test func tabInsertsSpacesWhenTheLanguageWantsThem() {
+        let editor = EditorView(text: "a")
+        func pressTab(at offset: Int) {
+            editor.textView.setSelectedRange(NSRange(location: offset, length: 0))
+            editor.textView.doCommand(by: #selector(NSResponder.insertTab(_:)))
+        }
+        pressTab(at: 0)
+        #expect(editor.textView.string == "\ta")
+        editor.controller.indentWidth = 2
+        pressTab(at: 2)
+        #expect(editor.textView.string == "\ta  ")
+        pressTab(at: 1)
+        #expect(editor.textView.string == "\t a  ")
+    }
+
     @Test func problemsAreUnderlinedAndMoveWithEdits() {
         let editor = EditorView(text: "[1,\n x]", grammar: JSONLanguage().grammar)
         editor.controller.diagnostics = [Diagnostic(range: NSRange(location: 5, length: 1), message: "bad")]
