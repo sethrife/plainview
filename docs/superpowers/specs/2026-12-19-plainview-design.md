@@ -140,11 +140,11 @@ Saved files do not reopen at launch. They are available in File > Open Recent.
 
 ## Releases
 
-- A release script, run locally, takes a version number, runs the tests, builds a universal app (Apple silicon and Intel), signs it, and packages it as a DMG.
+- A release script, run locally, takes a version number, runs the tests, builds a universal app (Apple silicon and Intel), signs it, and packages it as a DMG. It then opens the DMG and checks the app inside, including that both versions run where the Mac allows it.
 - Signing has two modes. Without a Developer ID certificate, the script signs ad hoc, and the release notes explain how to allow the app in System Settings > Privacy & Security. With a certificate configured, it signs with Developer ID and notarizes the app and DMG.
 - There is no Apple Developer account yet. Early releases use ad hoc signing. Getting an account is recommended before sharing Plainview widely, and needs no code changes.
-- A separate publish step tags the version and uploads the DMG to GitHub Releases with release notes. It runs only when the user asks.
-- Each release includes the license notices of the Tree-sitter packages, Yams and libyaml.
+- A separate publish step tags the version and uploads the DMG to GitHub Releases with release notes. It runs only when the user asks, and publishes only after the version is typed to confirm.
+- Each release includes the license notices of the Tree-sitter packages, Yams and libyaml. They appear in the About window.
 - Versions follow semantic versioning, starting at 0.1.0.
 - The project stays in local git until the user decides to create the GitHub repository. Publishing depends on that; building the DMG does not.
 - Anyone can download releases only if the repository is public.
