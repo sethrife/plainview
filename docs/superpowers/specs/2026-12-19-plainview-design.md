@@ -120,15 +120,17 @@ Saved files do not reopen at launch. They are available in File > Open Recent.
 
 - **Highlight:** as JSON, plus comments, anchors and tags.
 - **Collapse:** nested blocks, lists, multi-line strings.
-- **Format:** makes small edits to indentation and spacing instead of regenerating the file, so comments survive. It compares the parsed data before and after, and cancels if anything differs.
-- **Validate:** syntax errors, duplicate keys, tab indentation.
-- **Commands:** Sort Keys, Convert to JSON. Sort Keys moves comments with their entries and cancels if it cannot do so safely.
+- **Format:** makes small edits to indentation and spacing instead of regenerating the file, so comments survive. It compares the parsed data and the comments before and after, and cancels if anything differs. Nested blocks, including lists under a key, are indented by two spaces, whatever the tab width setting.
+- **Validate:** syntax errors, duplicate keys, tab indentation. All are errors, because YAML does not allow duplicate keys.
+- **Tab key:** inserts spaces up to the next multiple of two, because YAML does not allow tabs for indentation.
+- **Commands:** Sort Keys, Convert to JSON. Sort Keys also formats the document. It moves comments with their entries and cancels if it cannot do so safely, for example when an alias would come before its anchor. Convert to JSON follows aliases and `<<` merges, and reads values by YAML 1.2, so `yes` and `no` are text.
+- Nesting deeper than 500 levels is reported as an error.
 
 ### Shared rules
 
 - Formatting and commands never change an invalid document. They jump to the error instead.
 - Each format or command is one undo step.
-- Convert opens a new draft and leaves the original alone. Converting YAML to JSON tells the user that comments are lost. It refuses, with an explanation, input that JSON cannot represent, such as multiple documents.
+- Convert opens a new draft and leaves the original alone. Converting YAML to JSON tells the user that comments are lost. It refuses, with an explanation, input that JSON cannot represent, such as multiple documents, custom tags or `.inf`.
 
 ## Reliability
 
@@ -142,7 +144,7 @@ Saved files do not reopen at launch. They are available in File > Open Recent.
 - Signing has two modes. Without a Developer ID certificate, the script signs ad hoc, and the release notes explain how to allow the app in System Settings > Privacy & Security. With a certificate configured, it signs with Developer ID and notarizes the app and DMG.
 - There is no Apple Developer account yet. Early releases use ad hoc signing. Getting an account is recommended before sharing Plainview widely, and needs no code changes.
 - A separate publish step tags the version and uploads the DMG to GitHub Releases with release notes. It runs only when the user asks.
-- Each release includes the license notices of the Tree-sitter packages it contains.
+- Each release includes the license notices of the Tree-sitter packages, Yams and libyaml.
 - Versions follow semantic versioning, starting at 0.1.0.
 - The project stays in local git until the user decides to create the GitHub repository. Publishing depends on that; building the DMG does not.
 - Anyone can download releases only if the repository is public.
