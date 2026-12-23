@@ -22,7 +22,7 @@ private func expanded(original: String = "{b}") -> ExpandedRecords {
 private func edit(_ text: inout String, _ records: inout ExpandedRecords, _ range: NSRange, _ replacement: String) {
     text = (text as NSString).replacingCharacters(in: range, with: replacement)
     records.applyEdit(editedRange: NSRange(location: range.location, length: replacement.utf16.count),
-                      delta: replacement.utf16.count - range.length)
+                      delta: replacement.utf16.count - range.length, in: text as NSString)
 }
 
 private func fileText(_ text: String, _ records: ExpandedRecords) -> String {
@@ -67,7 +67,8 @@ private func fileText(_ text: String, _ records: ExpandedRecords) -> String {
     edit(&text, &records, NSRange(location: 2, length: 4), "")
     #expect(text == "{a  b\n}\n{c}\n")
     let record = try #require(records.records.first)
-    #expect(record.range == NSRange(location: 2, length: 5))
+    // The record moves back to the start of its line, so it stays whole lines.
+    #expect(record.range == NSRange(location: 0, length: 7))
     #expect(record.isChanged)
     #expect(fileText(text, records) == "{ab}\n{c}\n")
 }
@@ -135,4 +136,118 @@ private func fileText(_ text: String, _ records: ExpandedRecords) -> String {
 
 @Test func joinedTrimsAndDropsEmptyLines() {
     #expect(ExpandedRecords.joined("{\n  \"a\": 1,\n\n  x\n}") == "{ \"a\": 1, x }")
+}
+
+/// The second line of "{a}\n{b}\n{c}\n" expanded, at {4,6}.
+private let shortEditor = "{a}\n{\n b\n}\n{c}\n"
+
+private func shortExpanded(_ text: String = shortEditor, at range: NSRange = NSRange(location: 4, length: 6)) -> ExpandedRecords {
+    var records = ExpandedRecords()
+    records.add(range: range, original: "{b}")
+    return records
+}
+
+@Test func retypingTheLineBreakAfterARecordKeepsTheLinesApart() {
+    var (text, records) = (shortEditor, shortExpanded())
+    edit(&text, &records, NSRange(location: 9, length: 2), "}\n")
+    #expect(text == shortEditor)
+    #expect(records.records.first?.range == NSRange(location: 4, length: 6))
+    #expect(fileText(text, records) == "{a}\n{b}\n{c}\n")
+}
+
+@Test func retypingTheLineBreakBeforeARecordKeepsTheLinesApart() {
+    var (text, records) = (shortEditor, shortExpanded())
+    edit(&text, &records, NSRange(location: 3, length: 2), "\n{")
+    #expect(text == shortEditor)
+    #expect(records.records.first?.range == NSRange(location: 4, length: 6))
+    #expect(fileText(text, records) == "{a}\n{b}\n{c}\n")
+}
+
+@Test func pastingLinesOverARecordsEndKeepsThemOutOfTheRecord() {
+    let start = "{\n b\n}\n{c}\n"
+    var (text, records) = (start, shortExpanded(start, at: NSRange(location: 0, length: 6)))
+    edit(&text, &records, NSRange(location: 4, length: 3), "}\n{\"new\":1}\n")
+    #expect(records.records.first?.range == NSRange(location: 0, length: 5))
+    #expect(fileText(text, records) == "{b}\n{\"new\":1}\n{c}\n")
+}
+
+@Test func pastingLinesOverARecordsStartKeepsThemOutOfTheRecord() {
+    var (text, records) = (shortEditor, shortExpanded())
+    edit(&text, &records, NSRange(location: 2, length: 3), "}\n[0]\n{")
+    #expect(text == "{a}\n[0]\n{\n b\n}\n{c}\n")
+    #expect(records.records.first?.range == NSRange(location: 8, length: 6))
+    #expect(fileText(text, records) == "{a}\n[0]\n{b}\n{c}\n")
+}
+
+@Test func everyKindOfLineBreakSeparatesRecords() {
+    var (text, records) = (shortEditor, shortExpanded())
+    edit(&text, &records, NSRange(location: 2, length: 3), "}\u{2028}[0]\u{2029}{")
+    #expect(records.records.first?.range == NSRange(location: 8, length: 6))
+    #expect(fileText(text, records) == "{a}\u{2028}[0]\u{2029}{b}\n{c}\n")
+}
+
+@Test func anEditOverARecordsEndTakesInTheRestOfTheLine() {
+    var (text, records) = (shortEditor, shortExpanded())
+    edit(&text, &records, NSRange(location: 9, length: 3), "}")
+    #expect(text == "{a}\n{\n b\n}c}\n")
+    #expect(records.records.first?.range == NSRange(location: 4, length: 8))
+    #expect(records.records.first?.isChanged == true)
+}
+
+@Test func anEditCoveringARecordRemovesItAndKeepsTheText() {
+    var (text, records) = (shortEditor, shortExpanded())
+    edit(&text, &records, NSRange(location: 4, length: 6), "[\n1\n]")
+    #expect(records.isEmpty)
+    #expect(fileText(text, records) == "{a}\n[\n1\n]\n{c}\n")
+    (text, records) = (shortEditor, shortExpanded())
+    edit(&text, &records, NSRange(location: 3, length: 8), "\n")
+    #expect(records.isEmpty)
+    #expect(text == "{a}\n{c}\n")
+}
+
+/// Two records: "{\n a\n}" at {0,6} and "{\n b\n}" at {7,6}, with loosely spaced originals.
+private func twoRecords() -> (String, ExpandedRecords) {
+    var records = ExpandedRecords()
+    records.add(range: NSRange(location: 0, length: 6), original: "{ \"a\" }")
+    records.add(range: NSRange(location: 7, length: 6), original: "{ \"b\" }")
+    return ("{\n a\n}\n{\n b\n}\n", records)
+}
+
+@Test func deletingTheFirstRecordLeavesTheNextOneUnchanged() {
+    var (text, records) = twoRecords()
+    edit(&text, &records, NSRange(location: 0, length: 7), "")
+    #expect(records.records.map(\.range) == [NSRange(location: 0, length: 6)])
+    #expect(records.records.first?.isChanged == false)
+    #expect(fileText(text, records) == "{ \"b\" }\n")
+}
+
+@Test func deletingTheSecondRecordLeavesTheFirstOneUnchanged() {
+    var (text, records) = twoRecords()
+    edit(&text, &records, NSRange(location: 6, length: 7), "")
+    #expect(records.records.map(\.range) == [NSRange(location: 0, length: 6)])
+    #expect(records.records.first?.isChanged == false)
+    #expect(fileText(text, records) == "{ \"a\" }\n")
+}
+
+@Test func addingOverAnExistingRecordIsRefused() {
+    var records = ExpandedRecords()
+    records.add(range: NSRange(location: 10, length: 5), original: "x")
+    let around = records.add(range: NSRange(location: 5, length: 20), original: "y")
+    #expect(!around)
+    let inside = records.add(range: NSRange(location: 11, length: 2), original: "y")
+    #expect(!inside)
+    #expect(records.records.count == 1)
+}
+
+@Test func withoutRecordsTheFileTextIsTheEditorText() {
+    let mapped = ExpandedRecords().fileText(of: editor, collapse: collapse)
+    #expect(mapped.text == editor)
+    #expect(mapped.pieces.isEmpty)
+}
+
+@Test func problemsRunningIntoARecordAreLeftOut() {
+    let mapped = expanded().fileText(of: editor, collapse: collapse)
+    let problems = [Diagnostic(range: NSRange(location: 2, length: 4), message: "Runs into the record."),
+                    Diagnostic(range: NSRange(location: 1, length: 2), message: "Before it.")]
+    #expect(mapped.editorDiagnostics(problems) == [Diagnostic(range: NSRange(location: 1, length: 2), message: "Before it.")])
 }

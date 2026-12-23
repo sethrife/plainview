@@ -166,4 +166,38 @@ private final class Fixture {
         fixture.records.expand(line: 0)
         #expect(fixture.textView.string == sample)
     }
+
+    @Test func retypingTheLineBreakAfterARecordKeepsTheBlankLine() {
+        let fixture = Fixture()
+        fixture.records.toggle(line: 1)
+        let close = fixture.offset(of: "  ]\n}") + 4
+        fixture.textView.insertText("}\n", replacementRange: NSRange(location: close, length: 2))
+        #expect(fixture.textView.string == expandedSample)
+        #expect(fixture.records.savedText == "{\"a\":1}\n{\"b\":[1,2]}\n\n{\"c\":3}\n")
+    }
+
+    @Test func replacingSeveralMatchesIsRefusedWhileRecordsAreExpanded() {
+        let fixture = Fixture()
+        let two = [NSValue(range: NSRange(location: 0, length: 1)), NSValue(range: NSRange(location: 2, length: 1))]
+        #expect(fixture.textView.shouldChangeText(inRanges: two, replacementStrings: ["x", "y"]))
+        fixture.textView.didChangeText()
+        fixture.records.toggle(line: 1)
+        #expect(!fixture.textView.shouldChangeText(inRanges: two, replacementStrings: ["x", "y"]))
+        #expect(fixture.notices == [RecordEditor.batchNotice])
+        #expect(fixture.textView.shouldChangeText(inRanges: [two[0]], replacementStrings: ["x"]))
+        fixture.textView.didChangeText()
+        #expect(fixture.notices.count == 1)
+    }
+
+    @Test func pastingStillWorksWhileRecordsAreExpanded() {
+        let fixture = Fixture()
+        fixture.records.toggle(line: 1)
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("PlainviewTests-\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+        pasteboard.clearContents()
+        pasteboard.setString(", 3", forType: .string)
+        fixture.textView.setSelectedRange(NSRange(location: fixture.offset(of: "    2") + 5, length: 0))
+        #expect(fixture.textView.readSelection(from: pasteboard, type: .string))
+        #expect(fixture.records.savedText == "{\"a\":1}\n{\"b\":[1,2,3]}\n\n{\"c\":3}\n")
+    }
 }

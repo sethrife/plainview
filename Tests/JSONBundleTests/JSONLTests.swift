@@ -108,6 +108,13 @@ private func format(_ text: String) throws -> String {
         #expect(JSONLines.maxDiagnostics == 1000)
     }
 
+    @Test func blankLineWarningsDoNotHideALaterError() {
+        let found = problems("[1]\n" + String(repeating: "\n", count: 1200) + "{x}")
+        #expect(found.filter { $0.severity == .warning }.count == JSONLines.maxDiagnostics)
+        #expect(found.filter { $0.severity == .error }.count == 1)
+        #expect(found.last?.severity == .error)
+    }
+
     @Test func expanderReportsEmptyText() throws {
         let expander = try #require(jsonl.recordExpander)
         #expect(!expander.validate("  ").isEmpty)

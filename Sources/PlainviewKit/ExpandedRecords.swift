@@ -28,11 +28,12 @@ public struct ExpandedRecords: Sendable, Equatable {
     }
 
     /// Adds a record for text that was just put in place of `original`.
-    /// False when the limit is reached or another record is there.
+    /// False when the limit is reached or the range touches or overlaps another record.
     @discardableResult
     public mutating func add(range: NSRange, original: String) -> Bool {
-        guard !isFull, record(containing: range.location) == nil, record(containing: NSMaxRange(range)) == nil
-        else { return false }
+        guard !isFull, !records.contains(where: {
+            $0.range.location <= NSMaxRange(range) && range.location <= NSMaxRange($0.range)
+        }) else { return false }
         records.append(Record(range: range, original: original, isChanged: false))
         records.sort { $0.range.location < $1.range.location }
         return true
@@ -42,10 +43,21 @@ public struct ExpandedRecords: Sendable, Equatable {
         records.removeAll { $0.range.location == location }
     }
 
-    /// Follows an edit. `editedRange` is in the new text; `delta` is the change in length.
-    public mutating func applyEdit(editedRange: NSRange, delta: Int) {
+    /// Follows an edit. `editedRange` is in the new text, `delta` is the change in length, and `text` is the new text.
+    ///
+    /// An edit before a record moves it, and one after it leaves it alone. An edit inside a record changes it.
+    /// An edit covering a whole record removes the record and keeps the new text as typed.
+    /// An edit across a record's start or end changes the record, which then runs from the start of the line
+    /// where its text now begins to the end of the line where it now ends, and never takes in a line break
+    /// that the edit put before or after it.
+    ///
+    /// So every record starts at a line start, ends at the end of a line's contents, and never begins or ends
+    /// with a line break. `fileLine(ofEditorLine:lines:)` relies on this, and so does saving: collapsing a record
+    /// removes its line breaks, which must never be the ones between file lines.
+    public mutating func applyEdit(editedRange: NSRange, delta: Int, in text: NSString) {
         let start = editedRange.location
-        let oldEnd = NSMaxRange(editedRange) - delta
+        let editEnd = NSMaxRange(editedRange)
+        let oldEnd = editEnd - delta
         var moved: [Record] = []
         for var record in records {
             let recordStart = record.range.location
@@ -54,15 +66,25 @@ public struct ExpandedRecords: Sendable, Equatable {
                 record.range.location += delta
             } else if start >= recordEnd {
                 // Entirely after the record.
+            } else if start <= recordStart && oldEnd >= recordEnd {
+                // Covers the whole record.
+                continue
             } else if start >= recordStart && oldEnd <= recordEnd {
                 record.range.length += delta
                 record.isChanged = true
+            } else if start < recordStart {
+                // Crosses the start: begin at the line where the record's text now begins, which is after
+                // the last line break in the inserted text, if there is one.
+                let newStart = lineStart(of: editEnd, in: text)
+                record.range = NSRange(location: newStart, length: recordEnd + delta - newStart)
+                record.isChanged = true
             } else {
-                let newStart = min(recordStart, start)
-                let newEnd = oldEnd <= recordEnd ? recordEnd + delta : NSMaxRange(editedRange)
-                record.range = NSRange(location: newStart, length: newEnd - newStart)
+                // Crosses the end: stop before the first line break in the inserted text, or at the end of the line.
+                let newEnd = contentsEnd(of: start, in: text)
+                record.range = NSRange(location: recordStart, length: newEnd - recordStart)
                 record.isChanged = true
             }
+            guard record.range.length > 0 else { continue }
             if let last = moved.last, NSMaxRange(last.range) >= record.range.location {
                 let end = max(NSMaxRange(last.range), NSMaxRange(record.range))
                 moved[moved.count - 1].range = NSRange(location: last.range.location, length: end - last.range.location)
@@ -71,11 +93,26 @@ public struct ExpandedRecords: Sendable, Equatable {
                 moved.append(record)
             }
         }
-        records = moved.filter { $0.range.length > 0 }
+        records = moved
+    }
+
+    /// The start of the line containing `offset`. Line breaks are the ones `NSString` and `LineIndex` use.
+    private func lineStart(of offset: Int, in text: NSString) -> Int {
+        var lineStart = 0
+        text.getLineStart(&lineStart, end: nil, contentsEnd: nil, for: NSRange(location: offset, length: 0))
+        return lineStart
+    }
+
+    /// The end of the contents, before the line break, of the line containing `offset`.
+    private func contentsEnd(of offset: Int, in text: NSString) -> Int {
+        var contentsEnd = 0
+        text.getLineStart(nil, end: nil, contentsEnd: &contentsEnd, for: NSRange(location: offset, length: 0))
+        return contentsEnd
     }
 
     /// The zero-based file line of an editor line, and whether it is the first line of its record.
     /// Lines outside records count as first lines. `lines` must match the editor text.
+    /// Relies on every record being whole lines; see `applyEdit(editedRange:delta:in:)`.
     public func fileLine(ofEditorLine line: Int, lines: LineIndex) -> (line: Int, isFirst: Bool) {
         var removed = 0
         for record in records {
@@ -91,15 +128,15 @@ public struct ExpandedRecords: Sendable, Equatable {
     /// The text to save. An unchanged record gives back its original line, a valid one is collapsed,
     /// and an invalid one has its lines joined, so nothing typed is lost.
     public func fileText(of text: String, collapse: (String) throws -> String) -> FileText {
+        guard !records.isEmpty else { return FileText(text: text, pieces: []) }
         let string = text as NSString
         var output = ""
         var pieces: [FileText.Piece] = []
         var cursor = 0
         var length = 0
         for record in records {
-            let before = string.substring(with: NSRange(location: cursor, length: record.range.location - cursor))
-            output += before
-            length += before.utf16.count
+            output += string.substring(with: NSRange(location: cursor, length: record.range.location - cursor))
+            length += record.range.location - cursor
             let body = string.substring(with: record.range)
             let line = record.isChanged ? ((try? collapse(body)) ?? Self.joined(body)) : record.original
             pieces.append(FileText.Piece(editor: record.range, file: NSRange(location: length, length: line.utf16.count)))
@@ -152,11 +189,14 @@ public struct FileText: Sendable, Equatable {
         return offset + shift
     }
 
-    /// Moves problems found in the file text to the editor text. Problems inside a record are left out,
-    /// because they are found again by checking the record's own text.
+    /// Moves problems found in the file text to the editor text. Problems inside or running into a record
+    /// are left out, because they are found again by checking the record's own text.
     public func editorDiagnostics(_ problems: [Diagnostic]) -> [Diagnostic] {
         problems.compactMap { problem in
-            if pieces.contains(where: { NSLocationInRange(problem.range.location, $0.file) }) { return nil }
+            if pieces.contains(where: { piece in
+                NSLocationInRange(problem.range.location, piece.file)
+                    || (problem.range.location < piece.file.location && NSMaxRange(problem.range) > piece.file.location)
+            }) { return nil }
             let range = NSRange(location: editorOffset(ofFileOffset: problem.range.location), length: problem.range.length)
             return Diagnostic(range: range, severity: problem.severity, message: problem.message)
         }

@@ -33,6 +33,7 @@ The editor text can contain expanded records, while the file text always has one
   - compact JSON, if it was changed and is valid;
   - its lines, each trimmed and then joined with single spaces, if it was changed and is invalid. Nothing typed is lost, and error checking shows that line as invalid.
 - **Autosave and drafts** write the file text, so quitting or a crash while records are expanded leaves a valid file as long as every expanded record is valid. Encoding and line endings are kept.
+- **Whole lines:** an expanded record always covers whole lines. An edit across its edge never pulls in the line break that separates it from the lines around it, and an edit covering the whole record turns it back into plain text as typed. While records are expanded, replacing more than one match at once (Replace All) is refused with a notice to collapse them first.
 - **Line numbers** in the gutter are file lines: the first line of an expanded record shows its file line number, and the lines inside it show none. Lines after an expanded record keep their file line numbers.
 - **Error positions:** the validator runs on the file text. `ExpandedRecords` moves each error to the editor text. An error in an expanded record comes from checking that record's own text as JSON, so it points into the expanded text.
 - **Commands on the whole file** (Format, Sort Keys) collapse every expanded record and run on the file text, as one undo step. If an expanded record is invalid, they show its error and change nothing.

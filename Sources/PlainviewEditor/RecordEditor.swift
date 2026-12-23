@@ -6,6 +6,7 @@ import PlainviewKit
 @MainActor
 public final class RecordEditor {
     public static let limitNotice = "You can expand up to 10 records at a time. Collapse one first."
+    public static let batchNotice = "Collapse the expanded records before replacing more than one match."
 
     private let controller: FoldingController
     private var textView: NSTextView { controller.textView }
@@ -27,8 +28,15 @@ public final class RecordEditor {
     public init(controller: FoldingController) {
         self.controller = controller
         controller.onEdit = { [weak self] range, delta in
-            self?.cached = nil
-            self?.records.applyEdit(editedRange: range, delta: delta)
+            guard let self else { return }
+            cached = nil
+            records.applyEdit(editedRange: range, delta: delta, in: textView.string as NSString)
+        }
+        controller.allowsChange = { [weak self] ranges in
+            guard let self, ranges.count > 1, !records.isEmpty else { return true }
+            // A batch, such as Replace All, is reported as one edit over everything between the matches.
+            onNotice?(Self.batchNotice)
+            return false
         }
         controller.recordMark = { [weak self] in self?.mark(onLine: $0) }
         controller.onRecordToggle = { [weak self] in self?.toggle(line: $0) }

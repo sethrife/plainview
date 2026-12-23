@@ -77,33 +77,45 @@ enum JSONLines {
         return lines
     }
 
-    /// The most diagnostics `problems(in:)` returns; the editor scans the list linearly when it draws.
+    /// The most errors, and separately the most warnings, `problems(in:)` returns; the editor scans the list linearly when it draws.
     static let maxDiagnostics = 1000
 
-    /// Errors and warnings on every line, up to `maxDiagnostics`. Call on a large stack.
+    /// Errors and warnings on every line, in order, with up to `maxDiagnostics` of each,
+    /// so warnings never hide a later error. Call on a large stack.
     static func problems(in text: String) -> [Diagnostic] {
         let lines = split(text)
         let lineIndex = LineIndex(text)
         let lastRecord = lines.lastIndex { !$0.isBlank }
         var found: [Diagnostic] = []
+        var (errors, warnings) = (0, 0)
+        func add(_ problem: Diagnostic) {
+            if problem.severity == .error {
+                guard errors < maxDiagnostics else { return }
+                errors += 1
+            } else {
+                guard warnings < maxDiagnostics else { return }
+                warnings += 1
+            }
+            found.append(problem)
+        }
         for line in lines {
-            if found.count >= maxDiagnostics { break }
+            if errors >= maxDiagnostics { break }
             let number = lineIndex.line(at: line.location)
             if line.isBlank {
-                if let lastRecord, line.location < lines[lastRecord].location {
-                    found.append(Diagnostic(
+                if warnings < maxDiagnostics, let lastRecord, line.location < lines[lastRecord].location {
+                    add(Diagnostic(
                         range: NSRange(location: line.location, length: max(1, line.text.utf16.count)),
                         severity: .warning, message: "Line \(number + 1): JSONL doesn't allow blank lines."))
                 }
                 continue
             }
             do {
-                found += try JSONReader.read(line.text).warnings.map { $0.on(line, number: number) }
+                try JSONReader.read(line.text).warnings.forEach { add($0.on(line, number: number)) }
             } catch let problem as Diagnostic {
-                found.append(problem.on(line, number: number))
+                add(problem.on(line, number: number))
             } catch {}
         }
-        return Array(found.prefix(maxDiagnostics))
+        return found
     }
 
     /// Writes every record with `write`, one per line, without blank lines. Throws the first problem.

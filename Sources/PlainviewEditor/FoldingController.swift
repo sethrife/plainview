@@ -29,6 +29,9 @@ public final class FoldingController: NSObject {
     /// Called when the record control on a line is clicked.
     public var onRecordToggle: ((Int) -> Void)?
 
+    /// Whether the text view may replace these ranges, checked before every change. Nil allows every change.
+    public var allowsChange: (([NSRange]) -> Bool)?
+
     /// The one-based number to show for a line, or nil for none. Without it, each line shows its own number.
     public var lineLabel: ((Int) -> Int?)?
 
@@ -313,6 +316,14 @@ extension Diagnostic {
 }
 
 extension FoldingController: NSTextViewDelegate {
+    public func textView(
+        _ textView: NSTextView,
+        shouldChangeTextInRanges affectedRanges: [NSValue],
+        replacementStrings: [String]?
+    ) -> Bool {
+        allowsChange?(affectedRanges.map(\.rangeValue)) ?? true
+    }
+
     public func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
         guard selector == #selector(NSResponder.insertTab(_:)), let indentWidth else { return false }
         let selection = textView.selectedRange()
