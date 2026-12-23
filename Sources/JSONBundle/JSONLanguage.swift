@@ -14,16 +14,16 @@ public struct JSONLanguage: LanguageBundle {
 
     /// The grammar, built once.
     static let sharedGrammar: Grammar? = try? Grammar(
-            language: Language(language: tree_sitter_json()),
-            highlights: """
-                (string) @string
-                (pair key: (string) @key)
-                (number) @number
-                [(true) (false) (null)] @literal
-                (comment) @comment
-                (escape_sequence) @escape
-                """,
-            foldTypes: ["object", "array"])
+        language: Language(language: tree_sitter_json()),
+        highlights: """
+            (string) @string
+            (pair key: (string) @key)
+            (number) @number
+            [(true) (false) (null)] @literal
+            (comment) @comment
+            (escape_sequence) @escape
+            """,
+        foldTypes: ["object", "array"])
 
     public let commands = [
         BundleCommand(id: "json.minify", title: "Minify") { text, _ in

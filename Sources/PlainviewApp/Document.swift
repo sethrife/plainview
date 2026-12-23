@@ -19,6 +19,8 @@ public final class Document: NSDocument {
     }
     private var loadedText = ""
     var textSource: (() -> String)?
+    /// The start of `text`, up to a length in UTF-16 units, without working out the rest.
+    var textPrefixSource: ((Int) -> String)?
     public private(set) var format = TextFormat.standard
     public private(set) var problem: Problem? { didSet { onStateChange?() } }
     var onReload: (() -> Void)?
@@ -52,7 +54,7 @@ public final class Document: NSDocument {
     public var isPlainviewDraft: Bool { drafts.contains(fileURL) }
 
     public override var displayName: String! {
-        get { isPlainviewDraft ? DraftStore.name(for: text.prefix(4096)) : super.displayName }
+        get { isPlainviewDraft ? DraftStore.name(for: textPrefixSource?(4096) ?? String(text.prefix(4096))) : super.displayName }
         set { super.displayName = newValue }
     }
 

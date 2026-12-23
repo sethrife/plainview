@@ -19,7 +19,8 @@ public final class RecordEditor {
     /// True between a change that removes whole records and its edit, which then registers undo for the records.
     private var removesRecords = false
 
-    /// Nil turns records off: no controls, and expanded records save with their lines joined.
+    /// Nil means nothing more can expand. Records already expanded, such as ones an undo brings back after
+    /// the file type changed, keep working: they show their control, collapse, and save with their lines joined.
     /// Setting it doesn't collapse anything: the caller collapses every record first, as the window does.
     public var expander: (any RecordExpander)? {
         didSet {
@@ -73,23 +74,33 @@ public final class RecordEditor {
     /// The file text and where each record is in it. Kept until the next edit.
     public var fileText: FileText {
         if let cached { return cached }
-        let expander = expander
-        let made = records.fileText(of: textView.string) { text in
-            guard let expander else { return ExpandedRecords.joined(text) }
-            return try expander.collapse(text)
-        }
+        let made = records.fileText(of: textView.string, collapse: collapseText)
         cached = made
         return made
+    }
+
+    /// The first `length` UTF-16 units of the text to save, such as for a draft's title.
+    /// Only works out as much of the file text as it needs.
+    public func savedPrefix(_ length: Int) -> String {
+        records.filePrefix(of: textView.string, length: length, collapse: collapseText)
+    }
+
+    private func collapseText(_ text: String) throws -> String {
+        guard let expander else { return ExpandedRecords.joined(text) }
+        return try expander.collapse(text)
     }
 
     /// Problems found in `file`, moved to the editor, and each expanded record's own problems.
     /// `file` must match the current text.
     public func editorDiagnostics(_ found: [Diagnostic], in file: FileText) -> [Diagnostic] {
-        guard let expander, !records.isEmpty else { return found }
-        let string = textView.string as NSString
+        guard !records.isEmpty else { return found }
         var result = file.editorDiagnostics(found)
-        for record in records.records {
-            result += expander.validate(string.substring(with: record.range)).map { $0.offset(by: record.range.location) }
+        if let expander {
+            let string = textView.string as NSString
+            for record in records.records {
+                result += expander.validate(string.substring(with: record.range))
+                    .map { named($0.offset(by: record.range.location)) }
+            }
         }
         return result.sorted { $0.range.location < $1.range.location }
     }
@@ -112,14 +123,18 @@ public final class RecordEditor {
 
     // MARK: Gutter
 
+    /// ▾ on the first line of an expanded record, even without an expander, and ▸ on a line that can expand.
     func mark(onLine line: Int) -> RecordMark? {
-        guard expander != nil, line < controller.lines.count else { return nil }
+        guard line >= 0, line < controller.lines.count else { return nil }
         let start = controller.lines.starts[line]
         if let record = records.record(containing: start) {
             return controller.lines.line(at: record.range.location) == line ? .expanded : nil
         }
-        let text = (textView.string as NSString).substring(with: contentRange(ofLine: line))
-        return text.allSatisfy(\.isWhitespace) ? nil : .collapsed
+        guard expander != nil else { return nil }
+        // Blank means only whitespace, as for `Character.isWhitespace`, found without copying the line.
+        let visible = (textView.string as NSString).rangeOfCharacter(
+            from: CharacterSet.whitespacesAndNewlines.inverted, options: [], range: contentRange(ofLine: line))
+        return visible.location == NSNotFound ? nil : .collapsed
     }
 
     /// The one-based file line to show, or nil inside an expanded record.
@@ -168,7 +183,7 @@ public final class RecordEditor {
         do {
             expanded = try expander.expand(original, options: options())
         } catch let problem as Diagnostic {
-            onProblem?(problem.offset(by: range.location))
+            onProblem?(named(problem.offset(by: range.location)))
             return
         } catch {
             return
@@ -219,9 +234,9 @@ public final class RecordEditor {
     }
 
     /// Replaces the whole text, such as with the result of a command on the file text, and forgets every record.
-    /// The undo step has no name, so the caller names it, such as after the command.
-    public func replaceAll(with text: String) {
-        replace(NSRange(location: 0, length: (textView.string as NSString).length), with: text, actionName: nil) {
+    /// The caller names the undo step, such as after the command.
+    public func replaceAll(with text: String, actionName: String? = nil) {
+        replace(NSRange(location: 0, length: (textView.string as NSString).length), with: text, actionName: actionName) {
             $0 = ExpandedRecords()
         }
     }
@@ -248,10 +263,16 @@ public final class RecordEditor {
         do {
             return .success(try expander.collapse(text))
         } catch let problem as Diagnostic {
-            return .failure(problem.offset(by: record.range.location))
+            return .failure(named(problem.offset(by: record.range.location)))
         } catch {
-            return .failure(Diagnostic(range: record.range, message: error.localizedDescription))
+            return .failure(named(Diagnostic(range: record.range, message: error.localizedDescription)))
         }
+    }
+
+    /// Names the file line of a problem in the editor text, as the file's own problems do.
+    private func named(_ problem: Diagnostic) -> Diagnostic {
+        let line = fileLine(ofEditorLine: controller.lines.line(at: problem.range.location))
+        return Diagnostic(range: problem.range, severity: problem.severity, message: "Line \(line): \(problem.message)")
     }
 
     /// A line's range without its line ending.

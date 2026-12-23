@@ -265,3 +265,24 @@ private func twoRecords() -> (String, ExpandedRecords) {
 @Test func joinedKeepsLineSeparatorsInsideStrings() {
     #expect(ExpandedRecords.joined("{\n \"x\u{2028}y\u{2029}z\u{0B}\u{0C}\"\r\n}") == "{ \"x\u{2028}y\u{2029}z\u{0B}\u{0C}\" }")
 }
+
+@Test func theFilePrefixStopsEarly() {
+    var collapsed = 0
+    let records = expanded()
+    let prefix = records.filePrefix(of: editor, length: 6) { collapsed += 1; return try collapse($0) }
+    #expect(prefix == "{a}\n{b")
+    #expect(collapsed == 0) // An unchanged record gives back its original line.
+    #expect(records.filePrefix(of: editor, length: 2, collapse: collapse) == "{a")
+    #expect(records.filePrefix(of: editor, length: 100, collapse: collapse) == file)
+    #expect(ExpandedRecords().filePrefix(of: "é😀x", length: 2, collapse: collapse) == "é")
+}
+
+@Test func fileTextKeepsUTF16Offsets() {
+    var records = ExpandedRecords()
+    let text = "é😀\n{\n b\n}\né\n"
+    records.add(range: NSRange(location: 4, length: 6), original: "{b}")
+    let mapped = records.fileText(of: text, collapse: collapse)
+    #expect(mapped.text == "é😀\n{b}\né\n")
+    #expect(mapped.pieces.map(\.editor) == [NSRange(location: 4, length: 6)])
+    #expect(mapped.pieces.map(\.file) == [NSRange(location: 4, length: 3)])
+}

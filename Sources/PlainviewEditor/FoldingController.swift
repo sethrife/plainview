@@ -35,6 +35,7 @@ public final class FoldingController: NSObject {
     /// The one-based number to show for a line, or nil for none. Without it, each line shows its own number.
     public var lineLabel: ((Int) -> Int?)?
 
+    /// The one-based number the gutter shows for a zero-based line, or nil for none, such as inside an expanded record.
     public func number(ofLine line: Int) -> Int? {
         guard let lineLabel else { return line + 1 }
         return lineLabel(line)

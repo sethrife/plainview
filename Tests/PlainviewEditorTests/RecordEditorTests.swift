@@ -77,7 +77,8 @@ private final class Fixture {
         #expect(fixture.records.records.records.count == 1)
         let problem = try #require(fixture.problems.first)
         #expect(NSLocationInRange(problem.range.location, try #require(fixture.records.records.records.first).range))
-        #expect(fixture.records.firstProblem != nil)
+        #expect(fixture.records.firstProblem?.message.hasPrefix("Line 2: ") == true)
+        #expect(problem.message.hasPrefix("Line 2: "))
     }
 
     @Test func undoAndRedoRestoreTheRecords() {
@@ -113,6 +114,7 @@ private final class Fixture {
         fixture.records.expand(line: 0)
         #expect(fixture.problems.count == 1)
         #expect(fixture.problems.first?.range.location == 1)
+        #expect(fixture.problems.first?.message.hasPrefix("Line 1: ") == true)
         fixture.records.expand(line: 1)
         #expect(fixture.textView.string == "{x}\n\n[1]")
         #expect(fixture.records.mark(onLine: 1) == nil)
@@ -157,7 +159,8 @@ private final class Fixture {
         file = fixture.records.fileText
         found = fixture.records.editorDiagnostics(validator.validate(file.text), in: file)
         #expect(found.count == 2)
-        #expect(found.first?.message.hasPrefix("Line") == false)
+        // The record's own problem names its file line, like the file's problems do.
+        #expect(found.map { $0.message.prefix(8) } == ["Line 2: ", "Line 3: "])
     }
 
     @Test func withoutAnExpanderThereAreNoControls() {
@@ -425,5 +428,33 @@ private final class Fixture {
         fixture.undo.redo()
         #expect(fixture.records.records.records.count == 1)
         #expect(fixture.records.savedText == batch)
+    }
+
+    @Test func theSavedPrefixIsTheStartOfTheFileText() {
+        let fixture = Fixture()
+        #expect(fixture.records.savedPrefix(5) == "{\"a\":")
+        fixture.records.toggle(line: 1)
+        #expect(fixture.records.savedPrefix(12) == String(sample.prefix(12)))
+        #expect(fixture.records.savedPrefix(4096) == sample)
+        #expect(fixture.records.savedPrefix(3) == "{\"a")
+    }
+
+    @Test func recordsKeepWorkingWithoutAnExpander() {
+        let fixture = Fixture()
+        fixture.records.toggle(line: 1)
+        fixture.records.expander = nil
+        #expect(fixture.records.mark(onLine: 1) == .expanded)
+        #expect(fixture.records.mark(onLine: 0) == nil)
+        let file = fixture.records.fileText
+        let after = Diagnostic(range: NSRange(location: (sample as NSString).range(of: "{\"c\"").location, length: 1), message: "After.")
+        #expect(fixture.records.editorDiagnostics([after], in: file).map(\.range.location) == [fixture.offset(of: "{\"c\"")])
+        fixture.records.toggle(line: 1)
+        #expect(fixture.textView.string == sample)
+        #expect(fixture.records.records.isEmpty)
+    }
+
+    @Test func blankLinesHaveNoControl() {
+        let fixture = Fixture("[1]\n \t\u{0B}\u{A0}\n[2]\n")
+        #expect((0..<3).map { fixture.records.mark(onLine: $0) } == [.collapsed, nil, .collapsed])
     }
 }

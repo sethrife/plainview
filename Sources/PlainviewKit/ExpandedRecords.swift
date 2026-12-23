@@ -141,23 +141,42 @@ public struct ExpandedRecords: Sendable, Equatable {
     /// and an invalid one has its lines joined, so nothing typed is lost.
     public func fileText(of text: String, collapse: (String) throws -> String) -> FileText {
         guard !records.isEmpty else { return FileText(text: text, pieces: []) }
+        let (output, pieces) = build(text as NSString, upTo: nil, collapse: collapse)
+        return FileText(text: output as String, pieces: pieces)
+    }
+
+    /// The first `length` UTF-16 units of the file text, or all of it if shorter, without splitting a character.
+    /// Only collapses the records it needs, so it stays fast however long the text is.
+    public func filePrefix(of text: String, length: Int, collapse: (String) throws -> String) -> String {
         let string = text as NSString
-        var output = ""
+        let output = records.first.map { $0.range.location < length } == true
+            ? build(string, upTo: length, collapse: collapse).text : string
+        guard output.length > length else { return output as String }
+        let cut = output.rangeOfComposedCharacterSequence(at: length).location
+        return output.substring(to: cut)
+    }
+
+    /// Builds the file text, stopping once it is at least `limit` long. Appending to an `NSMutableString` keeps
+    /// the text in UTF-16, which is much faster than appending to a `String` when the text isn't ASCII.
+    private func build(_ string: NSString, upTo limit: Int?,
+                       collapse: (String) throws -> String) -> (text: NSMutableString, pieces: [FileText.Piece]) {
+        let output = NSMutableString(capacity: string.length)
         var pieces: [FileText.Piece] = []
         var cursor = 0
-        var length = 0
         for record in records {
-            output += string.substring(with: NSRange(location: cursor, length: record.range.location - cursor))
-            length += record.range.location - cursor
+            if let limit, output.length >= limit { return (output, pieces) }
+            output.append(string.substring(with: NSRange(location: cursor, length: record.range.location - cursor)))
             let body = string.substring(with: record.range)
             let line = record.isChanged ? ((try? collapse(body)) ?? Self.joined(body)) : record.original
-            pieces.append(FileText.Piece(editor: record.range, file: NSRange(location: length, length: line.utf16.count)))
-            output += line
-            length += line.utf16.count
+            pieces.append(FileText.Piece(editor: record.range, file: NSRange(location: output.length, length: line.utf16.count)))
+            output.append(line)
             cursor = NSMaxRange(record.range)
         }
-        output += string.substring(from: cursor)
-        return FileText(text: output, pieces: pieces)
+        let rest = string.length - cursor
+        // A little past the limit, so the caller can cut it without splitting a character.
+        let wanted = limit.map { min(rest, max(0, $0 - output.length) + 16) } ?? rest
+        output.append(string.substring(with: NSRange(location: cursor, length: wanted)))
+        return (output, pieces)
     }
 
     /// The lines of `text`, trimmed, without empty ones, joined with single spaces.
