@@ -16,3 +16,7 @@ private struct Minimal: LanguageBundle {
     #expect(registry.bundle(forExtension: "") == nil)
     #expect(registry.bundle(id: "x")?.info.name == "X")
 }
+
+@Test func bundlesHaveNoRecordExpanderByDefault() {
+    #expect(Minimal().recordExpander == nil)
+}
