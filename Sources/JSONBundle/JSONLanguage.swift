@@ -10,8 +10,10 @@ public struct JSONLanguage: LanguageBundle {
     public let formatter: (any TextFormatter)? = JSONFormatter()
     public let validator: (any TextValidator)? = JSONValidator()
 
-    public init() {
-        grammar = try? Grammar(
+    public init() { grammar = Self.sharedGrammar }
+
+    /// The grammar, built once.
+    static let sharedGrammar: Grammar? = try? Grammar(
             language: Language(language: tree_sitter_json()),
             highlights: """
                 (string) @string
@@ -22,7 +24,6 @@ public struct JSONLanguage: LanguageBundle {
                 (escape_sequence) @escape
                 """,
             foldTypes: ["object", "array"])
-    }
 
     public let commands = [
         BundleCommand(id: "json.minify", title: "Minify") { text, _ in

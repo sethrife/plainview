@@ -4,7 +4,7 @@ import PlainviewKit
 /// JSON Lines: one JSON value per line.
 public struct JSONLLanguage: LanguageBundle {
     public let info = BundleInfo(id: "jsonl", name: "JSONL", fileExtensions: ["jsonl", "ndjson"])
-    public let grammar: Grammar? = JSONLanguage().grammar
+    public let grammar: Grammar? = JSONLanguage.sharedGrammar
     public let formatter: (any TextFormatter)? = JSONLFormatter()
     public let validator: (any TextValidator)? = JSONLValidator()
     public let recordExpander: (any RecordExpander)? = JSONRecordExpander()
@@ -30,7 +30,7 @@ struct JSONLValidator: TextValidator {
     }
 }
 
-/// Turns one JSONL line into indented JSON and back.
+/// Expands one JSON value, the record of a JSONL line, into indented JSON and collapses it back.
 struct JSONRecordExpander: RecordExpander {
     func expand(_ line: String, options: FormatOptions) throws -> String {
         try withLargeStack { JSONWriter.pretty(try JSONReader.read(line).value, indent: options.tabWidth) }
@@ -40,7 +40,9 @@ struct JSONRecordExpander: RecordExpander {
         try withLargeStack { JSONWriter.minified(try JSONReader.read(text).value) }
     }
 
-    func validate(_ text: String) -> [Diagnostic] { JSONValidator().validate(text) }
+    func validate(_ text: String) -> [Diagnostic] {
+        do { return try withLargeStack { try JSONReader.read(text).warnings } } catch let problem as Diagnostic { return [problem] } catch { return [] }
+    }
 }
 
 /// Splits JSONL text into lines and checks or rewrites them one at a time.
@@ -49,10 +51,13 @@ enum JSONLines {
         let text: String
         /// UTF-16 offset of the first character.
         let location: Int
-        var isBlank: Bool { text.allSatisfy(\.isWhitespace) }
+        /// JSON whitespace only: space, tab, line feed and carriage return.
+        var isBlank: Bool { text.utf16.allSatisfy { $0 == 0x20 || $0 == 0x09 || $0 == 0x0A || $0 == 0x0D } }
     }
 
     /// Every line, including an empty one after a final line break. Accepts `\n`, `\r\n` and `\r`.
+    /// Only these break records; U+2028 and friends are valid inside JSON strings.
+    /// A bare `\r` ends a line to match the editor, though `TextFile` turns `\r` and `\r\n` into `\n` on load anyway.
     static func split(_ text: String) -> [Line] {
         let units = Array(text.utf16)
         var lines: [Line] = []
@@ -72,14 +77,20 @@ enum JSONLines {
         return lines
     }
 
-    /// Errors and warnings on every line. Call on a large stack.
+    /// The most diagnostics `problems(in:)` returns; the editor scans the list linearly when it draws.
+    static let maxDiagnostics = 1000
+
+    /// Errors and warnings on every line, up to `maxDiagnostics`. Call on a large stack.
     static func problems(in text: String) -> [Diagnostic] {
         let lines = split(text)
+        let lineIndex = LineIndex(text)
         let lastRecord = lines.lastIndex { !$0.isBlank }
         var found: [Diagnostic] = []
-        for (number, line) in lines.enumerated() {
+        for line in lines {
+            if found.count >= maxDiagnostics { break }
+            let number = lineIndex.line(at: line.location)
             if line.isBlank {
-                if let lastRecord, number < lastRecord {
+                if let lastRecord, line.location < lines[lastRecord].location {
                     found.append(Diagnostic(
                         range: NSRange(location: line.location, length: max(1, line.text.utf16.count)),
                         severity: .warning, message: "Line \(number + 1): JSONL doesn't allow blank lines."))
@@ -92,21 +103,25 @@ enum JSONLines {
                 found.append(problem.on(line, number: number))
             } catch {}
         }
-        return found
+        return Array(found.prefix(maxDiagnostics))
     }
 
     /// Writes every record with `write`, one per line, without blank lines. Throws the first problem.
     static func rewrite(_ text: String, _ write: @escaping @Sendable (JSONValue) -> String) throws -> String {
         try withLargeStack {
+            let lines = split(text)
+            let lineIndex = LineIndex(text)
             var output: [String] = []
-            for (number, line) in split(text).enumerated() where !line.isBlank {
+            for line in lines where !line.isBlank {
+                let number = lineIndex.line(at: line.location)
                 do {
                     output.append(write(try JSONReader.read(line.text).value))
                 } catch let problem as Diagnostic {
                     throw problem.on(line, number: number)
                 }
             }
-            let ending = text.last?.isNewline == true && !output.isEmpty ? "\n" : ""
+            let lastRecord = lines.lastIndex { !$0.isBlank }
+            let ending = lastRecord.map { $0 < lines.count - 1 } == true ? "\n" : ""
             return output.joined(separator: "\n") + ending
         }
     }
