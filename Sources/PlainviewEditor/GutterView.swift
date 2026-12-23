@@ -1,7 +1,7 @@
 import AppKit
 import PlainviewKit
 
-/// Draws line numbers and the − and + collapse controls.
+/// Draws line numbers, the − and + collapse controls, and the ▸ and ▾ record controls.
 public final class GutterView: NSRulerView {
     private let controller: FoldingController
     private let font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
@@ -73,8 +73,13 @@ public final class GutterView: NSRulerView {
                 (mark == .error ? NSColor.systemRed : NSColor.systemOrange).setFill()
                 NSBezierPath(ovalIn: NSRect(x: 4, y: y + height / 2 - 3, width: 6, height: 6)).fill()
             }
-            drawText("\(line + 1)", rightEdge: ruleThickness - 22, y: y, height: height, color: .tertiaryLabelColor)
-            if let fold = controller.state.fold(atLine: line) {
+            if let number = controller.number(ofLine: line) {
+                drawText("\(number)", rightEdge: ruleThickness - 22, y: y, height: height, color: .tertiaryLabelColor)
+            }
+            if let record = controller.recordMark?(line) {
+                let sign = record == .expanded ? "▾" : "▸"
+                drawText(sign, rightEdge: ruleThickness - 8, y: y, height: height, color: .secondaryLabelColor)
+            } else if let fold = controller.state.fold(atLine: line) {
                 let sign = controller.state.isCollapsed(fold) ? "+" : "−"
                 drawText(sign, rightEdge: ruleThickness - 8, y: y, height: height, color: .secondaryLabelColor)
             }
@@ -91,6 +96,15 @@ public final class GutterView: NSRulerView {
         let point = convert(event.locationInWindow, from: nil)
         guard point.x >= ruleThickness - 22,
               let hit = visibleLines().first(where: { point.y >= $0.y && point.y < $0.y + $0.height }) else { return }
-        controller.toggle(line: hit.line)
+        clickControl(onLine: hit.line)
+    }
+
+    /// A record control toggles the record; otherwise the line's fold toggles.
+    func clickControl(onLine line: Int) {
+        if controller.recordMark?(line) != nil {
+            controller.onRecordToggle?(line)
+        } else {
+            controller.toggle(line: line)
+        }
     }
 }

@@ -1,6 +1,11 @@
 import AppKit
 import PlainviewKit
 
+/// The control shown in the gutter on a record line, such as a JSONL line.
+public enum RecordMark: Sendable {
+    case collapsed, expanded
+}
+
 /// Connects a TextKit 2 text view to collapsing, coloring and error underlines.
 @MainActor
 public final class FoldingController: NSObject {
@@ -14,6 +19,23 @@ public final class FoldingController: NSObject {
 
     /// How many spaces the Tab key indents by. Nil inserts a tab.
     public var indentWidth: Int?
+
+    /// Called for every change to the text, with the exact edited range in the new text and the change in length.
+    public var onEdit: ((NSRange, Int) -> Void)?
+
+    /// The record control for a line, shown instead of a collapse control. Nil for none.
+    public var recordMark: ((Int) -> RecordMark?)?
+
+    /// Called when the record control on a line is clicked.
+    public var onRecordToggle: ((Int) -> Void)?
+
+    /// The one-based number to show for a line, or nil for none. Without it, each line shows its own number.
+    public var lineLabel: ((Int) -> Int?)?
+
+    public func number(ofLine line: Int) -> Int? {
+        guard let lineLabel else { return line + 1 }
+        return lineLabel(line)
+    }
 
     /// The language used for coloring and collapsing. Nil for plain text.
     public var grammar: Grammar? {
@@ -265,6 +287,7 @@ extension FoldingController: @MainActor NSTextStorageDelegate {
         editCount += 1
         let linesBefore = lines.count
         lines.update(text: textStorage.string as NSString, editedRange: editedRange, delta: delta)
+        onEdit?(editedRange, delta)
         diagnostics = diagnostics.compactMap { $0.moved(by: editedRange, delta: delta) }
 
         let hiddenBefore = state.hiddenRanges
