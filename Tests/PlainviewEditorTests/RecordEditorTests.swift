@@ -5,6 +5,7 @@ import PlainviewKit
 @testable import PlainviewEditor
 
 private let sample = "{\"a\":1}\n{\"b\": [1, 2]}\n\n{\"c\":3}\n"
+private let expandedBody = "{\n  \"b\": [\n    1,\n    2\n  ]\n}"
 private let expandedSample = "{\"a\":1}\n{\n  \"b\": [\n    1,\n    2\n  ]\n}\n\n{\"c\":3}\n"
 
 @MainActor
@@ -183,7 +184,7 @@ private final class Fixture {
         fixture.textView.didChangeText()
         fixture.records.toggle(line: 1)
         #expect(!fixture.textView.shouldChangeText(inRanges: two, replacementStrings: ["x", "y"]))
-        #expect(fixture.notices == [RecordEditor.batchNotice])
+        #expect(fixture.notices == ["Collapse the expanded records first to edit several places at once."])
         #expect(fixture.textView.shouldChangeText(inRanges: [two[0]], replacementStrings: ["x"]))
         fixture.textView.didChangeText()
         #expect(fixture.notices.count == 1)
@@ -199,5 +200,149 @@ private final class Fixture {
         fixture.textView.setSelectedRange(NSRange(location: fixture.offset(of: "    2") + 5, length: 0))
         #expect(fixture.textView.readSelection(from: pasteboard, type: .string))
         #expect(fixture.records.savedText == "{\"a\":1}\n{\"b\":[1,2,3]}\n\n{\"c\":3}\n")
+    }
+
+    @Test func collapseAllWithOnlyInvalidRecordsMakesNoUndoStep() {
+        let fixture = Fixture()
+        fixture.records.toggle(line: 1)
+        fixture.endEvent()
+        fixture.type("x", at: fixture.offset(of: "    2") + 5)
+        fixture.endEvent()
+        #expect(!fixture.records.collapseAll())
+        fixture.endEvent()
+        #expect(fixture.problems.count == 1)
+        fixture.undo.undo()
+        #expect(fixture.textView.string == expandedSample)
+        #expect(fixture.records.records.records.count == 1)
+    }
+
+    @Test func undoAndRedoFollowTypingAroundARecord() {
+        let fixture = Fixture()
+        let record = NSRange(location: 9, length: expandedBody.utf16.count)
+        fixture.type("z", at: 0)
+        fixture.endEvent()
+        fixture.records.toggle(line: 1)
+        fixture.endEvent()
+        fixture.type(", 3", at: fixture.offset(of: "    2") + 5)
+        fixture.endEvent()
+        #expect(fixture.records.records.records.first?.range == NSRange(location: 9, length: record.length + 3))
+
+        fixture.undo.undo()
+        #expect(fixture.textView.string == "z" + expandedSample)
+        #expect(fixture.records.records.records.map(\.range) == [record])
+        #expect(fixture.records.savedText == "z{\"a\":1}\n{\"b\":[1,2]}\n\n{\"c\":3}\n")
+        fixture.undo.undo()
+        #expect(fixture.textView.string == "z" + sample)
+        #expect(fixture.records.records.isEmpty)
+        fixture.undo.undo()
+        #expect(fixture.textView.string == sample)
+        #expect(fixture.records.records.isEmpty)
+
+        fixture.undo.redo()
+        #expect(fixture.textView.string == "z" + sample)
+        #expect(fixture.records.records.isEmpty)
+        fixture.undo.redo()
+        #expect(fixture.textView.string == "z" + expandedSample)
+        #expect(fixture.records.records.records.map(\.range) == [record])
+        #expect(fixture.records.savedText == "z" + sample)
+    }
+
+    @Test func undoAndRedoFollowExpandTypeAndCollapse() {
+        let fixture = Fixture()
+        let typed = expandedSample.replacingOccurrences(of: "    2\n", with: "    2, 3\n")
+        let collapsed = "{\"a\":1}\n{\"b\":[1,2,3]}\n\n{\"c\":3}\n"
+        fixture.records.toggle(line: 1)
+        fixture.endEvent()
+        fixture.type(", 3", at: fixture.offset(of: "    2") + 5)
+        fixture.endEvent()
+        fixture.records.toggle(line: 1)
+        fixture.endEvent()
+        #expect(fixture.textView.string == collapsed)
+        #expect(fixture.records.records.isEmpty)
+
+        fixture.undo.undo()
+        #expect(fixture.textView.string == typed)
+        #expect(fixture.records.records.records.first?.isChanged == true)
+        #expect(fixture.records.savedText == collapsed)
+        fixture.undo.undo()
+        #expect(fixture.textView.string == expandedSample)
+        #expect(fixture.records.records.records.count == 1)
+        fixture.undo.undo()
+        #expect(fixture.textView.string == sample)
+        #expect(fixture.records.records.isEmpty)
+
+        fixture.undo.redo()
+        #expect(fixture.textView.string == expandedSample)
+        #expect(fixture.records.records.records.first?.isChanged == false)
+        #expect(fixture.records.savedText == sample)
+        fixture.undo.redo()
+        #expect(fixture.textView.string == typed)
+        #expect(fixture.records.savedText == collapsed)
+        fixture.undo.redo()
+        #expect(fixture.textView.string == collapsed)
+        #expect(fixture.records.records.isEmpty)
+    }
+
+    @Test func aPartialCollapseAllCollapsesTheValidRecordsAndUndoesInOneStep() {
+        let fixture = Fixture()
+        fixture.records.expand(line: 3)
+        fixture.endEvent()
+        fixture.records.expand(line: 1)
+        fixture.endEvent()
+        fixture.type("x", at: fixture.offset(of: "    2") + 5)
+        fixture.endEvent()
+        let before = fixture.textView.string
+        #expect(!fixture.records.collapseAll())
+        fixture.endEvent()
+        #expect(fixture.textView.string.hasSuffix("\n\n{\"c\":3}\n"))
+        #expect(fixture.records.records.records.count == 1)
+        let problem = fixture.problems.last
+        #expect(problem.map { NSLocationInRange($0.range.location, fixture.records.records.records[0].range) } == true)
+        fixture.undo.undo()
+        #expect(fixture.textView.string == before)
+        #expect(fixture.records.records.records.count == 2)
+    }
+
+    @Test func aRefusedChangeMakesNoUndoStep() {
+        let fixture = Fixture()
+        fixture.editor.controller.allowsChange = { _ in false }
+        fixture.records.expand(line: 1)
+        #expect(fixture.textView.string == sample)
+        #expect(fixture.records.records.isEmpty)
+        #expect(!fixture.undo.canUndo)
+    }
+
+    @Test func changingTheExpanderWorksOutTheFileTextAgain() {
+        let fixture = Fixture()
+        fixture.records.toggle(line: 1)
+        fixture.type(", 3", at: fixture.offset(of: "    2") + 5)
+        #expect(fixture.records.fileText.text == "{\"a\":1}\n{\"b\":[1,2,3]}\n\n{\"c\":3}\n")
+        fixture.records.expander = nil
+        #expect(fixture.records.fileText.text == "{\"a\":1}\n{ \"b\": [ 1, 2, 3 ] }\n\n{\"c\":3}\n")
+    }
+
+    @Test func negativeLinesAreIgnored() {
+        let fixture = Fixture()
+        fixture.records.toggle(line: -1)
+        fixture.records.expand(line: -1)
+        #expect(fixture.textView.string == sample)
+    }
+
+    @Test func undoStepsAreNamed() {
+        let fixture = Fixture()
+        fixture.records.toggle(line: 1)
+        fixture.endEvent()
+        #expect(fixture.undo.undoActionName == "Expand Record")
+        fixture.records.toggle(line: 1)
+        fixture.endEvent()
+        #expect(fixture.undo.undoActionName == "Collapse Record")
+        fixture.records.expand(line: 1)
+        fixture.endEvent()
+        fixture.records.collapseAll()
+        fixture.endEvent()
+        #expect(fixture.undo.undoActionName == "Collapse All Records")
+        fixture.records.replaceAll(with: "[]\n")
+        fixture.endEvent()
+        #expect(fixture.undo.undoActionName == "")
     }
 }

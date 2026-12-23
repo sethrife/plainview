@@ -6,16 +6,22 @@ import PlainviewKit
 @MainActor
 public final class RecordEditor {
     public static let limitNotice = "You can expand up to 10 records at a time. Collapse one first."
-    public static let batchNotice = "Collapse the expanded records before replacing more than one match."
+    /// Shown when a change to several places at once, such as Replace All, several selections or Writing Tools,
+    /// is refused while records are expanded.
+    public static let batchNotice = "Collapse the expanded records first to edit several places at once."
 
     private let controller: FoldingController
     private var textView: NSTextView { controller.textView }
     public private(set) var records = ExpandedRecords()
     private var cached: FileText?
 
-    /// Nil turns records off: no controls, and nothing to collapse when saving.
+    /// Nil turns records off: no controls, and expanded records save with their lines joined.
+    /// Setting it doesn't collapse anything: the caller collapses every record first, as the window does.
     public var expander: (any RecordExpander)? {
-        didSet { controller.onChange?() }
+        didSet {
+            cached = nil
+            controller.onChange?()
+        }
     }
 
     /// Options for expanding, read each time.
@@ -34,7 +40,7 @@ public final class RecordEditor {
         }
         controller.allowsChange = { [weak self] ranges in
             guard let self, ranges.count > 1, !records.isEmpty else { return true }
-            // A batch, such as Replace All, is reported as one edit over everything between the matches.
+            // A change to several places, such as Replace All, is reported as one edit over everything between them.
             onNotice?(Self.batchNotice)
             return false
         }
@@ -84,6 +90,7 @@ public final class RecordEditor {
     }
 
     /// Forgets every record, after the text was replaced from disk.
+    /// The caller must also clear the undo stack, as the window's reload does: undo would restore records that no longer exist.
     public func reset() {
         records = ExpandedRecords()
         cached = nil
@@ -117,7 +124,7 @@ public final class RecordEditor {
     // MARK: Expanding and collapsing
 
     public func toggle(line: Int) {
-        if line < controller.lines.count, let record = records.record(containing: controller.lines.starts[line]),
+        if line >= 0, line < controller.lines.count, let record = records.record(containing: controller.lines.starts[line]),
            controller.lines.line(at: record.range.location) == line {
             collapse(record)
         } else {
@@ -135,7 +142,7 @@ public final class RecordEditor {
     }
 
     public func expand(line: Int) {
-        guard let expander, line < controller.lines.count else { return }
+        guard let expander, line >= 0, line < controller.lines.count else { return }
         let range = contentRange(ofLine: line)
         guard records.record(containing: range.location) == nil else { return }
         let original = (textView.string as NSString).substring(with: range)
@@ -153,8 +160,10 @@ public final class RecordEditor {
         } catch {
             return
         }
-        replace(range, with: expanded) {
-            $0.add(range: NSRange(location: range.location, length: expanded.utf16.count), original: original)
+        replace(range, with: expanded, actionName: "Expand Record") {
+            let added = $0.add(range: NSRange(location: range.location, length: expanded.utf16.count), original: original)
+            // An expansion that isn't tracked would be saved as several lines.
+            assert(added, "The expanded record could not be added.")
         }
     }
 
@@ -163,7 +172,7 @@ public final class RecordEditor {
     public func collapse(_ record: ExpandedRecords.Record) -> Bool {
         switch collapsed(record) {
         case .success(let line):
-            replace(record.range, with: line) { $0.remove(at: record.range.location) }
+            replace(record.range, with: line, actionName: "Collapse Record") { $0.remove(at: record.range.location) }
             return true
         case .failure(let problem):
             onProblem?(problem)
@@ -171,24 +180,35 @@ public final class RecordEditor {
         }
     }
 
-    /// Collapses every valid record as one undo step. False when one is invalid; invalid ones stay expanded.
+    /// Collapses every valid record as one undo step. False when one is invalid: invalid ones stay expanded,
+    /// and the first one's problem is shown. When none can collapse, nothing changes and there is no undo step.
     @discardableResult
     public func collapseAll() -> Bool {
         guard !records.isEmpty else { return true }
-        let undo = textView.undoManager
-        undo?.beginUndoGrouping()
-        defer { undo?.endUndoGrouping() }
-        var allValid = true
-        // From the end, so the ranges of the records still to do stay right.
-        for record in records.records.reversed() {
-            if !collapse(record) { allValid = false }
+        var valid: [(record: ExpandedRecords.Record, line: String)] = []
+        for record in records.records {
+            if case .success(let line) = collapsed(record) { valid.append((record, line)) }
         }
-        return allValid
+        if !valid.isEmpty {
+            let undo = textView.undoManager
+            undo?.beginUndoGrouping()
+            // From the end, so the ranges of the records still to do stay right.
+            for (record, line) in valid.reversed() {
+                replace(record.range, with: line, actionName: nil) { $0.remove(at: record.range.location) }
+            }
+            undo?.setActionName("Collapse All Records")
+            undo?.endUndoGrouping()
+        }
+        // Worked out after collapsing, so its range fits the text as it is now.
+        guard let problem = firstProblem else { return true }
+        onProblem?(problem)
+        return false
     }
 
     /// Replaces the whole text, such as with the result of a command on the file text, and forgets every record.
+    /// The undo step has no name, so the caller names it, such as after the command.
     public func replaceAll(with text: String) {
-        replace(NSRange(location: 0, length: (textView.string as NSString).length), with: text) {
+        replace(NSRange(location: 0, length: (textView.string as NSString).length), with: text, actionName: nil) {
             $0 = ExpandedRecords()
         }
     }
@@ -219,19 +239,24 @@ public final class RecordEditor {
     }
 
     /// Replaces text and updates the records as one undo step. See "Undo" in the plan's background.
-    private func replace(_ range: NSRange, with string: String, then update: (inout ExpandedRecords) -> Void) {
+    /// A refused change does nothing and makes no undo step.
+    private func replace(_ range: NSRange, with string: String, actionName: String?,
+                         then update: (inout ExpandedRecords) -> Void) {
+        // NSTextView registers its own undo in `shouldChangeText`, after the action restoring the records
+        // from before, which must come first. So ask first whether the text view would refuse the change.
+        guard textView.isEditable, controller.allowsChange?([range]) ?? true else { return }
         let undo = textView.undoManager
         textView.breakUndoCoalescing()
         undo?.beginUndoGrouping()
+        defer { undo?.endUndoGrouping() }
         registerUndo(restoring: records)
-        if textView.shouldChangeText(in: range, replacementString: string) {
-            textView.textStorage?.replaceCharacters(in: range, with: string)
-            textView.didChangeText()
-            update(&records)
-            cached = nil
-        }
+        guard textView.shouldChangeText(in: range, replacementString: string) else { return }
+        textView.textStorage?.replaceCharacters(in: range, with: string)
+        textView.didChangeText()
+        update(&records)
+        cached = nil
         registerUndo(restoring: records)
-        undo?.endUndoGrouping()
+        if let actionName { undo?.setActionName(actionName) }
         controller.onChange?()
     }
 

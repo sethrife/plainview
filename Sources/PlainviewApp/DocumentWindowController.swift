@@ -131,6 +131,8 @@ public final class DocumentWindowController: NSWindowController {
             NotificationCenter.default.removeObserver(self, name: nil, object: surface.textView)
             NotificationCenter.default.removeObserver(self, name: nil, object: surface.textView.textStorage)
             let index = stack.arrangedSubviews.firstIndex(of: surface.scrollView) ?? 1
+            // Resign the old text view first, so nothing such as Writing Tools keeps working on it once it's gone.
+            window?.makeFirstResponder(nil)
             surface.scrollView.removeFromSuperview()
             surface = Self.makeSurface(text: text)
             stack.insertArrangedSubview(surface.scrollView, at: index)
