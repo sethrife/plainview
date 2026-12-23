@@ -1,0 +1,248 @@
+import AppKit
+import PlainviewKit
+
+/// Expands and collapses records, such as JSONL lines, in an editor, and works out the text to save.
+/// Expanding and collapsing are single undo steps, and undo also restores which records are expanded.
+@MainActor
+public final class RecordEditor {
+    public static let limitNotice = "You can expand up to 10 records at a time. Collapse one first."
+
+    private let controller: FoldingController
+    private var textView: NSTextView { controller.textView }
+    public private(set) var records = ExpandedRecords()
+    private var cached: FileText?
+
+    /// Nil turns records off: no controls, and nothing to collapse when saving.
+    public var expander: (any RecordExpander)? {
+        didSet { controller.onChange?() }
+    }
+
+    /// Options for expanding, read each time.
+    public var options: () -> FormatOptions = { FormatOptions() }
+    /// Shows a problem, with a range in the editor text.
+    public var onProblem: ((Diagnostic) -> Void)?
+    /// Shows a message, such as the limit being reached.
+    public var onNotice: ((String) -> Void)?
+
+    public init(controller: FoldingController) {
+        self.controller = controller
+        controller.onEdit = { [weak self] range, delta in
+            self?.cached = nil
+            self?.records.applyEdit(editedRange: range, delta: delta)
+        }
+        controller.recordMark = { [weak self] in self?.mark(onLine: $0) }
+        controller.onRecordToggle = { [weak self] in self?.toggle(line: $0) }
+        controller.lineLabel = { [weak self] line in
+            guard let self else { return line + 1 }
+            return self.label(ofLine: line)
+        }
+    }
+
+    // MARK: File text
+
+    /// The text to save: every record as one line.
+    public var savedText: String { records.isEmpty ? textView.string : fileText.text }
+
+    /// The file text and where each record is in it. Kept until the next edit.
+    public var fileText: FileText {
+        if let cached { return cached }
+        let expander = expander
+        let made = records.fileText(of: textView.string) { text in
+            guard let expander else { return ExpandedRecords.joined(text) }
+            return try expander.collapse(text)
+        }
+        cached = made
+        return made
+    }
+
+    /// Problems found in `file`, moved to the editor, and each expanded record's own problems.
+    /// `file` must match the current text.
+    public func editorDiagnostics(_ found: [Diagnostic], in file: FileText) -> [Diagnostic] {
+        guard let expander, !records.isEmpty else { return found }
+        let string = textView.string as NSString
+        var result = file.editorDiagnostics(found)
+        for record in records.records {
+            result += expander.validate(string.substring(with: record.range)).map { $0.offset(by: record.range.location) }
+        }
+        return result.sorted { $0.range.location < $1.range.location }
+    }
+
+    /// The problem in the first invalid record, if any.
+    public var firstProblem: Diagnostic? {
+        for record in records.records {
+            if case .failure(let problem) = collapsed(record) { return problem }
+        }
+        return nil
+    }
+
+    /// Forgets every record, after the text was replaced from disk.
+    public func reset() {
+        records = ExpandedRecords()
+        cached = nil
+        controller.onChange?()
+    }
+
+    // MARK: Gutter
+
+    func mark(onLine line: Int) -> RecordMark? {
+        guard expander != nil, line < controller.lines.count else { return nil }
+        let start = controller.lines.starts[line]
+        if let record = records.record(containing: start) {
+            return controller.lines.line(at: record.range.location) == line ? .expanded : nil
+        }
+        let text = (textView.string as NSString).substring(with: contentRange(ofLine: line))
+        return text.allSatisfy(\.isWhitespace) ? nil : .collapsed
+    }
+
+    /// The one-based file line to show, or nil inside an expanded record.
+    func label(ofLine line: Int) -> Int? {
+        guard !records.isEmpty else { return line + 1 }
+        let mapped = records.fileLine(ofEditorLine: line, lines: controller.lines)
+        return mapped.isFirst ? mapped.line + 1 : nil
+    }
+
+    /// The one-based file line of an editor line. Lines inside a record give the record's line.
+    public func fileLine(ofEditorLine line: Int) -> Int {
+        records.fileLine(ofEditorLine: line, lines: controller.lines).line + 1
+    }
+
+    // MARK: Expanding and collapsing
+
+    public func toggle(line: Int) {
+        if line < controller.lines.count, let record = records.record(containing: controller.lines.starts[line]),
+           controller.lines.line(at: record.range.location) == line {
+            collapse(record)
+        } else {
+            expand(line: line)
+        }
+    }
+
+    public func expandRecord(at offset: Int) {
+        guard records.record(containing: offset) == nil else { return }
+        expand(line: controller.lines.line(at: offset))
+    }
+
+    public func collapseRecord(at offset: Int) {
+        if let record = records.record(containing: offset) { collapse(record) }
+    }
+
+    public func expand(line: Int) {
+        guard let expander, line < controller.lines.count else { return }
+        let range = contentRange(ofLine: line)
+        guard records.record(containing: range.location) == nil else { return }
+        let original = (textView.string as NSString).substring(with: range)
+        guard !original.allSatisfy(\.isWhitespace) else { return }
+        guard !records.isFull else {
+            onNotice?(Self.limitNotice)
+            return
+        }
+        let expanded: String
+        do {
+            expanded = try expander.expand(original, options: options())
+        } catch let problem as Diagnostic {
+            onProblem?(problem.offset(by: range.location))
+            return
+        } catch {
+            return
+        }
+        replace(range, with: expanded) {
+            $0.add(range: NSRange(location: range.location, length: expanded.utf16.count), original: original)
+        }
+    }
+
+    /// False when the record is invalid. It then stays expanded and its problem is shown.
+    @discardableResult
+    public func collapse(_ record: ExpandedRecords.Record) -> Bool {
+        switch collapsed(record) {
+        case .success(let line):
+            replace(record.range, with: line) { $0.remove(at: record.range.location) }
+            return true
+        case .failure(let problem):
+            onProblem?(problem)
+            return false
+        }
+    }
+
+    /// Collapses every valid record as one undo step. False when one is invalid; invalid ones stay expanded.
+    @discardableResult
+    public func collapseAll() -> Bool {
+        guard !records.isEmpty else { return true }
+        let undo = textView.undoManager
+        undo?.beginUndoGrouping()
+        defer { undo?.endUndoGrouping() }
+        var allValid = true
+        // From the end, so the ranges of the records still to do stay right.
+        for record in records.records.reversed() {
+            if !collapse(record) { allValid = false }
+        }
+        return allValid
+    }
+
+    /// Replaces the whole text, such as with the result of a command on the file text, and forgets every record.
+    public func replaceAll(with text: String) {
+        replace(NSRange(location: 0, length: (textView.string as NSString).length), with: text) {
+            $0 = ExpandedRecords()
+        }
+    }
+
+    // MARK: Helpers
+
+    /// The record as one line, or its problem with a range in the editor text.
+    private func collapsed(_ record: ExpandedRecords.Record) -> Result<String, Diagnostic> {
+        guard record.isChanged else { return .success(record.original) }
+        let text = (textView.string as NSString).substring(with: record.range)
+        guard let expander else { return .success(ExpandedRecords.joined(text)) }
+        do {
+            return .success(try expander.collapse(text))
+        } catch let problem as Diagnostic {
+            return .failure(problem.offset(by: record.range.location))
+        } catch {
+            return .failure(Diagnostic(range: record.range, message: error.localizedDescription))
+        }
+    }
+
+    /// A line's range without its line ending.
+    private func contentRange(ofLine line: Int) -> NSRange {
+        let start = controller.lines.starts[line]
+        var end = 0
+        (textView.string as NSString).getLineStart(nil, end: nil, contentsEnd: &end,
+                                                   for: NSRange(location: start, length: 0))
+        return NSRange(location: start, length: end - start)
+    }
+
+    /// Replaces text and updates the records as one undo step. See "Undo" in the plan's background.
+    private func replace(_ range: NSRange, with string: String, then update: (inout ExpandedRecords) -> Void) {
+        let undo = textView.undoManager
+        textView.breakUndoCoalescing()
+        undo?.beginUndoGrouping()
+        registerUndo(restoring: records)
+        if textView.shouldChangeText(in: range, replacementString: string) {
+            textView.textStorage?.replaceCharacters(in: range, with: string)
+            textView.didChangeText()
+            update(&records)
+            cached = nil
+        }
+        registerUndo(restoring: records)
+        undo?.endUndoGrouping()
+        controller.onChange?()
+    }
+
+    /// Registers an action that restores `snapshot` and registers itself again, for redo.
+    private func registerUndo(restoring snapshot: ExpandedRecords) {
+        textView.undoManager?.registerUndo(withTarget: self) { editor in
+            MainActor.assumeIsolated {
+                editor.records = snapshot
+                editor.cached = nil
+                editor.registerUndo(restoring: snapshot)
+                editor.controller.onChange?()
+            }
+        }
+    }
+}
+
+private extension Diagnostic {
+    func offset(by location: Int) -> Diagnostic {
+        Diagnostic(range: NSRange(location: range.location + location, length: range.length),
+                   severity: severity, message: message)
+    }
+}
