@@ -251,3 +251,17 @@ private func twoRecords() -> (String, ExpandedRecords) {
                     Diagnostic(range: NSRange(location: 1, length: 2), message: "Before it.")]
     #expect(mapped.editorDiagnostics(problems) == [Diagnostic(range: NSRange(location: 1, length: 2), message: "Before it.")])
 }
+
+@Test func aBareCarriageReturnBeforeARecordKeepsItsLineBreak() {
+    var text = "{a}\n{\n b\n}\n{c}"
+    var records = ExpandedRecords()
+    records.add(range: NSRange(location: 4, length: 6), original: "{b}")
+    edit(&text, &records, NSRange(location: 3, length: 2), "\r")
+    #expect(text == "{a}\r\n b\n}\n{c}")
+    #expect(records.records.first?.range == NSRange(location: 4, length: 5))
+    #expect(fileText(text, records) == "{a}\rb}\n{c}")
+}
+
+@Test func joinedKeepsLineSeparatorsInsideStrings() {
+    #expect(ExpandedRecords.joined("{\n \"x\u{2028}y\u{2029}z\u{0B}\u{0C}\"\r\n}") == "{ \"x\u{2028}y\u{2029}z\u{0B}\u{0C}\" }")
+}

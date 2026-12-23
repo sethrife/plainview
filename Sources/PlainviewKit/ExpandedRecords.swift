@@ -51,9 +51,9 @@ public struct ExpandedRecords: Sendable, Equatable {
     /// where its text now begins to the end of the line where it now ends, and never takes in a line break
     /// that the edit put before or after it.
     ///
-    /// So every record starts at a line start, ends at the end of a line's contents, and never begins or ends
-    /// with a line break. `fileLine(ofEditorLine:lines:)` relies on this, and so does saving: collapsing a record
-    /// removes its line breaks, which must never be the ones between file lines.
+    /// What this guarantees: a line break that separates file lines, including one an edit puts next to a record,
+    /// is never inside a record. `fileLine(ofEditorLine:lines:)` relies on this, and so does saving: collapsing
+    /// a record removes its line breaks, which must never be the ones between file lines.
     public mutating func applyEdit(editedRange: NSRange, delta: Int, in text: NSString) {
         let start = editedRange.location
         let editEnd = NSMaxRange(editedRange)
@@ -73,9 +73,9 @@ public struct ExpandedRecords: Sendable, Equatable {
                 record.range.length += delta
                 record.isChanged = true
             } else if start < recordStart {
-                // Crosses the start: begin at the line where the record's text now begins, which is after
-                // the last line break in the inserted text, if there is one.
-                let newStart = lineStart(of: editEnd, in: text)
+                // Crosses the start: begin at the line where the record's text now begins, and never before
+                // the end of the last line break in the inserted text, such as a typed "\r" before the record's "\n".
+                let newStart = max(lineStart(of: editEnd, in: text), endOfLastLineBreak(in: NSRange(location: start, length: editEnd - start), of: text))
                 record.range = NSRange(location: newStart, length: recordEnd + delta - newStart)
                 record.isChanged = true
             } else {
@@ -101,6 +101,18 @@ public struct ExpandedRecords: Sendable, Equatable {
         var lineStart = 0
         text.getLineStart(&lineStart, end: nil, contentsEnd: nil, for: NSRange(location: offset, length: 0))
         return lineStart
+    }
+
+    /// Just after the last line break in `range`, or 0 if there is none.
+    private func endOfLastLineBreak(in range: NSRange, of text: NSString) -> Int {
+        var index = NSMaxRange(range)
+        while index > range.location {
+            switch text.character(at: index - 1) {
+            case 0x0A, 0x0D, 0x85, 0x2028, 0x2029: return index
+            default: index -= 1
+            }
+        }
+        return 0
     }
 
     /// The end of the contents, before the line break, of the line containing `offset`.
@@ -149,8 +161,9 @@ public struct ExpandedRecords: Sendable, Equatable {
     }
 
     /// The lines of `text`, trimmed, without empty ones, joined with single spaces.
+    /// Only `\n` and `\r` end lines here, so other separators, such as U+2028 inside a JSON string, are kept.
     public static func joined(_ text: String) -> String {
-        text.split(whereSeparator: \.isNewline)
+        text.split(whereSeparator: { $0 == "\n" || $0 == "\r" || $0 == "\r\n" })
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
             .joined(separator: " ")

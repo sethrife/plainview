@@ -14,6 +14,10 @@ public final class RecordEditor {
     private var textView: NSTextView { controller.textView }
     public private(set) var records = ExpandedRecords()
     private var cached: FileText?
+    /// True while `replace` changes the text, which registers its own undo for the records.
+    private var isReplacing = false
+    /// True between a change that removes whole records and its edit, which then registers undo for the records.
+    private var removesRecords = false
 
     /// Nil turns records off: no controls, and expanded records save with their lines joined.
     /// Setting it doesn't collapse anything: the caller collapses every record first, as the window does.
@@ -37,12 +41,21 @@ public final class RecordEditor {
             guard let self else { return }
             cached = nil
             records.applyEdit(editedRange: range, delta: delta, in: textView.string as NSString)
+            if removesRecords {
+                removesRecords = false
+                registerUndo(restoring: records)
+            }
         }
         controller.allowsChange = { [weak self] ranges in
-            guard let self, ranges.count > 1, !records.isEmpty else { return true }
-            // A change to several places, such as Replace All, is reported as one edit over everything between them.
-            onNotice?(Self.batchNotice)
-            return false
+            guard let self, !records.isEmpty else { return true }
+            guard ranges.count == 1 else {
+                // A change to several places, such as Replace All, is reported as one edit over everything between them.
+                // Undoing one is safe: undo collapses every record expanded since before it reaches the change.
+                onNotice?(Self.batchNotice)
+                return false
+            }
+            willChange(ranges[0])
+            return true
         }
         controller.recordMark = { [weak self] in self?.mark(onLine: $0) }
         controller.onRecordToggle = { [weak self] in self?.toggle(line: $0) }
@@ -215,6 +228,18 @@ public final class RecordEditor {
 
     // MARK: Helpers
 
+    /// Before the user deletes or types over whole records, registers undo that brings them back.
+    /// The text view asks before it registers its own undo, so this comes first, as in `replace`,
+    /// and the edit registers the records after it.
+    private func willChange(_ range: NSRange) {
+        guard !isReplacing, records.records.contains(where: {
+            range.location <= $0.range.location && NSMaxRange($0.range) <= NSMaxRange(range)
+        }) else { return }
+        textView.breakUndoCoalescing()
+        registerUndo(restoring: records)
+        removesRecords = true
+    }
+
     /// The record as one line, or its problem with a range in the editor text.
     private func collapsed(_ record: ExpandedRecords.Record) -> Result<String, Diagnostic> {
         guard record.isChanged else { return .success(record.original) }
@@ -244,6 +269,8 @@ public final class RecordEditor {
                          then update: (inout ExpandedRecords) -> Void) {
         // NSTextView registers its own undo in `shouldChangeText`, after the action restoring the records
         // from before, which must come first. So ask first whether the text view would refuse the change.
+        isReplacing = true
+        defer { isReplacing = false }
         guard textView.isEditable, controller.allowsChange?([range]) ?? true else { return }
         let undo = textView.undoManager
         textView.breakUndoCoalescing()

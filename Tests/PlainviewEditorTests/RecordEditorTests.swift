@@ -345,4 +345,85 @@ private final class Fixture {
         fixture.endEvent()
         #expect(fixture.undo.undoActionName == "")
     }
+
+    /// Removes or replaces `range` as the user would, through the text view, and checks that undo brings the record back.
+    private func checkUndoBringsTheRecordBack(_ fixture: Fixture, change: () -> Void) {
+        fixture.records.toggle(line: 1)
+        fixture.endEvent()
+        change()
+        fixture.endEvent()
+        let changed = fixture.textView.string
+        #expect(fixture.records.records.isEmpty)
+        #expect(fixture.records.savedText == changed)
+        fixture.undo.undo()
+        #expect(fixture.textView.string == expandedSample)
+        #expect(fixture.records.records.records.map(\.range) == [NSRange(location: 8, length: expandedBody.utf16.count)])
+        #expect(fixture.records.savedText == sample)
+        fixture.undo.redo()
+        #expect(fixture.textView.string == changed)
+        #expect(fixture.records.records.isEmpty)
+        fixture.undo.undo()
+        #expect(fixture.records.savedText == sample)
+    }
+
+    @Test func undoingADeletedRecordBringsItBack() {
+        let fixture = Fixture()
+        checkUndoBringsTheRecordBack(fixture) {
+            fixture.textView.setSelectedRange(NSRange(location: 8, length: expandedBody.utf16.count))
+            fixture.textView.delete(nil)
+            #expect(fixture.textView.string == "{\"a\":1}\n\n\n{\"c\":3}\n")
+        }
+    }
+
+    @Test func undoingADeletionAroundARecordBringsItBack() {
+        let fixture = Fixture()
+        checkUndoBringsTheRecordBack(fixture) {
+            fixture.textView.setSelectedRange(NSRange(location: 0, length: 8 + expandedBody.utf16.count + 1))
+            fixture.textView.delete(nil)
+            #expect(fixture.textView.string == "\n{\"c\":3}\n")
+        }
+    }
+
+    @Test func undoingTypingOverARecordBringsItBack() {
+        let fixture = Fixture()
+        checkUndoBringsTheRecordBack(fixture) {
+            fixture.type("z", at: fixture.offset(of: "{\"c\""))
+            fixture.endEvent()
+            fixture.undo.undo()
+            fixture.endEvent()
+            fixture.textView.setSelectedRange(NSRange(location: 8, length: expandedBody.utf16.count))
+            fixture.textView.insertText("x", replacementRange: fixture.textView.selectedRange())
+            #expect(fixture.textView.string == "{\"a\":1}\nx\n\n{\"c\":3}\n")
+        }
+    }
+
+    /// NSTextView undoes a change to several places as one edit over everything between them, without asking first.
+    /// That is safe because such a change is only allowed with no records expanded, and undo runs in order,
+    /// so every record expanded since is collapsed again before the change itself is undone.
+    @Test func undoingAChangeToSeveralPlacesKeepsTheRecordsRight() {
+        let fixture = Fixture()
+        let ranges = [NSRange(location: fixture.offset(of: "1}"), length: 1), NSRange(location: fixture.offset(of: "3}"), length: 1)]
+        #expect(fixture.textView.shouldChangeText(inRanges: ranges.map { NSValue(range: $0) }, replacementStrings: ["7", "9"]))
+        fixture.textView.textStorage?.beginEditing()
+        fixture.textView.textStorage?.replaceCharacters(in: ranges[1], with: "9")
+        fixture.textView.textStorage?.replaceCharacters(in: ranges[0], with: "7")
+        fixture.textView.textStorage?.endEditing()
+        fixture.textView.didChangeText()
+        fixture.endEvent()
+        let batch = "{\"a\":7}\n{\"b\": [1, 2]}\n\n{\"c\":9}\n"
+        #expect(fixture.textView.string == batch)
+        fixture.records.toggle(line: 1)
+        fixture.endEvent()
+        fixture.undo.undo()
+        #expect(fixture.textView.string == batch)
+        #expect(fixture.records.records.isEmpty)
+        fixture.undo.undo()
+        #expect(fixture.textView.string == sample)
+        #expect(fixture.records.records.isEmpty)
+        fixture.undo.redo()
+        #expect(fixture.textView.string == batch)
+        fixture.undo.redo()
+        #expect(fixture.records.records.records.count == 1)
+        #expect(fixture.records.savedText == batch)
+    }
 }
