@@ -4,13 +4,23 @@ import JSONBundle
 import PlainviewKit
 @testable import PlainviewEditor
 
-@MainActor @Suite(.serialized) struct RecordListViewTests {
+@MainActor @Suite(.serialized) final class RecordListViewTests {
     let sample = "{\"a\":1}\n[2, \"x\"]\n\n{bad}\n"
+    /// Every list and window a test made, closed when it ends so no scan, search or window outlives it.
+    private var lists: [RecordListView] = []
+    private var windows: [NSWindow] = []
+
+    isolated deinit {
+        for list in lists { list.close() }
+        for window in windows { window.close() }
+    }
 
     func makeList(_ text: String? = nil) throws -> RecordListView {
         let text = text ?? sample
-        return RecordListView(file: try LineFile(data: Data(text.utf8)), text: text,
-                              grammar: JSONLLanguage().grammar, font: .monospacedSystemFont(ofSize: 13, weight: .regular))
+        let list = RecordListView(file: try LineFile(data: Data(text.utf8)), text: text,
+                                  grammar: JSONLLanguage().grammar, font: .monospacedSystemFont(ofSize: 13, weight: .regular))
+        lists.append(list)
+        return list
     }
 
     func scanned(_ list: RecordListView, tries: Int = 400) async -> Bool {
@@ -31,6 +41,7 @@ import PlainviewKit
                               styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = list.scrollView
+        windows.append(window)
         layOut(window, list)
         return window
     }

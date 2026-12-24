@@ -15,11 +15,20 @@ extension AppTests {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         }
 
+        /// Every document `open` opened, closed when the test ends so no window or background work outlives it.
+        private var documents: [Document] = []
+
+        isolated deinit {
+            for document in documents { document.close() }
+            try? FileManager.default.removeItem(at: folder)
+        }
+
         func open(_ contents: String, name: String = "a.json") throws -> (Document, DocumentWindowController) {
             let url = folder.appending(path: name)
             try Data(contents.utf8).write(to: url)
             let document = try Document(contentsOf: url, ofType: "public.data")
             testController.addDocument(document)
+            documents.append(document)
             document.makeWindowControllers()
             let window = try #require(document.windowControllers.first as? DocumentWindowController)
             return (document, window)
@@ -359,8 +368,7 @@ extension AppTests {
         @Test func aNoticeDoesNotHideASaveProblem() async throws {
             let (document, window) = try open("{\"a\":1}\n[2]\n", name: "a.jsonl")
             // Left open with unsaved changes over a changed file, AppKit's own autosave would later show an alert
-            // on this window, so the window tests' new windows would join it as tabs.
-            defer { document.close() }
+            // on this window, so the window tests' new windows would join it as tabs. The test closes it when it ends.
             let textView = window.surface.textView
             textView.insertText(" ", replacementRange: NSRange(location: 0, length: 0))
             try await Task.sleep(for: .milliseconds(50))
