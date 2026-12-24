@@ -349,6 +349,18 @@ extension AppTests {
             #expect(window.status.typeID == "jsonl")
         }
 
+        @Test func aSaveForTheListThatEndsAfterClosingChangesNothing() async throws {
+            let (document, window) = try open(Self.contents(clean: true), name: "closing.txt")
+            window.surface.textView.insertText("[0]\n", replacementRange: NSRange(location: 0, length: 0))
+            document.chooseType("jsonl")
+            let simplified = try #require(window.surface as? LargeTextView)
+            document.close()
+            // The save goes on after closing.
+            #expect(await waitUntil { !document.hasUnautosavedChanges })
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(window.surface === simplified)
+        }
+
         @Test func choosingJSONLOverAChangeOnDiskKeepsTheSimplifiedView() async throws {
             let (document, window) = try open(Self.contents(clean: true), name: "changed.txt")
             window.surface.textView.insertText("[0]\n", replacementRange: NSRange(location: 0, length: 0))

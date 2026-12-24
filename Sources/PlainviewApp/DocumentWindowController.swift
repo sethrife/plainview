@@ -32,6 +32,8 @@ public final class DocumentWindowController: NSWindowController {
     private var unmappableFile: FileVersion?
     /// Whether unsaved edits are being saved so the record list can show.
     private var isSavingForList = false
+    /// Whether the window has closed. A save that ends afterwards, or a change of type, then changes nothing.
+    private var isClosed = false
 
     /// The file text, when records are expanded.
     private var expandedFileText: FileText? {
@@ -210,6 +212,7 @@ public final class DocumentWindowController: NSWindowController {
     }
 
     public override func close() {
+        isClosed = true
         stopWork()
         super.close()
     }
@@ -320,6 +323,7 @@ public final class DocumentWindowController: NSWindowController {
     var typeBundle: (any LanguageBundle)? { surface is LargeTextView ? nil : source.bundle }
 
     private func applyType() {
+        guard !isClosed else { return }
         // A large file switches between the record list and the simplified view when its type changes.
         let wanted = surfaceKind()
         if currentKind != .editor, wanted != currentKind {
@@ -357,7 +361,7 @@ public final class DocumentWindowController: NSWindowController {
         guard !isSavingForList, source.hasUnautosavedChanges, source.problem != .changedOnDisk else { return }
         isSavingForList = true
         source.saveNow { [weak self] in
-            guard let self else { return }
+            guard let self, !isClosed else { return }
             isSavingForList = false
             if surfaceKind() == .list { applyType() }
         }
