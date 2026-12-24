@@ -123,11 +123,14 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         let bar = ListFindBar()
         bar.onChange = { [weak self] query in
             guard let self else { return }
-            // The count is for the last query, and its search is no longer wanted.
+            // The last query's search is no longer wanted. Its count stays for a moment, so typing
+            // quickly does not flicker, then says it is searching until the search, after a pause, ends.
             cancelSearch()
-            if !query.isEmpty { findBar.count.stringValue = "Searching…" }
             pendingSearch = Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(200))
+                try? await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled else { return }
+                if !query.isEmpty { self?.findBar.count.stringValue = Self.searching }
+                try? await Task.sleep(for: .milliseconds(100))
                 guard !Task.isCancelled else { return }
                 await self?.find(query)
             }
@@ -173,7 +176,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     public func hideFind() {
         cancelSearch()
         matches = []
-        findBar.count.stringValue = ""
+        findBar.show(count: "")
         scrollView.isFindBarVisible = false
         highlight = nil
         tableView.window?.makeFirstResponder(tableView)
@@ -186,10 +189,9 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
             searchTask = nil
             matches = []
             highlight = nil
-            findBar.count.stringValue = ""
+            findBar.show(count: "")
             return
         }
-        findBar.count.stringValue = "Searching…"
         let lines = self.lines
         let limit = Self.searchLimit
         let searcher = self.searcher
@@ -197,12 +199,19 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
             searcher(query, lines, limit, { Task.isCancelled })
         }
         searchTask = task
+        // The last count stays while a quick search runs, rather than flickering.
+        let slow = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(100))
+            guard !Task.isCancelled, let self, searchTask == task else { return }
+            findBar.count.stringValue = Self.searching
+        }
         let found = await task.value
+        slow.cancel()
         // Cancelled by a newer search, or by closing the bar or the list.
         guard !task.isCancelled else { return }
         searchTask = nil
         matches = found
-        findBar.count.stringValue = Self.countText(found.count, limit: limit)
+        findBar.show(count: Self.countText(found.count, limit: limit, isComplete: lines.isComplete))
         // From the selected line, or the highlighted one: that line while it matches, so typing more
         // or searching again after scanning stays put, or else the next line that does.
         let anchor = selectedLine ?? highlight?.line ?? 0
@@ -217,12 +226,17 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         searchTask = nil
     }
 
+    static let searching = "Searching…"
+
     /// "Not found", "1 line", "12,345 lines", or "100,000+ lines" when the search stopped at its limit.
-    private static func countText(_ count: Int, limit: Int) -> String {
+    /// While scanning, more lines may match: "Not found yet…" or "12,345+ lines…".
+    private static func countText(_ count: Int, limit: Int, isComplete: Bool) -> String {
+        let number = count.formatted(.number.grouping(.automatic))
+        guard isComplete else { return count == 0 ? "Not found yet…" : "\(number)+ lines…" }
         switch count {
-        case 0: "Not found"
-        case 1 where limit > 1: "1 line"
-        default: "\(count.formatted(.number.grouping(.automatic)))\(count >= limit ? "+" : "") lines"
+        case 0: return "Not found"
+        case 1 where limit > 1: return "1 line"
+        default: return "\(number)\(count >= limit ? "+" : "") lines"
         }
     }
 
@@ -262,8 +276,8 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
             if range.length > 0 {
                 let marked = NSMutableAttributedString(attributedString: text)
                 // The find color is yellow in both appearances, so the match is black on it.
-                marked.addAttributes([.backgroundColor: NSColor.findHighlightColor, .foregroundColor: NSColor.black],
-                                     range: range)
+                marked.addAttributes([.backgroundColor: NSColor.findHighlightColor, .foregroundColor: NSColor.black,
+                                      .plainviewFindMatch: true], range: range)
                 text = marked
             }
         }
@@ -330,6 +344,11 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         guard runs.reduce(max(0, runs.count - 1), { $0 + $1.count }) <= limit else { return nil }
         return runs.map { String(decoding: lines.file.data[$0], as: UTF8.self) }.joined(separator: "\n")
     }
+}
+
+extension NSAttributedString.Key {
+    /// Marks the match from Find in a row's text.
+    static let plainviewFindMatch = NSAttributedString.Key("PlainviewFindMatch")
 }
 
 /// A row's colored text, and how much of it is the line, without a "…" after a cut.
@@ -453,7 +472,7 @@ public final class RecordRow: NSTableCellView {
     }
 
     /// The colored text, or on the accent color of a selected row, the text in one color that reads there.
-    /// A match from Find, the text with a background, stays black on its find color.
+    /// A match from Find stays black on its find color.
     private func showText() {
         guard backgroundStyle == .emphasized else {
             content.attributedStringValue = coloredText
@@ -462,8 +481,8 @@ public final class RecordRow: NSTableCellView {
         let plain = NSMutableAttributedString(attributedString: coloredText)
         let all = NSRange(location: 0, length: plain.length)
         plain.addAttribute(.foregroundColor, value: NSColor.alternateSelectedControlTextColor, range: all)
-        coloredText.enumerateAttribute(.backgroundColor, in: all) { color, range, _ in
-            if color != nil { plain.addAttribute(.foregroundColor, value: NSColor.black, range: range) }
+        coloredText.enumerateAttribute(.plainviewFindMatch, in: all) { match, range, _ in
+            if match != nil { plain.addAttribute(.foregroundColor, value: NSColor.black, range: range) }
         }
         content.attributedStringValue = plain
     }

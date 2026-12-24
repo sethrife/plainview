@@ -7,16 +7,25 @@ import AppKit
 final class ListFindBar: NSView, NSSearchFieldDelegate, NSMenuItemValidation {
     let field = FindField()
     let count = NSTextField(labelWithString: "")
-    private let steps = NSSegmentedControl()
+    let steps = NSSegmentedControl()
     private let done = NSButton(title: "Done", target: nil, action: nil)
     var onChange: ((String) -> Void)?
     var onNext: (() -> Void)?
     var onPrevious: (() -> Void)?
     var onDone: (() -> Void)?
+    /// Whether Shift is down, for Shift-Return. Set in tests.
+    var shiftIsDown: () -> Bool = { NSApp.currentEvent?.modifierFlags.contains(.shift) == true }
+    /// Has VoiceOver read a new count. Set in tests.
+    var announce: (String) -> Void = { text in
+        NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+                             userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
+    }
+    private var announced = ""
 
     init() {
         super.init(frame: NSRect(x: 0, y: 0, width: 700, height: 32))
         field.placeholderString = "Find"
+        field.setAccessibilityLabel("Find in list")
         field.delegate = self
         count.textColor = .secondaryLabelColor
         count.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
@@ -24,6 +33,8 @@ final class ListFindBar: NSView, NSSearchFieldDelegate, NSMenuItemValidation {
         steps.trackingMode = .momentary
         steps.setImage(NSImage(systemSymbolName: "chevron.left", accessibilityDescription: "Previous"), forSegment: 0)
         steps.setImage(NSImage(systemSymbolName: "chevron.right", accessibilityDescription: "Next"), forSegment: 1)
+        steps.setToolTip("Previous match", forSegment: 0)
+        steps.setToolTip("Next match", forSegment: 1)
         steps.target = self
         steps.action = #selector(step(_:))
         done.bezelStyle = .push
@@ -46,9 +57,17 @@ final class ListFindBar: NSView, NSSearchFieldDelegate, NSMenuItemValidation {
 
     func controlTextDidChange(_ notification: Notification) { onChange?(field.stringValue) }
 
+    /// Shows how many lines match, which VoiceOver reads when it changes. Empty to clear it.
+    func show(count text: String) {
+        count.stringValue = text
+        guard text != announced else { return }
+        announced = text
+        if !text.isEmpty { announce(text) }
+    }
+
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
         switch selector {
-        case #selector(NSResponder.insertNewline(_:)): onNext?()
+        case #selector(NSResponder.insertNewline(_:)): if shiftIsDown() { onPrevious?() } else { onNext?() }
         case #selector(NSResponder.cancelOperation(_:)): onDone?()
         default: return false
         }

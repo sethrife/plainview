@@ -460,6 +460,97 @@ import PlainviewKit
         #expect(list.selectedLine == 3)
     }
 
+    @Test func theCountWhileScanningSaysMoreMayCome() async throws {
+        // 40 MB: ten scans. The first and last lines match.
+        let count = 4_000_000
+        let text = "[\"end\"]\n" + String(repeating: "{\"n\":12}\n", count: count - 2) + "[\"end\"]\n"
+        let list = try makeList(text)
+        list.showFind()
+        list.findBar.field.stringValue = "end"
+        while list.lines.count == 0 || list.lines.isComplete { await Task.yield() }
+        try #require(!list.lines.isComplete, "scanned too fast to search before the end")
+        await list.find("end")
+        #expect(list.findBar.count.stringValue == "1+ lines…")
+        #expect(list.selectedLine == 0)
+        // The search after scanning has every line.
+        #expect(await scanned(list, tries: 4000))
+        #expect(await eventually { list.findBar.count.stringValue == "2 lines" })
+        #expect(list.selectedLine == 0)
+    }
+
+    @Test func searchingIsShownOnlyWhenTheSearchTakesAWhile() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        list.showFind()
+        await list.find("bad")   // quick: the count, never "Searching…" first
+        #expect(list.findBar.count.stringValue == "1 line")
+        list.searcher = Self.slowSearch
+        let search = Task { await list.find("ba") }
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(list.findBar.count.stringValue == "1 line")   // the last count, for now
+        #expect(await eventually { list.findBar.count.stringValue == "Searching…" })
+        await search.value
+        #expect(list.findBar.count.stringValue == "1 line")
+        // Typing keeps the last count for a moment too.
+        list.findBar.field.stringValue = "zzz"
+        list.findBar.onChange?("zzz")
+        #expect(list.findBar.count.stringValue == "1 line")
+        #expect(await eventually { list.findBar.count.stringValue == "Searching…" })
+        #expect(await eventually { list.findBar.count.stringValue == "Not found" })
+    }
+
+    @Test func shiftReturnInTheFieldFindsThePreviousMatch() async throws {
+        let list = try makeList("ada\nx\nada\nada\n")
+        #expect(await scanned(list))
+        let window = inWindow(list)
+        list.showFind()
+        await list.find("ada")
+        let editor = try #require(window.firstResponder as? NSTextView)
+        let bar = list.findBar
+        let newline = #selector(NSResponder.insertNewline(_:))
+        bar.shiftIsDown = { false }
+        #expect(bar.control(bar.field, textView: editor, doCommandBy: newline))
+        #expect(list.selectedLine == 2)
+        bar.shiftIsDown = { true }
+        #expect(bar.control(bar.field, textView: editor, doCommandBy: newline))
+        #expect(list.selectedLine == 0)
+        #expect(bar.control(bar.field, textView: editor, doCommandBy: newline))
+        #expect(list.selectedLine == 3)   // wraps
+    }
+
+    @Test func voiceOverHearsTheFindBar() async throws {
+        let list = try makeList("ada\nx\nada\n")
+        #expect(await scanned(list))
+        let bar = list.findBar
+        #expect(bar.field.accessibilityLabel() == "Find in list")
+        #expect(bar.steps.toolTip(forSegment: 0) == "Previous match")
+        #expect(bar.steps.toolTip(forSegment: 1) == "Next match")
+        var heard: [String] = []
+        bar.announce = { heard.append($0) }
+        list.showFind()
+        await list.find("ada")
+        await list.find("ada")   // the same count: not again
+        await list.find("x")
+        await list.find("zzz")
+        #expect(heard == ["2 lines", "1 line", "Not found"])
+    }
+
+    @Test func onlyTheFindMatchStaysBlackInASelectedRow() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        list.highlight = LineMatch(line: 3, range: NSRange(location: 1, length: 3))
+        let cell = try row(list, 3)
+        #expect(cell.content.attributedStringValue.attribute(.plainviewFindMatch, at: 1, effectiveRange: nil) != nil)
+        #expect(cell.content.attributedStringValue.attribute(.plainviewFindMatch, at: 0, effectiveRange: nil) == nil)
+        // Another background, such as one a grammar might give, takes the selected text color.
+        let other = NSMutableAttributedString(string: "{bad}", attributes: [.foregroundColor: NSColor.labelColor])
+        other.addAttribute(.backgroundColor, value: NSColor.systemGray, range: NSRange(location: 0, length: 1))
+        cell.show(line: 3, text: other, problem: nil, gutter: list.gutter)
+        cell.backgroundStyle = .emphasized
+        let selected = cell.content.attributedStringValue
+        #expect(selected.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == .alternateSelectedControlTextColor)
+    }
+
     /// A Find menu item, as the app's menu has.
     func item(_ action: NSTextFinder.Action) -> NSMenuItem {
         let item = NSMenuItem(title: "", action: #selector(NSResponder.performTextFinderAction(_:)), keyEquivalent: "")
