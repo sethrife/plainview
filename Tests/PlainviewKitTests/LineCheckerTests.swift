@@ -79,3 +79,36 @@ extension LineCheckerTests {
         #expect(result.errors == 0)
     }
 }
+
+/// `FakeExpander` without a blank-line warning.
+private struct BlankFriendlyExpander: RecordExpander {
+    func expand(_ line: String, options: FormatOptions) throws -> String { line }
+    func collapse(_ text: String) throws -> String { text }
+    func validate(_ text: String) -> [Diagnostic] { FakeExpander().validate(text) }
+}
+
+extension LineCheckerTests {
+    @Test func longBlankRunsAreCappedButCounted() throws {
+        let result = try check("{}\n" + String(repeating: "\n", count: LineChecker.maxEach + 50) + "{}\n")
+        #expect(result.warnings == LineChecker.maxEach + 50)
+        #expect(result.problems.count == LineChecker.maxEach)
+        #expect(result.problems.first?.line == 1)
+        #expect(result.problems.last?.line == LineChecker.maxEach)
+    }
+
+    @Test func blankRunsFillWhatIsLeftOfTheCap() throws {
+        let result = try check(String(repeating: "{!}\n", count: LineChecker.maxEach - 2) + " \n\t\n\n\n\n{}\n")
+        #expect(result.warnings == LineChecker.maxEach + 3)
+        #expect(result.problems.count == LineChecker.maxEach)
+        let blanks = result.problems.suffix(2)
+        #expect(blanks.map(\.line) == [LineChecker.maxEach - 2, LineChecker.maxEach - 1])
+        #expect(blanks.map(\.diagnostic.range.length) == [1, 1])
+    }
+
+    @Test func blankLinesAreFineWithoutAWarning() throws {
+        var lines = LineList(file: try LineFile(data: Data("{}\n\n  \n{}\n".utf8)))
+        lines.scanAll()
+        let result = LineChecker(expander: BlankFriendlyExpander()).check(lines)
+        #expect(result == LineChecker.Result())
+    }
+}

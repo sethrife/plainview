@@ -53,13 +53,15 @@ public struct LineChecker: Sendable {
     private final class State: @unchecked Sendable {
         let lines: LineList
         let expander: any RecordExpander
+        let blankLineWarning: String?
         var result = Result()
-        /// Blank lines are only a problem once a record follows them.
-        var blanks: [Int] = []
+        /// The start of the blank lines since the last record. They are only a problem once a record follows them.
+        var blankStart: Int?
 
         init(lines: LineList, expander: any RecordExpander) {
             self.lines = lines
             self.expander = expander
+            blankLineWarning = expander.blankLineWarning
         }
 
         func add(_ problem: Diagnostic, line: Int) {
@@ -73,16 +75,18 @@ public struct LineChecker: Sendable {
         func check(_ line: Int) {
             let text = lines.text(ofLine: line)
             if text.utf8.allSatisfy({ $0 == 0x20 || $0 == 0x09 || $0 == 0x0D }) {
-                blanks.append(line)
+                if blankStart == nil, blankLineWarning != nil { blankStart = line }
                 return
             }
-            if let warning = expander.blankLineWarning {
-                for blank in blanks {
+            if let start = blankStart, let warning = blankLineWarning {
+                let kept = start..<min(line, start + max(0, LineChecker.maxEach - result.warnings))
+                for blank in kept {
                     let length = max(1, lines.text(ofLine: blank).utf16.count)
                     add(Diagnostic(range: NSRange(location: 0, length: length), severity: .warning, message: warning), line: blank)
                 }
+                result.warnings += line - kept.upperBound
+                blankStart = nil
             }
-            blanks.removeAll()
             for problem in expander.validate(text) { add(problem, line: line) }
         }
     }
