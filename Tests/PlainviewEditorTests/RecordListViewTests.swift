@@ -141,6 +141,14 @@ import PlainviewKit
         #expect(list.focusView === list.tableView)
     }
 
+    /// TextKit 2 takes far longer to take a large file's text, on the main thread, though the text is never shown.
+    @Test func theHiddenTextViewUsesTextKit1AndCannotBeEdited() throws {
+        let list = try makeList()
+        #expect(list.textView.textLayoutManager == nil)
+        #expect(list.textView.layoutManager != nil)
+        #expect(!list.textView.isEditable)
+    }
+
     @Test func scanningReportsTheFinishedList() async throws {
         let list = try makeList()
         var reported: LineList?

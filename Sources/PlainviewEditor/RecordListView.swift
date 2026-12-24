@@ -51,7 +51,8 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         lines = LineList(file: file)
         self.grammar = grammar
         self.font = font
-        textView = NSTextView(frame: .zero)
+        // TextKit 1: TextKit 2 takes far longer to take a large file's text, on the main thread.
+        textView = NSTextView(usingTextLayoutManager: false)
         textView.string = text
         textView.isEditable = false
         tableView = RecordTable()
