@@ -44,6 +44,8 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     var searcher: Searcher = { LineSearch.lines(containing: $0, in: $1, limit: $2, isCancelled: $3) }
 
     public var selectedLine: Int? { tableView.selectedRow >= 0 ? tableView.selectedRow : nil }
+    /// A line to select once scanning reaches it, or ends.
+    private var pendingLine: Int?
 
     public init(file: LineFile, text: String, grammar: Grammar?, font: NSFont) {
         lines = LineList(file: file)
@@ -106,11 +108,13 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
                 lines.add(breaks, through: end)
                 tableView.noteNumberOfRowsChanged()
                 updateGutter(rowCount: lines.count)
+                selectPendingLine()
                 offset = end
             }
             guard let self, !Task.isCancelled else { return }
             tableView.noteNumberOfRowsChanged()
             updateGutter(rowCount: lines.count)
+            selectPendingLine()
             onScanned?(lines)
             // Only the lines found so far were searched.
             if scrollView.isFindBarVisible, !findBar.field.stringValue.isEmpty { await find(findBar.field.stringValue) }
@@ -284,7 +288,11 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         cell.show(line: row, text: text, problem: problems[row], gutter: gutter)
     }
 
-    public func tableViewSelectionDidChange(_ notification: Notification) { onSelectLine?(selectedLine) }
+    public func tableViewSelectionDidChange(_ notification: Notification) {
+        // A row chosen meanwhile replaces a line waiting for the scan.
+        pendingLine = nil
+        onSelectLine?(selectedLine)
+    }
 
     private func rowText(_ row: Int) -> ShownRow {
         if let cached = cache.object(forKey: row as NSNumber) { return cached }
@@ -315,6 +323,10 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         }
     }
 
+    private func selectPendingLine() {
+        if let pendingLine { select(line: pendingLine) }
+    }
+
     /// Widens the gutter when the row count gains a digit.
     func updateGutter(rowCount: Int) {
         let wanted = RecordRow.gutter(forRowCount: rowCount)
@@ -323,8 +335,14 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         updateRows()
     }
 
-    /// Selects a line, or the last row past the end, and scrolls to it.
+    /// Selects a line, or the last row past the end, and scrolls to it. A line that scanning hasn't reached yet
+    /// is selected once it does, or once scanning ends.
     public func select(line: Int) {
+        guard line < lines.count || lines.isComplete else {
+            pendingLine = line
+            return
+        }
+        pendingLine = nil
         guard lines.count > 0 else { return }
         let row = min(max(0, line), lines.count - 1)
         tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)

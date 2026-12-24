@@ -94,6 +94,29 @@ import PlainviewKit
         #expect(list.selectedLine == 3)
     }
 
+    @Test func selectingALineNotScannedYetWaitsForIt() async throws {
+        let list = try makeList()
+        #expect(!list.lines.isComplete)
+        list.select(line: 2)
+        #expect(list.selectedLine == nil)
+        #expect(await scanned(list))
+        #expect(list.selectedLine == 2)
+
+        let past = try makeList()
+        past.select(line: 99)   // past the end once scanned: the last row
+        #expect(await scanned(past))
+        #expect(past.selectedLine == 3)
+    }
+
+    @Test func choosingARowDropsTheLineWaitingForTheScan() async throws {
+        let list = try makeList()
+        list.select(line: 2)
+        // As when the user clicks a row found so far. Before the scan there are no rows to click.
+        list.tableViewSelectionDidChange(Notification(name: NSTableView.selectionDidChangeNotification, object: list.tableView))
+        #expect(await scanned(list))
+        #expect(list.selectedLine == nil)
+    }
+
     @Test func copyCopiesWholeLines() async throws {
         let list = try makeList()
         #expect(await scanned(list))
