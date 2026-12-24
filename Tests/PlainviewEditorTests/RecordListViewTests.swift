@@ -236,4 +236,48 @@ import PlainviewKit
         let selectAll = NSMenuItem(title: "Select All", action: #selector(NSResponder.selectAll(_:)), keyEquivalent: "")
         #expect(list.tableView.validateMenuItem(selectAll))
     }
+
+    // MARK: How rows look
+
+    @Test func theDotFollowsTheAppearance() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        list.problems = [3: Diagnostic(range: NSRange(location: 1, length: 1), severity: .warning, message: "Odd.")]
+        let dot = try row(list, 3).dot
+        #expect(dot.severity == .warning)
+        #expect(dot.wantsUpdateLayer)
+        for name in [NSAppearance.Name.aqua, .darkAqua] {
+            let appearance = try #require(NSAppearance(named: name))
+            dot.appearance = appearance
+            dot.updateLayer()
+            var expected: CGColor?
+            appearance.performAsCurrentDrawingAppearance { expected = NSColor.systemOrange.cgColor }
+            #expect(dot.layer?.backgroundColor == expected)
+        }
+    }
+
+    @Test func selectedRowsUseTheSelectedTextColor() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        let cell = try row(list, 0)
+        let colored = cell.content.attributedStringValue
+        cell.backgroundStyle = .emphasized
+        let selected = cell.content.attributedStringValue
+        #expect(selected.string == colored.string)
+        #expect(selected.attribute(.foregroundColor, at: 1, effectiveRange: nil) as? NSColor == .alternateSelectedControlTextColor)
+        #expect(selected.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == .alternateSelectedControlTextColor)
+        #expect(selected.attribute(.font, at: 1, effectiveRange: nil) as? NSFont == list.font)
+        cell.backgroundStyle = .normal
+        #expect(cell.content.attributedStringValue == colored)
+    }
+
+    @Test func voiceOverReadsTheRowAsOne() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        let cell = try row(list, 0)
+        #expect(cell.isAccessibilityElement())
+        #expect(!cell.number.isAccessibilityElement())
+        #expect(!cell.content.isAccessibilityElement())
+        #expect(!cell.dot.isAccessibilityElement())
+    }
 }

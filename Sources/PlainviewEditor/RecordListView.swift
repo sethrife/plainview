@@ -242,7 +242,9 @@ public final class RecordRow: NSTableCellView {
     static let identifier = NSUserInterfaceItemIdentifier("RecordRow")
     let number = NSTextField(labelWithString: "")
     let content = NSTextField(labelWithString: "")
-    let dot = NSView()
+    let dot = ProblemDot()
+    /// The row's text with its token colors, shown unless the row is selected.
+    private var coloredText = NSAttributedString()
     private var numberEdge: NSLayoutConstraint!
     private var contentStart: NSLayoutConstraint!
     static let numberFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
@@ -264,10 +266,10 @@ public final class RecordRow: NSTableCellView {
         content.lineBreakMode = .byTruncatingTail
         content.cell?.truncatesLastVisibleLine = true
         content.maximumNumberOfLines = 1
-        dot.wantsLayer = true
-        dot.layer?.cornerRadius = 3
         for view in [number, content, dot] {
             view.translatesAutoresizingMaskIntoConstraints = false
+            // VoiceOver reads the row as one, from its label.
+            view.setAccessibilityElement(false)
             addSubview(view)
         }
         // The same places as in the editor's gutter: dot at 4, numbers ending at 34, text from 56.
@@ -298,9 +300,50 @@ public final class RecordRow: NSTableCellView {
             contentStart.constant = gutter + 22
         }
         number.stringValue = "\(line + 1)"
-        content.attributedStringValue = text
+        coloredText = text
+        showText()
         dot.isHidden = problem == nil
-        dot.layer?.backgroundColor = (problem?.severity == .error ? NSColor.systemRed : NSColor.systemOrange).cgColor
+        if let problem { dot.severity = problem.severity }
         setAccessibilityLabel("Line \(line + 1): \(text.string)" + (problem.map { ". \($0.message)" } ?? ""))
+    }
+
+    public override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { showText() }
+    }
+
+    /// The colored text, or on the accent color of a selected row, the text in one color that reads there.
+    private func showText() {
+        guard backgroundStyle == .emphasized else {
+            content.attributedStringValue = coloredText
+            return
+        }
+        let plain = NSMutableAttributedString(attributedString: coloredText)
+        plain.addAttribute(.foregroundColor, value: NSColor.alternateSelectedControlTextColor,
+                           range: NSRange(location: 0, length: plain.length))
+        content.attributedStringValue = plain
+    }
+}
+
+/// The dot for a problem, red for an error and orange for a warning, in the colors of the current appearance.
+final class ProblemDot: NSView {
+    var severity: Diagnostic.Severity = .error {
+        didSet { if severity != oldValue { needsDisplay = true } }
+    }
+
+    init() {
+        super.init(frame: NSRect(x: 0, y: 0, width: 6, height: 6))
+        wantsLayer = true
+        layer?.cornerRadius = 3
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("not supported") }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = (severity == .error ? NSColor.systemRed : NSColor.systemOrange).cgColor
+        }
     }
 }
