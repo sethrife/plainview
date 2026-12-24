@@ -19,6 +19,8 @@ public final class Document: NSDocument {
     }
     private var loadedText = ""
     var textSource: (() -> String)?
+    /// The start of `text`, up to a length in UTF-16 units, without working out the rest.
+    var textPrefixSource: ((Int) -> String)?
     public private(set) var format = TextFormat.standard
     public private(set) var problem: Problem? { didSet { onStateChange?() } }
     var onReload: (() -> Void)?
@@ -32,6 +34,10 @@ public final class Document: NSDocument {
     private var editCount = 0
     private var writtenEditCount = 0
     private var savedEditCount = 0
+    /// The text as it is on disk, once read or saved. Nil when unknown, such as after keeping this version
+    /// over a change on disk: the disk then holds something else, so matching it says nothing.
+    private var diskText: String?
+    private var writtenText: String?
 
     public override var hasUnautosavedChanges: Bool { editCount != savedEditCount }
     public override var isDocumentEdited: Bool { hasUnautosavedChanges }
@@ -52,7 +58,7 @@ public final class Document: NSDocument {
     public var isPlainviewDraft: Bool { drafts.contains(fileURL) }
 
     public override var displayName: String! {
-        get { isPlainviewDraft ? DraftStore.name(for: text.prefix(4096)) : super.displayName }
+        get { isPlainviewDraft ? DraftStore.name(for: textPrefixSource?(4096) ?? String(text.prefix(4096))) : super.displayName }
         set { super.displayName = newValue }
     }
 
@@ -107,12 +113,15 @@ public final class Document: NSDocument {
             self.loadedText = text
             self.format = format
             self.savedEditCount = self.editCount
+            self.diskText = text
             self.onReload?()
         }
     }
 
     public override func data(ofType typeName: String) throws -> Data {
         writtenEditCount = editCount
+        let text = text
+        writtenText = text
         return try TextFile.encode(text, as: format)
     }
 
@@ -125,6 +134,15 @@ public final class Document: NSDocument {
             guard !Task.isCancelled else { return }
             self?.saveNow()
         }
+    }
+
+    /// After a change that may leave the text to save as it was, such as expanding a record or an undo:
+    /// when the text matches the disk again, the document is no longer edited and needs no save.
+    func textMayMatchDisk() {
+        guard hasUnautosavedChanges, problem != .changedOnDisk, let diskText, text == diskText else { return }
+        pendingSave?.cancel()
+        savedEditCount = editCount
+        updateChangeCount(.changeCleared)
     }
 
     /// Saves pending edits without showing any alert. Failures appear in `problem`.
@@ -151,6 +169,7 @@ public final class Document: NSDocument {
                 // A notice stays until it is dismissed.
                 if case .notice = self.problem {} else { self.problem = nil }
                 self.savedEditCount = self.writtenEditCount
+                self.diskText = self.writtenText
                 // The text now lives where the user chose, so the draft is no longer needed.
                 if operation == .saveAsOperation, let draft, draft != url { try? FileManager.default.removeItem(at: draft) }
             }
@@ -159,6 +178,7 @@ public final class Document: NSDocument {
     }
 
     func retrySave() {
+        diskText = nil
         markEdited()
         saveNow()
     }
@@ -166,6 +186,7 @@ public final class Document: NSDocument {
     public func convertToUTF8() {
         format.encoding = .utf8
         format.byteOrderMark = []
+        diskText = nil
         markEdited()
         problem = nil
         saveNow()
@@ -201,6 +222,7 @@ public final class Document: NSDocument {
     public func keepMine() {
         fileModificationDate = diskDate
         problem = nil
+        diskText = nil
         markEdited()
         saveNow()
     }

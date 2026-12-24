@@ -7,6 +7,12 @@ public protocol LanguageBundle: Sendable {
     var formatter: (any TextFormatter)? { get }
     var validator: (any TextValidator)? { get }
     var commands: [BundleCommand] { get }
+    /// Expands one record of a line-based format, such as JSONL. Nil for most file types.
+    var recordExpander: (any RecordExpander)? { get }
+}
+
+extension LanguageBundle {
+    public var recordExpander: (any RecordExpander)? { nil }
 }
 
 public struct BundleInfo: Sendable, Hashable, Identifiable {
@@ -50,6 +56,16 @@ public protocol TextFormatter: Sendable {
 }
 
 public protocol TextValidator: Sendable {
+    func validate(_ text: String) -> [Diagnostic]
+}
+
+/// Turns one record of a line-based format, such as a JSONL line, into indented text and back.
+public protocol RecordExpander: Sendable {
+    /// The record as indented text, without a final newline. Throws a `Diagnostic` with a range in `line`.
+    func expand(_ line: String, options: FormatOptions) throws -> String
+    /// The record as one line, without a newline. Throws a `Diagnostic` with a range in `text`.
+    func collapse(_ text: String) throws -> String
+    /// Problems in one record, expanded or not. Ranges are in `text`.
     func validate(_ text: String) -> [Diagnostic]
 }
 

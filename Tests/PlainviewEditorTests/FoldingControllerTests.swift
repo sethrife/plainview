@@ -146,4 +146,37 @@ private final class Fixture {
         #expect(fixture.textView.string == sample)
         #expect(fixture.shownLines == [1, 2, 3, 4, 5, 6, 7, 8])
     }
+
+    @Test func reportsEveryEditExactly() {
+        let fixture = Fixture()
+        var edits: [(NSRange, Int)] = []
+        fixture.editor.controller.onEdit = { edits.append(($0, $1)) }
+        fixture.textView.insertText("xy", replacementRange: NSRange(location: 3, length: 1))
+        #expect(edits.count == 1)
+        #expect(edits.first?.0 == NSRange(location: 3, length: 2))
+        #expect(edits.first?.1 == 1)
+    }
+
+    @Test func lineLabelsCanBeLeftOut() {
+        let controller = Fixture().editor.controller
+        #expect(controller.number(ofLine: 4) == 5)
+        controller.lineLabel = { $0 == 4 ? nil : $0 + 10 }
+        #expect(controller.number(ofLine: 4) == nil)
+        #expect(controller.number(ofLine: 1) == 11)
+    }
+
+    @Test func clickingARecordControlTogglesTheRecordNotTheFold() throws {
+        let fixture = Fixture()
+        let controller = fixture.editor.controller
+        var toggled: [Int] = []
+        controller.recordMark = { $0 == 2 ? .collapsed : nil }
+        controller.onRecordToggle = { toggled.append($0) }
+        fixture.editor.gutter.clickControl(onLine: 2)
+        #expect(toggled == [2])
+        let fold = try #require(controller.state.fold(atLine: 2))
+        #expect(!controller.state.isCollapsed(fold))
+        fixture.editor.gutter.clickControl(onLine: 0)
+        #expect(toggled == [2])
+        #expect(controller.state.isCollapsed(try #require(controller.state.fold(atLine: 0))))
+    }
 }

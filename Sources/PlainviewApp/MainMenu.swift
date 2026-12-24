@@ -119,6 +119,9 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
         menu.addItem(.separator())
         item(menu, "Collapse All", #selector(DocumentWindowController.collapseAll(_:)), "\u{F702}", [.command, .option, .shift])
         item(menu, "Expand All", #selector(DocumentWindowController.expandAll(_:)), "\u{F703}", [.command, .option, .shift])
+        menu.addItem(.separator())
+        item(menu, "Expand Record", #selector(DocumentWindowController.expandRecord(_:)))
+        item(menu, "Collapse Record", #selector(DocumentWindowController.collapseRecord(_:)))
         return menu
     }
 

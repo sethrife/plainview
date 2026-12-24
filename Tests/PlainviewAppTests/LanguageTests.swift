@@ -177,7 +177,8 @@ extension AppTests {
         @Test func viewMenuHasTheCollapseCommands() throws {
             let menu = MainMenu(controller: testController).menu
             let view = try #require(menu.items.first { $0.title == "View" }?.submenu)
-            #expect(view.items.map(\.title) == ["Command Palette…", "", "Collapse All", "Expand All"])
+            #expect(view.items.map(\.title)
+                == ["Command Palette…", "", "Collapse All", "Expand All", "", "Expand Record", "Collapse Record"])
             #expect(PaletteEntry.shortcut(of: view.items[2]) == "⌥⇧⌘←")
             #expect(PaletteEntry.shortcut(of: view.items[3]) == "⌥⇧⌘→")
         }
@@ -190,6 +191,243 @@ extension AppTests {
             #expect(window.status.problem == .notice("Comments were removed."))
             document.dismissNotice()
             #expect(window.status.problem == nil)
+        }
+
+        func expandSecondLine(_ window: DocumentWindowController) {
+            let textView = window.surface.textView
+            textView.setSelectedRange(NSRange(location: (textView.string as NSString).range(of: "\n").location + 1, length: 0))
+            window.expandRecord(nil)
+        }
+
+        @Test func jsonlFilesOpenAsJSONL() throws {
+            #expect(try open("[1]\n", name: "a.jsonl").1.status.typeID == "jsonl")
+            #expect(try open("[1]\n", name: "b.ndjson").1.status.typeID == "jsonl")
+            #expect(try open("[1]\n", name: "c.jsonl").1.isAvailable(#selector(DocumentWindowController.expandRecord(_:))))
+            #expect(try !open("[1]\n").1.isAvailable(#selector(DocumentWindowController.expandRecord(_:))))
+        }
+
+        @Test func expandedRecordsSaveAsOneLine() async throws {
+            let (document, window) = try open("{\"a\":1}\n{\"b\": 2}\n", name: "a.jsonl")
+            let textView = window.surface.textView
+            expandSecondLine(window)
+            #expect(textView.string == "{\"a\":1}\n{\n    \"b\": 2\n}\n")
+            #expect(document.text == "{\"a\":1}\n{\"b\": 2}\n")
+            textView.insertText("0", replacementRange: NSRange(location: (textView.string as NSString).range(of: "2").location + 1, length: 0))
+            #expect(document.text == "{\"a\":1}\n{\"b\":20}\n")
+            await withCheckedContinuation { done in document.saveNow { done.resume() } }
+            #expect(try Data(contentsOf: try #require(document.fileURL)) == Data("{\"a\":1}\n{\"b\":20}\n".utf8))
+        }
+
+        @Test func theStatusBarShowsFileLines() throws {
+            let (_, window) = try open("[1]\n{\"b\": 2}\n[3]", name: "a.jsonl")
+            expandSecondLine(window)
+            let textView = window.surface.textView
+            textView.setSelectedRange(NSRange(location: (textView.string as NSString).range(of: "[3]").location, length: 0))
+            #expect(window.status.position?.line == 3)
+        }
+
+        @Test func formatCollapsesRecordsFirst() async throws {
+            let (document, window) = try open("{\"a\":1}\n{\"b\": 2}\n", name: "a.jsonl")
+            expandSecondLine(window)
+            await window.format()
+            #expect(window.surface.textView.string == "{\"a\":1}\n{\"b\":2}\n")
+            #expect(window.recordEditor?.records.isEmpty == true)
+            document.undoManager?.undo()
+            #expect(window.surface.textView.string == "{\"a\":1}\n{\n    \"b\": 2\n}\n")
+            #expect(window.recordEditor?.records.records.count == 1)
+        }
+
+        @Test func formatWithAnInvalidExpandedRecordChangesNothing() async throws {
+            let (_, window) = try open("{\"a\":1}\n{\"b\": 2}\n", name: "a.jsonl")
+            expandSecondLine(window)
+            let textView = window.surface.textView
+            textView.insertText("x", replacementRange: NSRange(location: (textView.string as NSString).range(of: "2").location + 1, length: 0))
+            let before = textView.string
+            await window.format()
+            #expect(textView.string == before)
+            #expect(window.status.diagnostics?.count == 1)
+        }
+
+        @Test func problemsPointIntoTheEditor() async throws {
+            let (_, window) = try open("{\"a\":1}\n{\"b\": 2}\n{c}\n", name: "a.jsonl")
+            expandSecondLine(window)
+            let location = (window.surface.textView.string as NSString).range(of: "{c}").location + 1
+            #expect(await waitUntil { window.status.diagnostics?.map(\.range.location) == [location] })
+        }
+
+        @Test func collapseAllCollapsesRecords() throws {
+            let (_, window) = try open("{\"a\":1}\n{\"b\": 2}\n", name: "a.jsonl")
+            expandSecondLine(window)
+            window.collapseAll(nil)
+            #expect(window.surface.textView.string == "{\"a\":1}\n{\"b\": 2}\n")
+        }
+
+        @Test func reloadingCollapsesRecords() async throws {
+            let (document, window) = try open("{\"a\":1}\n{\"b\": 2}\n", name: "a.jsonl")
+            expandSecondLine(window)
+            await withCheckedContinuation { done in document.saveNow { done.resume() } }
+            try await Task.sleep(for: .milliseconds(50))
+            try Data("[1]\n[2]\n".utf8).write(to: try #require(document.fileURL))
+            document.checkDisk()
+            #expect(window.surface.textView.string == "[1]\n[2]\n")
+            #expect(window.recordEditor?.records.isEmpty == true)
+        }
+
+        @Test func changingTheTypeCollapsesRecords() throws {
+            let (document, window) = try open("{\"a\":1}\n{\"b\": 2}\n", name: "a.jsonl")
+            expandSecondLine(window)
+            document.chooseType(Document.plainTextID)
+            #expect(window.surface.textView.string == "{\"a\":1}\n{\"b\": 2}\n")
+            #expect(window.recordEditor?.records.isEmpty == true)
+        }
+
+        @Test func theLimitIsShownAsANotice() throws {
+            let (document, window) = try open((0...10).map { "[\($0)]" }.joined(separator: "\n"), name: "a.jsonl")
+            let records = try #require(window.recordEditor)
+            for line in (1...10).reversed() { records.expand(line: line) }
+            records.expand(line: 0)
+            #expect(document.problem == .notice(RecordEditor.limitNotice))
+        }
+
+        @Test func undoingATypeChangeKeepsTheRecordsWorking() async throws {
+            let (document, window) = try open("{\"b\": 2}\n[1]\n", name: "a.jsonl")
+            let textView = window.surface.textView
+            textView.setSelectedRange(NSRange(location: 0, length: 0))
+            window.expandRecord(nil)
+            try await Task.sleep(for: .milliseconds(20)) // lets the undo group close with its event
+            document.chooseType("json")
+            #expect(textView.string == "{\"b\": 2}\n[1]\n")
+            try await Task.sleep(for: .milliseconds(20))
+            #expect(document.undoManager?.undoActionName == "Change File Type")
+            document.undoManager?.undo()
+            #expect(textView.string == "{\n    \"b\": 2\n}\n[1]\n")
+            #expect(window.recordEditor?.records.records.count == 1)
+            let controller = try #require((window.surface as? EditorView)?.controller)
+            #expect(controller.recordMark?(0) == .expanded)
+            textView.setSelectedRange(NSRange(location: 2, length: 0))
+            #expect(window.isAvailable(#selector(DocumentWindowController.collapseRecord(_:))))
+            #expect(window.isAvailable(#selector(DocumentWindowController.collapseAll(_:))))
+            // JSON allows one value, so the second line is a problem, shown where it is in the editor.
+            let location = (textView.string as NSString).range(of: "[1]").location
+            #expect(await waitUntil { window.status.diagnostics?.first?.range.location == location })
+            window.collapseRecord(nil)
+            #expect(textView.string == "{\"b\": 2}\n[1]\n")
+        }
+
+        @Test func collapseAllKeepsAnInvalidRecordsProblemInView() throws {
+            let (_, window) = try open("{\"a\":1}\n{\"b\": [2]}\n", name: "a.jsonl")
+            expandSecondLine(window)
+            let textView = window.surface.textView
+            textView.insertText("x", replacementRange: NSRange(location: (textView.string as NSString).range(of: "2").location + 1, length: 0))
+            window.collapseAll(nil)
+            #expect(window.status.diagnostics?.count == 1)
+            #expect(window.status.diagnostics?.first?.message.hasPrefix("Line 2: ") == true)
+            #expect((window.surface as? EditorView)?.controller.state.hiddenRanges.isEmpty == true)
+        }
+
+        @Test func formatNamesItsUndoStep() async throws {
+            let (document, window) = try open("{\"a\":1}\n{\"b\": 2}\n", name: "a.jsonl")
+            expandSecondLine(window)
+            try await Task.sleep(for: .milliseconds(20))
+            await window.format()
+            try await Task.sleep(for: .milliseconds(20))
+            #expect(document.undoManager?.undoActionName == "Format")
+            expandSecondLine(window)
+            try await Task.sleep(for: .milliseconds(20))
+            await window.run(try command("jsonl.sortKeys", window))
+            try await Task.sleep(for: .milliseconds(20))
+            #expect(document.undoManager?.undoActionName == "Sort Keys")
+        }
+
+        @Test func aNoticeDoesNotHideASaveProblem() async throws {
+            let (document, window) = try open("{\"a\":1}\n[2]\n", name: "a.jsonl")
+            let textView = window.surface.textView
+            textView.insertText(" ", replacementRange: NSRange(location: 0, length: 0))
+            try await Task.sleep(for: .milliseconds(50))
+            try Data("outside".utf8).write(to: try #require(document.fileURL))
+            document.checkDisk()
+            #expect(document.problem == .changedOnDisk)
+            let records = try #require(window.recordEditor)
+            records.toggle(line: 1)
+            #expect(records.records.records.count == 1)
+            let two = [NSValue(range: NSRange(location: 0, length: 1)), NSValue(range: NSRange(location: 2, length: 1))]
+            #expect(!textView.shouldChangeText(inRanges: two, replacementStrings: ["x", "y"]))
+            #expect(document.problem == .changedOnDisk)
+        }
+
+        @Test func theNoticeReplacesAnEarlierNotice() throws {
+            let (document, window) = try open("{\"a\":1}\n[2]\n", name: "a.jsonl")
+            document.show(notice: "Earlier.")
+            expandSecondLine(window)
+            let two = [NSValue(range: NSRange(location: 0, length: 1)), NSValue(range: NSRange(location: 2, length: 1))]
+            #expect(!window.surface.textView.shouldChangeText(inRanges: two, replacementStrings: ["x", "y"]))
+            #expect(document.problem == .notice(RecordEditor.batchNotice))
+        }
+
+        @Test func aDraftIsNamedAfterItsFirstRecordAsOneLine() throws {
+            let draft = try testController.openDraft(text: "{\"name\": \"Shopping\"}\n[2]\n", type: "jsonl", display: false)
+            defer { draft.close() }
+            draft.makeWindowControllers()
+            let window = try #require(draft.windowControllers.first as? DocumentWindowController)
+            window.surface.textView.setSelectedRange(NSRange(location: 0, length: 0))
+            window.expandRecord(nil)
+            #expect(window.surface.textView.string.hasPrefix("{\n"))
+            #expect(draft.displayName == "{\"name\": \"Shopping\"}")
+        }
+
+        @Test func recordCommandsFollowTheCaret() throws {
+            let (_, window) = try open("{\"a\":1}\n{\"b\": 2}\n", name: "a.jsonl")
+            let expand = #selector(DocumentWindowController.expandRecord(_:))
+            let collapse = #selector(DocumentWindowController.collapseRecord(_:))
+            #expect(window.isAvailable(expand) && !window.isAvailable(collapse))
+            expandSecondLine(window)
+            let textView = window.surface.textView
+            textView.setSelectedRange(NSRange(location: (textView.string as NSString).range(of: "2").location, length: 0))
+            #expect(!window.isAvailable(expand) && window.isAvailable(collapse))
+            textView.setSelectedRange(NSRange(location: 0, length: 0))
+            #expect(window.isAvailable(expand) && !window.isAvailable(collapse))
+        }
+
+        @Test func expandingAndCollapsingLeaveTheFileUnedited() async throws {
+            let (document, window) = try open("{\"a\":1}\n{\"b\": 2}\n", name: "a.jsonl")
+            // Each check comes well before the save a second after a change, which would also clear the flag.
+            func settle() async throws { try await Task.sleep(for: .milliseconds(30)) }
+            expandSecondLine(window)
+            try await settle()
+            #expect(!document.hasUnautosavedChanges && !document.isDocumentEdited)
+            window.collapseRecord(nil)
+            try await settle()
+            #expect(!document.hasUnautosavedChanges)
+            document.undoManager?.undo()
+            #expect(window.recordEditor?.records.records.count == 1)
+            try await settle()
+            #expect(!document.hasUnautosavedChanges)
+            let textView = window.surface.textView
+            textView.insertText("0", replacementRange: NSRange(location: (textView.string as NSString).range(of: "2").location + 1, length: 0))
+            try await settle()
+            #expect(document.hasUnautosavedChanges)
+        }
+
+        @Test func expandingAfterKeepingMyVersionStillSaves() async throws {
+            let (document, window) = try open("{\"a\":1}\n{\"b\": 2}\n", name: "a.jsonl")
+            try await Task.sleep(for: .milliseconds(50))
+            try Data("[9]\n".utf8).write(to: try #require(document.fileURL))
+            document.keepMine()
+            expandSecondLine(window)
+            try await Task.sleep(for: .milliseconds(20))
+            await withCheckedContinuation { done in document.saveNow { done.resume() } }
+            #expect(try Data(contentsOf: try #require(document.fileURL)) == Data("{\"a\":1}\n{\"b\": 2}\n".utf8))
+        }
+
+        @Test func aRefusedCollapseKeepsTheOtherProblems() async throws {
+            let (_, window) = try open("{\"a\":1}\n{\"b\": 2}\n\n{c}\n", name: "a.jsonl")
+            expandSecondLine(window)
+            let textView = window.surface.textView
+            textView.insertText("x", replacementRange: NSRange(location: (textView.string as NSString).range(of: "2").location + 1, length: 0))
+            #expect(await waitUntil { window.status.diagnostics?.count == 3 })
+            window.collapseRecord(nil)
+            #expect(window.recordEditor?.records.records.count == 1)
+            #expect(window.status.diagnostics?.count == 3)
         }
 
         @Test func paletteFindsCommandsByWords() {

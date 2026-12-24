@@ -24,6 +24,13 @@ public final class DocumentWindowController: NSWindowController {
     private var editCount = 0
     private var validation: Task<Void, Never>?
     private var toolbar: WindowToolbar?
+    /// Expanded records in the editor. Nil for the large-file view.
+    private(set) var recordEditor: RecordEditor?
+
+    /// The file text, when records are expanded.
+    private var expandedFileText: FileText? {
+        recordEditor.flatMap { $0.records.isEmpty ? nil : $0.fileText }
+    }
     private let banner: NSView
     let statusBar: NSView
 
@@ -88,7 +95,35 @@ public final class DocumentWindowController: NSWindowController {
 
     private func connectSurface() {
         let textView = surface.textView
-        source.textSource = { [unowned textView] in textView.string }
+        if let editor = surface as? EditorView {
+            let records = RecordEditor(controller: editor.controller)
+            records.options = { [settings] in FormatOptions(tabWidth: settings.tabWidth) }
+            records.onProblem = { [weak self] problem in
+                guard let self else { return }
+                NSSound.beep()
+                // Added to the problems already shown, which stay. The record's own problem is usually among them.
+                let shown = status.diagnostics ?? []
+                if !shown.contains(where: { $0.range.location == problem.range.location }) {
+                    show((shown + [problem]).sorted { $0.range.location < $1.range.location })
+                }
+                go(to: problem)
+            }
+            records.onNotice = { [weak self] notice in
+                guard let self else { return }
+                // A save problem matters more than a notice, so it stays.
+                switch source.problem {
+                case nil, .notice: source.show(notice: notice)
+                default: NSSound.beep()
+                }
+            }
+            recordEditor = records
+        } else {
+            recordEditor = nil
+        }
+        source.textSource = { [unowned textView, weak self] in self?.recordEditor?.savedText ?? textView.string }
+        source.textPrefixSource = { [unowned textView, weak self] length in
+            self?.recordEditor?.savedPrefix(length) ?? String(textView.string.prefix(length))
+        }
         let center = NotificationCenter.default
         // The storage reports every change. The text view's own notification can miss undo.
         center.addObserver(self, selector: #selector(storageChanged(_:)),
@@ -111,10 +146,13 @@ public final class DocumentWindowController: NSWindowController {
         let caret = min(surface.textView.selectedRange().location, text.utf16.count)
         if (surface is LargeTextView) == (text.utf16.count > Self.largeFileLimit) {
             surface.textView.string = text
+            recordEditor?.reset()
         } else {
             NotificationCenter.default.removeObserver(self, name: nil, object: surface.textView)
             NotificationCenter.default.removeObserver(self, name: nil, object: surface.textView.textStorage)
             let index = stack.arrangedSubviews.firstIndex(of: surface.scrollView) ?? 1
+            // Resign the old text view first, so nothing such as Writing Tools keeps working on it once it's gone.
+            window?.makeFirstResponder(nil)
             surface.scrollView.removeFromSuperview()
             surface = Self.makeSurface(text: text)
             stack.insertArrangedSubview(surface.scrollView, at: index)
@@ -133,9 +171,14 @@ public final class DocumentWindowController: NSWindowController {
         source.textDidChange()
         editCount += 1
         scheduleValidation()
+        // Expanding, collapsing and undo can leave the text to save as it is on disk. Typing never does,
+        // so it isn't compared, which would work out the whole text on every key.
+        let undo = surface.textView.undoManager
+        let mayMatchDisk = recordEditor?.isChangingRecords == true || undo?.isUndoing == true || undo?.isRedoing == true
         // The text view is still in the middle of this edit, so the interface updates afterwards.
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            if mayMatchDisk { self.source.textMayMatchDisk() }
             self.refreshStatus()
             if self.source.isPlainviewDraft { self.synchronizeWindowTitleWithDocumentName() }
         }
@@ -150,6 +193,11 @@ public final class DocumentWindowController: NSWindowController {
         status.typeID = bundle?.info.id ?? Document.plainTextID
         window?.toolbar?.validateVisibleItems()
         guard let editor = surface as? EditorView else { return }
+        // A type without records would save the expanded text as it is, so collapse it first.
+        if let recordEditor, !recordEditor.records.isEmpty, bundle?.recordExpander == nil {
+            recordEditor.replaceAll(with: recordEditor.fileText.text, actionName: "Change File Type")
+        }
+        recordEditor?.expander = bundle?.recordExpander
         editor.controller.grammar = bundle?.grammar
         editor.controller.indentWidth = bundle?.info.indentWidth
         editor.controller.diagnostics = []
@@ -171,12 +219,13 @@ public final class DocumentWindowController: NSWindowController {
     private func validate() {
         validation?.cancel()
         guard let validator = bundle?.validator else { return }
-        let text = surface.textView.string
+        let file = expandedFileText
+        let text = file?.text ?? surface.textView.string
         let count = editCount
         validation = Task { [weak self] in
             let found = await Task.detached(priority: .utility) { validator.validate(text) }.value
             guard let self, !Task.isCancelled, count == self.editCount else { return }
-            self.show(found)
+            self.show(file.flatMap { self.recordEditor?.editorDiagnostics(found, in: $0) } ?? found)
         }
     }
 
@@ -203,38 +252,65 @@ public final class DocumentWindowController: NSWindowController {
     /// Formats the document. Does nothing if the type has no formatter.
     func format() async {
         guard let formatter = bundle?.formatter else { return }
-        await transform(keepsCharacters: true) { .replace(try formatter.format($0, options: $1)) }
+        await transform(actionName: "Format", keepsCharacters: true) { .replace(try formatter.format($0, options: $1)) }
     }
 
     @objc func formatDocument(_ sender: Any?) { Task { await format() } }
 
-    @objc func collapseAll(_ sender: Any?) { (surface as? EditorView)?.controller.collapseAll() }
+    @objc func collapseAll(_ sender: Any?) {
+        // An invalid record stays expanded with its problem shown, so collapsing code would hide it.
+        guard recordEditor?.collapseAll() != false else { return }
+        (surface as? EditorView)?.controller.collapseAll()
+    }
 
     @objc func expandAll(_ sender: Any?) { (surface as? EditorView)?.controller.expandAll() }
 
-    private func isAvailable(_ action: Selector?) -> Bool {
+    @objc func expandRecord(_ sender: Any?) {
+        recordEditor?.expandRecord(at: surface.textView.selectedRange().location)
+    }
+
+    @objc func collapseRecord(_ sender: Any?) {
+        recordEditor?.collapseRecord(at: surface.textView.selectedRange().location)
+    }
+
+    /// Whether the caret is in an expanded record.
+    private var caretIsInRecord: Bool {
+        recordEditor?.records.record(containing: surface.textView.selectedRange().location) != nil
+    }
+
+    func isAvailable(_ action: Selector?) -> Bool {
         switch action {
         case #selector(formatDocument(_:)): bundle?.formatter != nil
-        case #selector(collapseAll(_:)), #selector(expandAll(_:)): bundle?.grammar != nil
+        case #selector(collapseAll(_:)): bundle?.grammar != nil || recordEditor?.records.isEmpty == false
+        case #selector(expandAll(_:)): bundle?.grammar != nil
+        case #selector(expandRecord(_:)): bundle?.recordExpander != nil && !caretIsInRecord
+        case #selector(collapseRecord(_:)): caretIsInRecord
         default: true
         }
     }
 
     func run(_ command: BundleCommand) async {
-        await transform(selectionOnly: command.scope == .selection, command.run)
+        await transform(actionName: command.title, selectionOnly: command.scope == .selection, command.run)
     }
 
     /// Runs `work` in the background, then applies the result as one undo step.
     /// An invalid document stays as it is, and the problem is shown instead.
     private func transform(
-        selectionOnly: Bool = false, keepsCharacters: Bool = false,
+        actionName: String, selectionOnly: Bool = false, keepsCharacters: Bool = false,
         _ work: @escaping @Sendable (String, FormatOptions) throws -> BundleCommand.Result
     ) async {
         let textView = surface.textView
+        let file = expandedFileText
+        if file != nil, let problem = recordEditor?.firstProblem {
+            NSSound.beep()
+            show([problem])
+            go(to: problem)
+            return
+        }
         let all = NSRange(location: 0, length: textView.string.utf16.count)
         let selected = textView.selectedRange()
-        let target = selectionOnly && selected.length > 0 ? selected : all
-        let text = (textView.string as NSString).substring(with: target)
+        let target = file == nil && selectionOnly && selected.length > 0 ? selected : all
+        let text = file?.text ?? (textView.string as NSString).substring(with: target)
         let options = FormatOptions(tabWidth: settings.tabWidth)
         let count = editCount
         let result = await Task.detached(priority: .userInitiated) { Result { try work(text, options) } }.value
@@ -242,10 +318,16 @@ public final class DocumentWindowController: NSWindowController {
 
         switch result {
         case .success(.replace(let new)):
-            guard new != text, textView.shouldChangeText(in: target, replacementString: new) else { return }
-            let caret = keepsCharacters ? Self.matchingCaret(selected.location, in: text, new) : selected.location
-            textView.textStorage?.replaceCharacters(in: target, with: new)
-            textView.didChangeText()
+            let fileCaret = file?.fileOffset(ofEditorOffset: selected.location) ?? selected.location
+            let caret = keepsCharacters ? Self.matchingCaret(fileCaret, in: text, new) : fileCaret
+            if file != nil, let recordEditor {
+                recordEditor.replaceAll(with: new, actionName: actionName)
+            } else {
+                guard new != text, textView.shouldChangeText(in: target, replacementString: new) else { return }
+                textView.textStorage?.replaceCharacters(in: target, with: new)
+                textView.didChangeText()
+                textView.undoManager?.setActionName(actionName)
+            }
             textView.setSelectedRange(NSRange(location: min(caret, textView.string.utf16.count), length: 0))
             textView.scrollRangeToVisible(textView.selectedRange())
         case .success(.newDraft(let new, let bundleID, let notice)):
@@ -256,7 +338,8 @@ public final class DocumentWindowController: NSWindowController {
             } catch { controller.presentError(error) }
         case .failure(let problem as Diagnostic):
             NSSound.beep()
-            let moved = Diagnostic(range: NSRange(location: problem.range.location + target.location, length: problem.range.length),
+            let location = file?.editorOffset(ofFileOffset: problem.range.location) ?? problem.range.location + target.location
+            let moved = Diagnostic(range: NSRange(location: location, length: problem.range.length),
                                    severity: problem.severity, message: problem.message)
             show([moved])
             go(to: moved)
@@ -301,7 +384,7 @@ public final class DocumentWindowController: NSWindowController {
         let line = lines.line(at: caret)
         let before = NSRange(location: lines.starts[line], length: caret - lines.starts[line])
         let column = (editor.textView.string as NSString).substring(with: before).count
-        status.position = (line + 1, column + 1)
+        status.position = (recordEditor?.fileLine(ofEditorLine: line) ?? line + 1, column + 1)
     }
 
     private func observeSettings() {
