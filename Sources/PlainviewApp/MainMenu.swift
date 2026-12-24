@@ -108,6 +108,7 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
         item(find, "Find Previous", action, "G", tag: NSTextFinder.Action.previousMatch.rawValue)
         item(find, "Use Selection for Find", action, "e", tag: NSTextFinder.Action.setSearchString.rawValue)
         submenu(menu, find)
+        item(menu, "Go to Line…", #selector(DocumentWindowController.goToLine(_:)), "l")
         return menu
     }
 

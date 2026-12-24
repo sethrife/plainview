@@ -488,6 +488,7 @@ public final class DocumentWindowController: NSWindowController {
         case #selector(expandAll(_:)): bundle?.grammar != nil
         case #selector(expandRecord(_:)): bundle?.recordExpander != nil && !caretIsInRecord
         case #selector(collapseRecord(_:)): caretIsInRecord
+        case #selector(goToLine(_:)): !(surface is LargeTextView)
         default: true
         }
     }
@@ -566,6 +567,39 @@ public final class DocumentWindowController: NSWindowController {
     }
 
     @objc private func selectionChanged() { refreshPosition() }
+
+    // MARK: Go to Line
+
+    @objc func goToLine(_ sender: Any?) {
+        guard let window else { return }
+        let alert = NSAlert()
+        alert.messageText = "Go to Line"
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
+        field.placeholderString = "Line number"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Go")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn,
+                  let number = Int(field.stringValue.trimmingCharacters(in: .whitespaces)), number > 0 else { return }
+            self?.go(toLine: number)
+        }
+    }
+
+    /// Goes to a one-based file line: a row of the record list, or the start of a line in the editor,
+    /// where expanded records take more than one line. Past the end, the last line.
+    func go(toLine number: Int) {
+        if let list = surface as? RecordListView {
+            list.select(line: number - 1)
+            window?.makeFirstResponder(list.focusView)
+            return
+        }
+        guard let editor = surface as? EditorView else { return }
+        let lines = editor.controller.lines
+        let target = (0..<lines.count).first { (recordEditor?.fileLine(ofEditorLine: $0) ?? $0 + 1) >= number } ?? lines.count - 1
+        go(to: Diagnostic(range: NSRange(location: lines.starts[target], length: 0), message: ""))
+    }
 
     // MARK: Status
 

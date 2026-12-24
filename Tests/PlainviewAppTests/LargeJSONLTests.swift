@@ -189,6 +189,47 @@ extension AppTests {
             #expect(await waitUntil { window.status.totalProblems == 0 })
         }
 
+        // MARK: Go to Line
+
+        @Test func goToLineSelectsTheRow() async throws {
+            let (_, window) = try open()
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { list.lines.isComplete })
+            window.go(toLine: 500)
+            #expect(list.selectedLine == 499)
+            #expect(window.status.line == 500)
+            #expect(window.window?.firstResponder === list.tableView)
+        }
+
+        @Test func goToLineWaitsForTheScanToReachTheLine() async throws {
+            let (_, window) = try open()
+            let list = try #require(window.surface as? RecordListView)
+            #expect(!list.lines.isComplete)
+            window.go(toLine: Self.recordCount)
+            #expect(await waitUntil { list.selectedLine != nil })
+            #expect(list.selectedLine == Self.recordCount - 1)
+            #expect(window.status.line == Self.recordCount)
+        }
+
+        @Test func goToLineIsOffInTheSimplifiedView() throws {
+            let action = #selector(DocumentWindowController.goToLine(_:))
+            #expect(try !open(Self.contents(clean: true), name: "big.txt").1.isAvailable(action))
+            #expect(try open().1.isAvailable(action))
+            #expect(try open("{\"a\":1}\n", name: "small.jsonl").1.isAvailable(action))
+        }
+
+        @Test func goToLineIsCommandLInTheEditMenu() throws {
+            let menu = MainMenu(controller: testController).menu
+            let edit = try #require(menu.items.first { $0.title == "Edit" }?.submenu)
+            let item = try #require(edit.items.first { $0.action == #selector(DocumentWindowController.goToLine(_:)) })
+            #expect(item.title == "Go to Line…")
+            #expect(item.keyEquivalent == "l")
+            #expect(item.keyEquivalentModifierMask == .command)
+            func all(_ menu: NSMenu) -> [NSMenuItem] { menu.items.flatMap { [$0] + ($0.submenu.map(all) ?? []) } }
+            let clashes = all(menu).filter { $0.keyEquivalent == "l" && $0.keyEquivalentModifierMask == .command }
+            #expect(clashes.count == 1)
+        }
+
         // MARK: The window's other features
 
         @Test func languageFeaturesAreOffForTheList() throws {

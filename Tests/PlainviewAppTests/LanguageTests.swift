@@ -199,6 +199,23 @@ extension AppTests {
             window.expandRecord(nil)
         }
 
+        @Test func goToLineMovesTheCaretInTheEditor() throws {
+            let (_, window) = try open("[1]\n[2]\n[3]\n", name: "a.jsonl")
+            window.go(toLine: 3)
+            #expect(window.surface.textView.selectedRange().location == 8)
+            #expect(window.status.position?.line == 3)
+            window.go(toLine: 99)   // past the end: the last line
+            #expect(window.surface.textView.selectedRange().location == 12)
+        }
+
+        @Test func goToLineCountsFileLinesPastExpandedRecords() throws {
+            let (_, window) = try open("[1]\n{\"b\": 2}\n[3]\n", name: "a.jsonl")
+            expandSecondLine(window)
+            window.go(toLine: 3)
+            #expect(window.status.position?.line == 3)
+            #expect(window.surface.textView.selectedRange().location == (window.surface.textView.string as NSString).range(of: "[3]").location)
+        }
+
         @Test func jsonlFilesOpenAsJSONL() throws {
             #expect(try open("[1]\n", name: "a.jsonl").1.status.typeID == "jsonl")
             #expect(try open("[1]\n", name: "b.ndjson").1.status.typeID == "jsonl")
