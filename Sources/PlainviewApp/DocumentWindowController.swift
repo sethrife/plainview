@@ -170,6 +170,7 @@ public final class DocumentWindowController: NSWindowController {
     }
 
     /// Swaps in a new editing area for `text`, such as after a reload or a change of type.
+    /// Undo is cleared, as its actions belong to the old text view.
     private func replaceSurface(text: String) {
         NotificationCenter.default.removeObserver(self, name: nil, object: surface.textView)
         NotificationCenter.default.removeObserver(self, name: nil, object: surface.textView.textStorage)
@@ -186,6 +187,7 @@ public final class DocumentWindowController: NSWindowController {
         if let unmappable { unmappableFile = unmappable }
         stack.insertArrangedSubview(surface.scrollView, at: index)
         connectSurface()
+        source.undoManager?.removeAllActions()
     }
 
     /// Stops checking the text, and the record list scanning and searching.

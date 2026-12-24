@@ -281,6 +281,18 @@ extension AppTests {
             #expect(window.surface.textView.string.hasPrefix("[0]\n"))
         }
 
+        @Test func switchingSurfacesClearsUndo() throws {
+            let (document, window) = try open(Self.contents(clean: true), name: "undo.txt")
+            let undo = try #require(document.undoManager)
+            undo.beginUndoGrouping()
+            undo.registerUndo(withTarget: window) { _ in }
+            undo.endUndoGrouping()
+            #expect(undo.canUndo)
+            document.chooseType("jsonl")
+            #expect(window.surface is RecordListView)
+            #expect(!undo.canUndo)
+        }
+
         @Test func aFileThatCannotBeMappedIsNotTriedAgain() throws {
             let (document, window) = try open(Self.contents(clean: true), name: "locked.txt")
             let url = try #require(document.fileURL)
