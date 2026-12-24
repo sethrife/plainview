@@ -344,6 +344,18 @@ extension AppTests {
             #expect(window.surface === simplified)
         }
 
+        @Test func turningJSONLBackOnInSettingsShowsTheList() async throws {
+            AppSettings.shared.disabledBundles = ["jsonl"]
+            defer { AppSettings.shared.disabledBundles = [] }
+            let (_, window) = try open()
+            #expect(window.surface is LargeTextView)
+            AppSettings.shared.disabledBundles = []
+            #expect(await waitUntil { window.surface is RecordListView })
+            #expect(window.status.typeID == "jsonl")
+            AppSettings.shared.disabledBundles = ["jsonl"]
+            #expect(await waitUntil { window.surface is LargeTextView })
+        }
+
         @Test func choosingJSONLTurnsALargeTextFileIntoAList() async throws {
             let (document, window) = try open(Self.contents(clean: true), name: "big.txt")
             #expect(window.surface is LargeTextView)

@@ -604,7 +604,11 @@ public final class DocumentWindowController: NSWindowController {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.applySettings()
-                if self.status.typeID != (self.typeBundle?.info.id ?? Document.plainTextID) { self.applyType() }
+                // Turning a type on or off can also switch a large file between the list and the simplified view.
+                if self.status.typeID != (self.typeBundle?.info.id ?? Document.plainTextID)
+                    || (self.currentKind != .editor && self.surfaceKind() != self.currentKind) {
+                    self.applyType()
+                }
                 self.observeSettings()
             }
         }
