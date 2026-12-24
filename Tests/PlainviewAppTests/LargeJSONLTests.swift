@@ -82,10 +82,50 @@ extension AppTests {
         @Test func problemsAreFoundAndCounted() async throws {
             let (_, window) = try open()
             let list = try #require(window.surface as? RecordListView)
-            #expect(await waitUntil { window.status.totalProblems == 2 })
+            #expect(await waitUntil { !window.status.isChecking })
+            #expect(window.status.totalProblems == 2)
             #expect(list.problems[2]?.severity == .warning)
             #expect(list.problems[4]?.severity == .error)
             #expect(window.status.validity?.hasPrefix("2 problems. Line 5:") == true)
+        }
+
+        @Test func validIsShownOnlyOnceCheckingEnds() async throws {
+            let (_, window) = try open(Self.contents(clean: true))
+            #expect(window.status.isChecking)
+            #expect(window.status.validity == "Checking…")
+            var seen: [String?] = []
+            #expect(await waitUntil {
+                if window.status.isChecking { seen.append(window.status.validity) }
+                return !window.status.isChecking
+            })
+            #expect(!seen.contains("Valid"))
+            #expect(window.status.validity == "Valid")
+        }
+
+        @Test func problemsFoundSoFarSayCheckingGoesOn() {
+            let status = WindowStatus()
+            status.isChecking = true
+            #expect(status.validity == "Checking…")
+            status.diagnostics = []
+            #expect(status.validity == "Checking…")
+            let problem = Diagnostic(range: NSRange(location: 0, length: 1), message: "Line 5: Bad.")
+            status.diagnostics = [problem]
+            #expect(status.validity == "1 problem so far. Line 5: Bad.")
+            status.totalProblems = 2
+            #expect(status.validity == "2 problems so far. Line 5: Bad.")
+            status.isChecking = false
+            #expect(status.validity == "2 problems. Line 5: Bad.")
+            status.diagnostics = []
+            status.totalProblems = 0
+            #expect(status.validity == "Valid")
+        }
+
+        @Test func replacingTheListEndsChecking() throws {
+            let (document, window) = try open()
+            #expect(window.status.isChecking)
+            document.chooseType(Document.plainTextID)
+            #expect(!window.status.isChecking)
+            #expect(window.status.validity == nil)
         }
 
         @Test func theFirstProblemCanBeShown() async throws {

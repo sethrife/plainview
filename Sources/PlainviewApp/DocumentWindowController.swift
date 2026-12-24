@@ -196,6 +196,7 @@ public final class DocumentWindowController: NSWindowController {
         validation?.cancel()
         validation = nil
         lineProblems = []
+        status.isChecking = false
     }
 
     /// Settings for the text view, or just the font for the record list, whose rows never wrap
@@ -249,6 +250,8 @@ public final class DocumentWindowController: NSWindowController {
         if let list = surface as? RecordListView {
             list.onSelectLine = { [weak self] _ in self?.refreshPosition() }
             list.onScanned = { [weak self] lines in self?.checkLines(lines) }
+            // Scanning comes first, then checking. Either way the lines aren't all checked yet.
+            status.isChecking = true
         }
         source.textSource = { [unowned textView, weak self] in self?.recordEditor?.savedText ?? textView.string }
         source.textPrefixSource = { [unowned textView, weak self] length in
@@ -383,20 +386,25 @@ public final class DocumentWindowController: NSWindowController {
     /// Checks every line of the record list in the background, showing problems as they are found.
     private func checkLines(_ lines: LineList) {
         validation?.cancel()
-        guard let expander = typeBundle?.recordExpander, let list = surface as? RecordListView else { return }
+        guard let expander = typeBundle?.recordExpander, let list = surface as? RecordListView else {
+            status.isChecking = false
+            return
+        }
         let checker = LineChecker(expander: expander)
         validation = Task { [weak self, weak list] in
-            let results = AsyncStream<LineChecker.Result> { continuation in
+            // Only the newest result matters. The final one is yielded last, so it is never dropped.
+            let results = AsyncStream<(LineChecker.Result, isFinal: Bool)>(bufferingPolicy: .bufferingNewest(1)) { continuation in
                 let work = Task.detached(priority: .utility) {
-                    let final = checker.check(lines, isCancelled: { Task.isCancelled }) { continuation.yield($0) }
-                    if !Task.isCancelled { continuation.yield(final) }
+                    let final = checker.check(lines, isCancelled: { Task.isCancelled }) { continuation.yield(($0, false)) }
+                    if !Task.isCancelled { continuation.yield((final, true)) }
                     continuation.finish()
                 }
                 continuation.onTermination = { _ in work.cancel() }
             }
-            for await result in results {
+            for await (result, isFinal) in results {
                 guard let self, let list, !Task.isCancelled, surface === list else { return }
                 show(result, in: list)
+                if isFinal { status.isChecking = false }
             }
         }
     }

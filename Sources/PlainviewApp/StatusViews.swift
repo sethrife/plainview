@@ -19,11 +19,17 @@ final class WindowStatus {
     var typeID = Document.plainTextID
     /// Nil when the type has no validator or the text has not been checked yet.
     var diagnostics: [Diagnostic]?
+    /// Whether the record list is still checking its lines. `diagnostics` then holds the problems found so far.
+    var isChecking = false
 
     var validity: String? {
-        guard let diagnostics else { return nil }
-        guard let first = diagnostics.first(where: { $0.severity == .error }) ?? diagnostics.first else { return "Valid" }
+        guard diagnostics != nil || isChecking else { return nil }
+        let diagnostics = diagnostics ?? []
+        guard let first = diagnostics.first(where: { $0.severity == .error }) ?? diagnostics.first else {
+            return isChecking ? "Checking…" : "Valid"
+        }
         let count = totalProblems ?? diagnostics.count
+        if isChecking { return "\(count) problem\(count == 1 ? "" : "s") so far. \(first.message)" }
         return count == 1 ? first.message : "\(count) problems. \(first.message)"
     }
 }
@@ -36,16 +42,19 @@ struct StatusBar: View {
     var body: some View {
         HStack(spacing: 14) {
             if let validity = status.validity {
-                let isValid = status.diagnostics?.isEmpty == true
+                let noProblems = status.diagnostics?.isEmpty != false
+                let isValid = noProblems && !status.isChecking
                 let hasError = status.diagnostics?.contains { $0.severity == .error } == true
+                let symbol = noProblems ? (isValid ? "checkmark.circle" : "clock")
+                    : hasError ? "xmark.octagon.fill" : "exclamationmark.triangle.fill"
                 Button(action: showFirstProblem) {
-                    Label(validity, systemImage: isValid ? "checkmark.circle" : hasError ? "xmark.octagon.fill" : "exclamationmark.triangle.fill")
-                        .foregroundStyle(isValid ? AnyShapeStyle(.secondary) : hasError ? AnyShapeStyle(.red) : AnyShapeStyle(.orange))
+                    Label(validity, systemImage: symbol)
+                        .foregroundStyle(noProblems ? AnyShapeStyle(.secondary) : hasError ? AnyShapeStyle(.red) : AnyShapeStyle(.orange))
                         .lineLimit(1)
                 }
                 .buttonStyle(.plain)
-                .disabled(isValid)
-                .help(isValid ? "No problems found" : "Go to the first problem")
+                .disabled(noProblems)
+                .help(isValid ? "No problems found" : noProblems ? "Checking every line for problems" : "Go to the first problem")
             }
             if let position = status.position { Text("Line \(position.line), Column \(position.column)") }
             if status.position == nil, let line = status.line { Text("Line \(line)") }
