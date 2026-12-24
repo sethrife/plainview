@@ -457,4 +457,27 @@ private final class Fixture {
         let fixture = Fixture("[1]\n \t\u{0B}\u{A0}\n[2]\n")
         #expect((0..<3).map { fixture.records.mark(onLine: $0) } == [.collapsed, nil, .collapsed])
     }
+
+    @Test func theGutterControlsWorkWithAccessibility() throws {
+        let fixture = Fixture()
+        fixture.window.layoutIfNeeded()
+        fixture.editor.gutter.layoutSubtreeIfNeeded()
+        let gutter = fixture.editor.gutter
+        // Pressing the ruler itself would show AppKit's ruler marker sheet.
+        #expect(!gutter.accessibilityPerformPress())
+        let controls = try #require(gutter.accessibilityChildren() as? [NSAccessibilityElement])
+        let labels = controls.compactMap { $0.accessibilityLabel() }
+        #expect(labels.contains("Expand record on line 2"))
+        let control = try #require(controls.first { $0.accessibilityLabel() == "Expand record on line 2" })
+        #expect(control.accessibilityRole() == .button)
+        // On screen, line 2's control is below line 1's.
+        let first = try #require(controls.first { $0.accessibilityLabel() == "Expand record on line 1" })
+        #expect(control.accessibilityFrame().maxY <= first.accessibilityFrame().minY)
+        #expect(gutter.accessibilityHitTest(NSPoint(x: control.accessibilityFrame().midX,
+                                                    y: control.accessibilityFrame().midY)) as? NSAccessibilityElement === control)
+        #expect(control.accessibilityPerformPress())
+        #expect(fixture.textView.string == expandedSample)
+        let after = try #require(gutter.accessibilityChildren() as? [NSAccessibilityElement])
+        #expect(after.contains { $0.accessibilityLabel() == "Collapse record on line 2" })
+    }
 }

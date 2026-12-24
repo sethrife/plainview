@@ -388,6 +388,48 @@ extension AppTests {
             #expect(window.isAvailable(expand) && !window.isAvailable(collapse))
         }
 
+        @Test func expandingAndCollapsingLeaveTheFileUnedited() async throws {
+            let (document, window) = try open("{\"a\":1}\n{\"b\": 2}\n", name: "a.jsonl")
+            // Each check comes well before the save a second after a change, which would also clear the flag.
+            func settle() async throws { try await Task.sleep(for: .milliseconds(30)) }
+            expandSecondLine(window)
+            try await settle()
+            #expect(!document.hasUnautosavedChanges && !document.isDocumentEdited)
+            window.collapseRecord(nil)
+            try await settle()
+            #expect(!document.hasUnautosavedChanges)
+            document.undoManager?.undo()
+            #expect(window.recordEditor?.records.records.count == 1)
+            try await settle()
+            #expect(!document.hasUnautosavedChanges)
+            let textView = window.surface.textView
+            textView.insertText("0", replacementRange: NSRange(location: (textView.string as NSString).range(of: "2").location + 1, length: 0))
+            try await settle()
+            #expect(document.hasUnautosavedChanges)
+        }
+
+        @Test func expandingAfterKeepingMyVersionStillSaves() async throws {
+            let (document, window) = try open("{\"a\":1}\n{\"b\": 2}\n", name: "a.jsonl")
+            try await Task.sleep(for: .milliseconds(50))
+            try Data("[9]\n".utf8).write(to: try #require(document.fileURL))
+            document.keepMine()
+            expandSecondLine(window)
+            try await Task.sleep(for: .milliseconds(20))
+            await withCheckedContinuation { done in document.saveNow { done.resume() } }
+            #expect(try Data(contentsOf: try #require(document.fileURL)) == Data("{\"a\":1}\n{\"b\": 2}\n".utf8))
+        }
+
+        @Test func aRefusedCollapseKeepsTheOtherProblems() async throws {
+            let (_, window) = try open("{\"a\":1}\n{\"b\": 2}\n\n{c}\n", name: "a.jsonl")
+            expandSecondLine(window)
+            let textView = window.surface.textView
+            textView.insertText("x", replacementRange: NSRange(location: (textView.string as NSString).range(of: "2").location + 1, length: 0))
+            #expect(await waitUntil { window.status.diagnostics?.count == 3 })
+            window.collapseRecord(nil)
+            #expect(window.recordEditor?.records.records.count == 1)
+            #expect(window.status.diagnostics?.count == 3)
+        }
+
         @Test func paletteFindsCommandsByWords() {
             let entries = ["File: Open…", "JSON: Sort Keys", "Edit: Find: Find Next"].enumerated()
                 .map { PaletteEntry(id: $0.offset, title: $0.element, shortcut: "", item: nil) }

@@ -16,6 +16,8 @@ public final class RecordEditor {
     private var cached: FileText?
     /// True while `replace` changes the text, which registers its own undo for the records.
     private var isReplacing = false
+    /// True while expanding, collapsing or replacing the whole text changes the text.
+    public var isChangingRecords: Bool { isReplacing }
     /// True between a change that removes whole records and its edit, which then registers undo for the records.
     private var removesRecords = false
 

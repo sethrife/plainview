@@ -99,9 +99,14 @@ public final class DocumentWindowController: NSWindowController {
             let records = RecordEditor(controller: editor.controller)
             records.options = { [settings] in FormatOptions(tabWidth: settings.tabWidth) }
             records.onProblem = { [weak self] problem in
+                guard let self else { return }
                 NSSound.beep()
-                self?.show([problem])
-                self?.go(to: problem)
+                // Added to the problems already shown, which stay. The record's own problem is usually among them.
+                let shown = status.diagnostics ?? []
+                if !shown.contains(where: { $0.range.location == problem.range.location }) {
+                    show((shown + [problem]).sorted { $0.range.location < $1.range.location })
+                }
+                go(to: problem)
             }
             records.onNotice = { [weak self] notice in
                 guard let self else { return }
@@ -166,9 +171,14 @@ public final class DocumentWindowController: NSWindowController {
         source.textDidChange()
         editCount += 1
         scheduleValidation()
+        // Expanding, collapsing and undo can leave the text to save as it is on disk. Typing never does,
+        // so it isn't compared, which would work out the whole text on every key.
+        let undo = surface.textView.undoManager
+        let mayMatchDisk = recordEditor?.isChangingRecords == true || undo?.isUndoing == true || undo?.isRedoing == true
         // The text view is still in the middle of this edit, so the interface updates afterwards.
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            if mayMatchDisk { self.source.textMayMatchDisk() }
             self.refreshStatus()
             if self.source.isPlainviewDraft { self.synchronizeWindowTitleWithDocumentName() }
         }

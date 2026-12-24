@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-24
 - **Branch:** `jsonl`, up to `2a92ae3`
-- **Tests:** 223 passing (`swift test`)
+- **Tests:** 223 passing (`swift test`); 227 after the fixes
 - **Build:** `scripts/build-app.sh` → `build/Plainview.app`
 
 ## Checks by hand
@@ -28,9 +28,19 @@ Also seen:
 
 ## Findings
 
-1. **Expanding marks the document as edited.** The title bar shows "Edited" after only expanding a record, though the file text is unchanged. Minor.
-2. **A refused collapse hides the other problems.** After Collapse Record refuses an invalid record, the status bar and gutter show only that record's error. The blank-line warning and other errors return at the next edit. Minor.
-3. **Pressing the gutter through accessibility opens the ruler-marker dialog.** A VoiceOver-style press on the gutter shows AppKit's "Ruler marker type" sheet instead of toggling the record. This probably affects JSON and YAML collapse controls too. Minor, accessibility.
+All three were fixed on 2026-12-24, each with a test that failed first.
+
+1. **Expanding marked the document as edited.** The title bar showed "Edited" after only expanding a record, though the file text was unchanged.
+   - **Fix:** the document remembers the text on disk. After expanding, collapsing, undo or redo, it clears "Edited" and cancels the save when the text to save matches it again.
+   - Typing is never compared, so it costs nothing per key.
+   - "Keep my version" and "Convert to UTF-8" forget the disk text, so they still save.
+   - Side effect: undoing back to the saved text also clears "Edited" in JSON, YAML and plain text files.
+2. **A refused collapse hid the other problems.** After Collapse Record refused an invalid record, only that record's error showed until the next edit.
+   - **Fix:** the record's problem is added to the problems already shown instead of replacing them.
+3. **Pressing the gutter through accessibility opened the ruler-marker sheet.**
+   - **Fix:** each visible ▸ ▾ − + control is now its own VoiceOver button, such as "Expand record on line 2" or "Collapse block on line 3". Pressing it toggles the record or block.
+   - The gutter itself no longer answers a press.
+   - Checked in the app: the buttons appear in the right places, and pressing "Expand record on line 2" expanded it.
 
 ## Not tested
 
@@ -39,4 +49,4 @@ Also seen:
 
 ## Decision
 
-Waiting on the user: fix findings 1–3 before merging or after, test checks 8 and the real ▸ click by hand, and whether to merge `jsonl` into `main`.
+Waiting on the user: test check 8 and the real ▸ click by hand, confirm "Edited" no longer appears after expanding, and decide whether to merge `jsonl` into `main`.
