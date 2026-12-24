@@ -58,6 +58,10 @@ public final class Document: NSDocument {
     }
 
     public override class var autosavesInPlace: Bool { true }
+    /// Any file opens as text. Without this, AppKit finds no type it can read and turns off File > Open….
+    public override class var readableTypes: [String] { ["public.data"] }
+    public override class var writableTypes: [String] { ["public.data"] }
+    public override class func isNativeType(_ type: String) -> Bool { type == "public.data" }
     public override class func canConcurrentlyReadDocuments(ofType typeName: String) -> Bool { false }
 
     public var isPlainviewDraft: Bool { drafts.contains(fileURL) }
