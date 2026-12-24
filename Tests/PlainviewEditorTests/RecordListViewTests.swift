@@ -374,6 +374,92 @@ import PlainviewKit
         #expect(list.highlight == nil)
     }
 
+    /// A search that takes 300 ms, to close the bar or type while it runs.
+    static let slowSearch: RecordListView.Searcher = { query, lines, limit, isCancelled in
+        Thread.sleep(forTimeInterval: 0.3)
+        return LineSearch.lines(containing: query, in: lines, limit: limit, isCancelled: isCancelled)
+    }
+
+    /// Waits up to a second for `condition`.
+    func eventually(_ condition: () -> Bool) async -> Bool {
+        for _ in 0..<200 {
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return condition()
+    }
+
+    @Test func closingFindDropsTheSearchStillRunning() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        list.searcher = Self.slowSearch
+        list.showFind()
+        let search = Task { await list.find("bad") }
+        try await Task.sleep(for: .milliseconds(50))
+        list.hideFind()
+        await search.value
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(list.selectedLine == nil)
+        #expect(list.highlight == nil)
+    }
+
+    @Test func closingTheListDropsTheSearchStillRunning() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        list.searcher = Self.slowSearch
+        list.showFind()
+        let search = Task { await list.find("bad") }
+        try await Task.sleep(for: .milliseconds(50))
+        list.close()
+        await search.value
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(list.selectedLine == nil)
+        #expect(list.highlight == nil)
+    }
+
+    @Test func findNextAfterClosingFindDoesNothing() async throws {
+        let list = try makeList("x\nbad\nad\n")
+        #expect(await scanned(list))
+        list.showFind()
+        await list.find("a")
+        list.hideFind()
+        list.select(line: 0)
+        list.findNext()
+        list.findPrevious()
+        #expect(list.selectedLine == 0)
+        #expect(list.highlight == nil)
+    }
+
+    @Test func typingDropsTheSearchStillRunningAtOnce() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        list.searcher = Self.slowSearch
+        list.showFind()
+        let search = Task { await list.find("bad") }
+        try await Task.sleep(for: .milliseconds(150))   // it ends before the new search starts, 200 ms on
+        list.findBar.field.stringValue = "zzz"
+        list.findBar.onChange?("zzz")
+        await search.value
+        #expect(list.selectedLine == nil)
+        #expect(list.highlight == nil)
+        #expect(list.findBar.count.stringValue == "Searching…")
+        #expect(await eventually { list.findBar.count.stringValue == "Not found" })
+    }
+
+    @Test func reopeningFindSearchesAgain() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        list.showFind()
+        list.findBar.field.stringValue = "bad"
+        await list.find("bad")
+        list.hideFind()
+        list.select(line: 0)
+        list.showFind()
+        #expect(await eventually { list.highlight?.line == 3 })
+        #expect(list.findBar.count.stringValue == "1 line")
+        #expect(list.selectedLine == 3)
+    }
+
     @Test func theFindMenuWorksInTheTable() async throws {
         let list = try makeList()
         #expect(await scanned(list))

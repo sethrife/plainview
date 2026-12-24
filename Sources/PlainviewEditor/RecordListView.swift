@@ -39,6 +39,9 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     private var pendingSearch: Task<Void, Never>?
     /// The most lines Find lists. Lowered in tests.
     static var searchLimit = 100_000
+    typealias Searcher = @Sendable (String, LineList, Int, () -> Bool) -> [LineMatch]
+    /// Finds the matching lines, off the main thread. Slowed down in tests.
+    var searcher: Searcher = { LineSearch.lines(containing: $0, in: $1, limit: $2, isCancelled: $3) }
 
     public var selectedLine: Int? { tableView.selectedRow >= 0 ? tableView.selectedRow : nil }
 
@@ -82,8 +85,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     /// Stops scanning, such as when the window replaces this surface.
     public func close() {
         scanTask?.cancel()
-        pendingSearch?.cancel()
-        searchTask?.cancel()
+        cancelSearch()
     }
 
     private static func rowHeight(for font: NSFont) -> CGFloat {
@@ -120,8 +122,11 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     private func makeFindBar() -> ListFindBar {
         let bar = ListFindBar()
         bar.onChange = { [weak self] query in
-            self?.pendingSearch?.cancel()
-            self?.pendingSearch = Task { [weak self] in
+            guard let self else { return }
+            // The count is for the last query, and its search is no longer wanted.
+            cancelSearch()
+            if !query.isEmpty { findBar.count.stringValue = "Searching…" }
+            pendingSearch = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(200))
                 guard !Task.isCancelled else { return }
                 await self?.find(query)
@@ -148,6 +153,12 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     public func showFind() {
         scrollView.findBarView = findBar
         if !scrollView.isFindBarVisible {
+            // Closing dropped the matches: find the query left in the field again.
+            let query = findBar.field.stringValue
+            if !query.isEmpty {
+                cancelSearch()
+                pendingSearch = Task { [weak self] in await self?.find(query) }
+            }
             scrollView.isFindBarVisible = true
             // The bar lies over the content, which gets a top inset for it. Move the rows down by
             // that inset, as the clip view stays where it was and would leave the first rows under the bar.
@@ -158,8 +169,11 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         tableView.window?.makeFirstResponder(findBar.field)
     }
 
+    /// Hides the bar and drops the search, its matches and the highlight, so Find Next does nothing until Find.
     public func hideFind() {
-        pendingSearch?.cancel()
+        cancelSearch()
+        matches = []
+        findBar.count.stringValue = ""
         scrollView.isFindBarVisible = false
         highlight = nil
         tableView.window?.makeFirstResponder(tableView)
@@ -178,18 +192,29 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         findBar.count.stringValue = "Searching…"
         let lines = self.lines
         let limit = Self.searchLimit
+        let searcher = self.searcher
         let task = Task.detached(priority: .userInitiated) {
-            LineSearch.lines(containing: query, in: lines, limit: limit, isCancelled: { Task.isCancelled })
+            searcher(query, lines, limit, { Task.isCancelled })
         }
         searchTask = task
         let found = await task.value
+        // Cancelled by a newer search, or by closing the bar or the list.
         guard !task.isCancelled else { return }
+        searchTask = nil
         matches = found
         findBar.count.stringValue = Self.countText(found.count, limit: limit)
         // From the selected line, or the highlighted one: that line while it matches, so typing more
         // or searching again after scanning stays put, or else the next line that does.
         let anchor = selectedLine ?? highlight?.line ?? 0
         if let match = found.first(where: { $0.line >= anchor }) ?? found.first { reveal(match) } else { highlight = nil }
+    }
+
+    /// Stops the search waiting to start and the one running; neither changes anything after this.
+    private func cancelSearch() {
+        pendingSearch?.cancel()
+        pendingSearch = nil
+        searchTask?.cancel()
+        searchTask = nil
     }
 
     /// "Not found", "1 line", "12,345 lines", or "100,000+ lines" when the search stopped at its limit.
