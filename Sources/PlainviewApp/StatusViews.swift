@@ -7,6 +7,8 @@ final class WindowStatus {
     var position: (line: Int, column: Int)?
     /// The selected line in the record list, which has no column.
     var line: Int?
+    /// The line Go to Line is waiting for the record list's scan to reach, shown instead of `line` until it is selected.
+    var goingToLine: Int?
     /// Every problem found, when more were found than are kept in `diagnostics`.
     var totalProblems: Int?
     var isLarge = false
@@ -64,7 +66,11 @@ struct StatusBar: View {
                 .help(isValid ? "No problems found" : noProblems ? "Checking every line for problems" : "Go to the first problem")
             }
             if let position = status.position { Text("Line \(position.line), Column \(position.column)") }
-            if status.position == nil, let line = status.line { Text("Line \(line)") }
+            if let goingToLine = status.goingToLine {
+                Text("Going to line \(goingToLine)…")
+            } else if status.position == nil, let line = status.line {
+                Text("Line \(line)")
+            }
             if status.isLarge {
                 Text("Large file: simplified view")
                     .help("Files over 5 MB open without line numbers or language features, so typing stays fast.")

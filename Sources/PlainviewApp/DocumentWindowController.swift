@@ -199,6 +199,7 @@ public final class DocumentWindowController: NSWindowController {
         validation = nil
         lineProblems = []
         status.isChecking = false
+        status.goingToLine = nil
     }
 
     /// Settings for the text view, or just the font for the record list, whose rows never wrap
@@ -252,6 +253,7 @@ public final class DocumentWindowController: NSWindowController {
         }
         if let list = surface as? RecordListView {
             list.onSelectLine = { [weak self] _ in self?.refreshPosition() }
+            list.onPendingLineChange = { [weak self] line in self?.status.goingToLine = line.map { $0 + 1 } }
             list.onScanned = { [weak self] lines in self?.checkLines(lines) }
             // Scanning comes first, then checking. Either way the lines aren't all checked yet.
             status.isChecking = true
@@ -492,7 +494,7 @@ public final class DocumentWindowController: NSWindowController {
         case #selector(expandAll(_:)): bundle?.grammar != nil
         case #selector(expandRecord(_:)): bundle?.recordExpander != nil && !caretIsInRecord
         case #selector(collapseRecord(_:)): caretIsInRecord
-        case #selector(goToLine(_:)): !(surface is LargeTextView)
+        case #selector(goToLine(_:)): !(surface is LargeTextView) && window?.attachedSheet == nil
         default: true
         }
     }
@@ -575,20 +577,8 @@ public final class DocumentWindowController: NSWindowController {
     // MARK: Go to Line
 
     @objc func goToLine(_ sender: Any?) {
-        guard let window else { return }
-        let alert = NSAlert()
-        alert.messageText = "Go to Line"
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
-        field.placeholderString = "Line number"
-        alert.accessoryView = field
-        alert.addButton(withTitle: "Go")
-        alert.addButton(withTitle: "Cancel")
-        alert.window.initialFirstResponder = field
-        alert.beginSheetModal(for: window) { [weak self] response in
-            guard response == .alertFirstButtonReturn,
-                  let number = Int(field.stringValue.trimmingCharacters(in: .whitespaces)), number > 0 else { return }
-            self?.go(toLine: number)
-        }
+        guard let window, window.attachedSheet == nil else { return }
+        GoToLineSheet().begin(for: window) { [weak self] number in self?.go(toLine: number) }
     }
 
     /// Goes to a one-based file line: a row of the record list, or the start of a line in the editor,

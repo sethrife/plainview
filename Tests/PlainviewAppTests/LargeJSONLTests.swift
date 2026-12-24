@@ -211,6 +211,68 @@ extension AppTests {
             #expect(window.status.line == Self.recordCount)
         }
 
+        @Test func goToLineSaysItIsGoingWhileTheLineWaitsForTheScan() async throws {
+            let (_, window) = try open()
+            let list = try #require(window.surface as? RecordListView)
+            #expect(!list.lines.isComplete)
+            window.go(toLine: Self.recordCount)
+            #expect(window.status.goingToLine == Self.recordCount)
+            #expect(await waitUntil { list.selectedLine != nil })
+            #expect(window.status.goingToLine == nil)
+            #expect(window.status.line == Self.recordCount)
+        }
+
+        @Test func choosingARowStopsGoingToALine() async throws {
+            let (_, window) = try open()
+            let list = try #require(window.surface as? RecordListView)
+            window.go(toLine: Self.recordCount)
+            #expect(window.status.goingToLine == Self.recordCount)
+            list.tableViewSelectionDidChange(Notification(name: NSTableView.selectionDidChangeNotification, object: list.tableView))
+            #expect(window.status.goingToLine == nil)
+        }
+
+        @Test func replacingTheListStopsGoingToALine() throws {
+            let (document, window) = try open()
+            window.go(toLine: Self.recordCount)
+            #expect(window.status.goingToLine == Self.recordCount)
+            document.chooseType(Document.plainTextID)
+            #expect(window.status.goingToLine == nil)
+        }
+
+        @Test func goToLineReadsWholeNumbersWithGroupingOnly() {
+            let english = Locale(identifier: "en_US")
+            for (text, number) in [("42", 42), (" 7 ", 7), ("1,000", 1000), ("1 000", 1000), ("1\u{202F}000", 1000),
+                                   ("12,345,678", 12_345_678)] {
+                #expect(GoToLineSheet.lineNumber(from: text, locale: english) == number, "\(text)")
+            }
+            for text in ["", " ", "abc", "0", "-3", "+3", "1.5", "12a", "١٢", "99999999999999999999999"] {
+                #expect(GoToLineSheet.lineNumber(from: text, locale: english) == nil, "\(text)")
+            }
+            #expect(GoToLineSheet.lineNumber(from: "1.000", locale: Locale(identifier: "de_DE")) == 1000)
+        }
+
+        @Test func goToLineKeepsTheSheetOpenForANumberItCannotRead() async throws {
+            let (document, window) = try open("{\"a\":1}\n[2]\n[3]\n", name: "small.jsonl")
+            window.showWindow(nil)
+            defer { document.close() }
+            let parent = try #require(window.window)
+            var went: [Int] = []
+            let sheet = GoToLineSheet()
+            sheet.begin(for: parent) { went.append($0) }
+            #expect(parent.attachedSheet === sheet.alert.window)
+            #expect(!window.isAvailable(#selector(DocumentWindowController.goToLine(_:))))
+            for text in ["abc", "0", ""] {
+                sheet.field.stringValue = text
+                sheet.go(nil)
+                #expect(parent.attachedSheet === sheet.alert.window, "\(text)")
+            }
+            #expect(went.isEmpty)
+            sheet.field.stringValue = "2"
+            sheet.go(nil)
+            #expect(await waitUntil { parent.attachedSheet == nil && went == [2] })
+            #expect(window.isAvailable(#selector(DocumentWindowController.goToLine(_:))))
+        }
+
         @Test func goToLineIsOffInTheSimplifiedView() throws {
             let action = #selector(DocumentWindowController.goToLine(_:))
             #expect(try !open(Self.contents(clean: true), name: "big.txt").1.isAvailable(action))

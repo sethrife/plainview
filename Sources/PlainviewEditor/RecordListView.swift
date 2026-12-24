@@ -52,8 +52,13 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
 
     /// The first selected line, zero-based, or nil when none is.
     public var selectedLine: Int? { tableView.selectedRow >= 0 ? tableView.selectedRow : nil }
-    /// A line to select once scanning reaches it, or ends.
-    private var pendingLine: Int?
+    /// A line, zero-based, to select once scanning reaches it, or ends. Nil when no line is waiting.
+    public private(set) var pendingLine: Int? {
+        didSet { if pendingLine != oldValue { onPendingLineChange?(pendingLine) } }
+    }
+    /// Called when a line starts waiting for the scan, from `select(line:)`, and with nil once it is selected,
+    /// a row is chosen instead, or the list closes.
+    public var onPendingLineChange: ((Int?) -> Void)?
     /// Whether a line waited for the scan, such as from Go to Line. The search after scanning then leaves the selection.
     private var aLineWaitedForTheScan = false
 
@@ -101,6 +106,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     public func close() {
         scanTask?.cancel()
         cancelSearch()
+        pendingLine = nil
     }
 
     private static func rowHeight(for font: NSFont) -> CGFloat {
