@@ -24,9 +24,11 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     }
 
     /// The problem to show on each line: a dot, and the message for VoiceOver.
-    public var problems: [Int: Diagnostic] = [:] { didSet { reloadVisibleRows() } }
+    public var problems: [Int: Diagnostic] = [:] { didSet { updateRows() } }
     /// A match from Find, highlighted in its row.
-    var highlight: LineMatch? { didSet { reloadVisibleRows() } }
+    var highlight: LineMatch? { didSet { updateRows() } }
+    /// Where the line numbers end, wide enough for the number of the last row.
+    private(set) var gutter = RecordRow.gutter(forRowCount: 0)
     public var onSelectLine: ((Int?) -> Void)?
     /// Called once scanning has found every line.
     public var onScanned: ((LineList) -> Void)?
@@ -54,12 +56,15 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         tableView.gridStyleMask = []
         tableView.backgroundColor = .textBackgroundColor
         tableView.allowsMultipleSelection = true
-        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        tableView.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+        // Type-select would read rows until one matches, which takes long in a large file.
+        tableView.allowsTypeSelect = false
         tableView.rowHeight = Self.rowHeight(for: font)
         tableView.dataSource = self
         tableView.delegate = self
         tableView.copiedText = { [weak self] in self?.copiedText() ?? "" }
         scrollView.documentView = tableView
+        tableView.sizeLastColumnToFit()
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false
         startScan()
@@ -85,10 +90,12 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
                 guard let self, !Task.isCancelled else { return }
                 lines.add(breaks, through: end)
                 tableView.noteNumberOfRowsChanged()
+                updateGutter(rowCount: lines.count)
                 offset = end
             }
             guard let self, !Task.isCancelled else { return }
             tableView.noteNumberOfRowsChanged()
+            updateGutter(rowCount: lines.count)
             onScanned?(lines)
         }
     }
@@ -99,14 +106,18 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
 
     public func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let cell = tableView.makeView(withIdentifier: RecordRow.identifier, owner: nil) as? RecordRow ?? RecordRow()
+        show(row, in: cell)
+        return cell
+    }
+
+    private func show(_ row: Int, in cell: RecordRow) {
         var text = rowText(row)
         if let highlight, highlight.line == row, NSMaxRange(highlight.range) <= text.length {
             let marked = NSMutableAttributedString(attributedString: text)
             marked.addAttribute(.backgroundColor, value: NSColor.findHighlightColor, range: highlight.range)
             text = marked
         }
-        cell.show(line: row, text: text, problem: problems[row])
-        return cell
+        cell.show(line: row, text: text, problem: problems[row], gutter: gutter)
     }
 
     public func tableViewSelectionDidChange(_ notification: Notification) { onSelectLine?(selectedLine) }
@@ -118,10 +129,21 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         return made
     }
 
-    private func reloadVisibleRows() {
-        let visible = tableView.rows(in: tableView.visibleRect)
-        guard visible.length > 0 else { return }
-        tableView.reloadData(forRowIndexes: IndexSet(integersIn: visible.location..<NSMaxRange(visible)), columnIndexes: [0])
+    /// Shows the problems, the highlight and the gutter again in every row the table has made,
+    /// including those made ahead of scrolling.
+    private func updateRows() {
+        tableView.enumerateAvailableRowViews { rowView, row in
+            guard row < lines.count, let cell = rowView.view(atColumn: 0) as? RecordRow else { return }
+            show(row, in: cell)
+        }
+    }
+
+    /// Widens the gutter when the row count gains a digit.
+    func updateGutter(rowCount: Int) {
+        let wanted = RecordRow.gutter(forRowCount: rowCount)
+        guard wanted != gutter else { return }
+        gutter = wanted
+        updateRows()
     }
 
     /// Selects a line, or the last row past the end, and scrolls to it.
@@ -176,11 +198,22 @@ public final class RecordRow: NSTableCellView {
     let number = NSTextField(labelWithString: "")
     let content = NSTextField(labelWithString: "")
     let dot = NSView()
+    private var numberEdge: NSLayoutConstraint!
+    private var contentStart: NSLayoutConstraint!
+    static let numberFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+
+    /// Where the line numbers end for a list of `count` rows: at 34 as in the editor's gutter,
+    /// or further for numbers of more than three digits.
+    static func gutter(forRowCount count: Int) -> CGFloat {
+        let probe = NSTextField(labelWithString: String(repeating: "0", count: max(3, String(count).count)))
+        probe.font = numberFont
+        return max(34, 10 + ceil(probe.fittingSize.width))
+    }
 
     init() {
         super.init(frame: NSRect(x: 0, y: 0, width: 700, height: 20))
         identifier = Self.identifier
-        number.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        number.font = Self.numberFont
         number.textColor = .tertiaryLabelColor
         number.alignment = .right
         content.lineBreakMode = .byTruncatingTail
@@ -193,15 +226,17 @@ public final class RecordRow: NSTableCellView {
             addSubview(view)
         }
         // The same places as in the editor's gutter: dot at 4, numbers ending at 34, text from 56.
+        // The numbers end further right when they have more than three digits.
+        numberEdge = number.trailingAnchor.constraint(equalTo: leadingAnchor, constant: 34)
+        contentStart = content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 56)
         NSLayoutConstraint.activate([
+            numberEdge, contentStart,
             dot.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
             dot.centerYAnchor.constraint(equalTo: centerYAnchor),
             dot.widthAnchor.constraint(equalToConstant: 6),
             dot.heightAnchor.constraint(equalToConstant: 6),
-            number.trailingAnchor.constraint(equalTo: leadingAnchor, constant: 34),
             number.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
             number.centerYAnchor.constraint(equalTo: centerYAnchor),
-            content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 56),
             content.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             content.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
@@ -212,7 +247,11 @@ public final class RecordRow: NSTableCellView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("not supported") }
 
-    func show(line: Int, text: NSAttributedString, problem: Diagnostic?) {
+    func show(line: Int, text: NSAttributedString, problem: Diagnostic?, gutter: CGFloat) {
+        if numberEdge.constant != gutter {
+            numberEdge.constant = gutter
+            contentStart.constant = gutter + 22
+        }
         number.stringValue = "\(line + 1)"
         content.attributedStringValue = text
         dot.isHidden = problem == nil
