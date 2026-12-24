@@ -225,6 +225,32 @@ extension AppTests {
             #expect(window.surface.textView.selectedRange().location == (window.surface.textView.string as NSString).range(of: "[3]").location)
         }
 
+        @Test func goToLineCountsFileLinesPastSeveralExpandedRecords() throws {
+            let (_, window) = try open("{\"a\": 1}\n[2]\n{\"b\": 2}\n[4]\n{\"c\": 3}\n[6]\n", name: "a.jsonl")
+            let textView = window.surface.textView
+            // The last first, so the earlier records are where they were.
+            for key in ["\"c\"", "\"b\"", "\"a\""] {
+                let at = (textView.string as NSString).range(of: key).location - 1
+                textView.setSelectedRange(NSRange(location: at, length: 0))
+                window.expandRecord(nil)
+            }
+            #expect(window.recordEditor?.records.records.count == 3)
+            let text = textView.string as NSString
+            for (line, expected) in [(2, "[2]"), (4, "[4]"), (6, "[6]")] {
+                window.go(toLine: line)
+                #expect(textView.selectedRange().location == text.range(of: expected).location, "line \(line)")
+                #expect(window.status.position?.line == line)
+            }
+            for (line, key) in [(1, "\"a\""), (3, "\"b\""), (5, "\"c\"")] {
+                window.go(toLine: line)
+                let record = text.range(of: "{", options: .backwards, range: NSRange(location: 0, length: text.range(of: key).location))
+                #expect(textView.selectedRange().location == record.location, "line \(line)")
+                #expect(window.status.position?.line == line)
+            }
+            window.go(toLine: 99)
+            #expect(textView.selectedRange().location == text.length)
+        }
+
         @Test func jsonlFilesOpenAsJSONL() throws {
             #expect(try open("[1]\n", name: "a.jsonl").1.status.typeID == "jsonl")
             #expect(try open("[1]\n", name: "b.ndjson").1.status.typeID == "jsonl")

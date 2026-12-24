@@ -597,8 +597,13 @@ public final class DocumentWindowController: NSWindowController {
         }
         guard let editor = surface as? EditorView else { return }
         let lines = editor.controller.lines
-        let target = (0..<lines.count).first { (recordEditor?.fileLine(ofEditorLine: $0) ?? $0 + 1) >= number } ?? lines.count - 1
-        go(to: Diagnostic(range: NSRange(location: lines.starts[target], length: 0), message: ""))
+        // The first editor line at or past the file line. File lines only increase down the editor, so a binary search.
+        var low = 0, high = lines.count - 1
+        while low < high {
+            let middle = (low + high) / 2
+            if (recordEditor?.fileLine(ofEditorLine: middle) ?? middle + 1) >= number { high = middle } else { low = middle + 1 }
+        }
+        go(to: Diagnostic(range: NSRange(location: lines.starts[low], length: 0), message: ""))
     }
 
     // MARK: Status
