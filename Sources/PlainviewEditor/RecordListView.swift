@@ -220,10 +220,16 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     private func show(_ row: Int, in cell: RecordRow) {
         let shown = rowText(row)
         var text = shown.text
-        if let highlight, highlight.line == row, NSMaxRange(highlight.range) <= shown.length {
-            let marked = NSMutableAttributedString(attributedString: text)
-            marked.addAttribute(.backgroundColor, value: NSColor.findHighlightColor, range: highlight.range)
-            text = marked
+        // A match that runs past the cut is marked up to it; never on the "…".
+        if let highlight, highlight.line == row {
+            let range = NSIntersectionRange(highlight.range, NSRange(location: 0, length: shown.length))
+            if range.length > 0 {
+                let marked = NSMutableAttributedString(attributedString: text)
+                // The find color is yellow in both appearances, so the match is black on it.
+                marked.addAttributes([.backgroundColor: NSColor.findHighlightColor, .foregroundColor: NSColor.black],
+                                     range: range)
+                text = marked
+            }
         }
         cell.show(line: row, text: text, problem: problems[row], gutter: gutter)
     }
@@ -418,14 +424,18 @@ public final class RecordRow: NSTableCellView {
     }
 
     /// The colored text, or on the accent color of a selected row, the text in one color that reads there.
+    /// A match from Find, the text with a background, stays black on its find color.
     private func showText() {
         guard backgroundStyle == .emphasized else {
             content.attributedStringValue = coloredText
             return
         }
         let plain = NSMutableAttributedString(attributedString: coloredText)
-        plain.addAttribute(.foregroundColor, value: NSColor.alternateSelectedControlTextColor,
-                           range: NSRange(location: 0, length: plain.length))
+        let all = NSRange(location: 0, length: plain.length)
+        plain.addAttribute(.foregroundColor, value: NSColor.alternateSelectedControlTextColor, range: all)
+        coloredText.enumerateAttribute(.backgroundColor, in: all) { color, range, _ in
+            if color != nil { plain.addAttribute(.foregroundColor, value: NSColor.black, range: range) }
+        }
         content.attributedStringValue = plain
     }
 }

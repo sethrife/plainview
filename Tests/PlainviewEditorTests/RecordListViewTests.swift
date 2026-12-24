@@ -236,6 +236,17 @@ import PlainviewKit
         #expect(list.tableView.validateMenuItem(selectAll))
     }
 
+    @Test func aHighlightAcrossTheCutMarksTheShownPart() async throws {
+        let list = try makeList("[\"" + String(repeating: "x", count: 5000) + "\"]\n")
+        #expect(await scanned(list))
+        list.highlight = LineMatch(line: 0, range: NSRange(location: RowText.maxLength - 2, length: 5))
+        let text = try row(list, 0).content.attributedStringValue
+        #expect(text.attribute(.backgroundColor, at: RowText.maxLength - 2, effectiveRange: nil) != nil)
+        #expect(text.attribute(.backgroundColor, at: RowText.maxLength - 1, effectiveRange: nil) != nil)
+        #expect(text.attribute(.backgroundColor, at: RowText.maxLength, effectiveRange: nil) == nil)   // the "…"
+        #expect(text.attribute(.backgroundColor, at: RowText.maxLength - 3, effectiveRange: nil) == nil)
+    }
+
     // MARK: Find
 
     @Test func findCountsLinesAndJumpsBetweenThem() async throws {
@@ -347,6 +358,26 @@ import PlainviewKit
         #expect(selected.attribute(.font, at: 1, effectiveRange: nil) as? NSFont == list.font)
         cell.backgroundStyle = .normal
         #expect(cell.content.attributedStringValue == colored)
+    }
+
+    @Test func theHighlightIsBlackOnTheFindColor() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        list.highlight = LineMatch(line: 3, range: NSRange(location: 1, length: 3))
+        let cell = try row(list, 3)
+        let text = cell.content.attributedStringValue
+        #expect(text.attribute(.backgroundColor, at: 1, effectiveRange: nil) as? NSColor == .findHighlightColor)
+        #expect(text.attribute(.foregroundColor, at: 1, effectiveRange: nil) as? NSColor == .black)
+        #expect(text.attribute(.foregroundColor, at: 3, effectiveRange: nil) as? NSColor == .black)
+        #expect(text.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor != .black)
+        // Selected, the rest of the row takes the selected text color, and the match stays black.
+        cell.backgroundStyle = .emphasized
+        let selected = cell.content.attributedStringValue
+        #expect(selected.attribute(.foregroundColor, at: 1, effectiveRange: nil) as? NSColor == .black)
+        #expect(selected.attribute(.foregroundColor, at: 3, effectiveRange: nil) as? NSColor == .black)
+        #expect(selected.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == .alternateSelectedControlTextColor)
+        #expect(selected.attribute(.foregroundColor, at: 4, effectiveRange: nil) as? NSColor == .alternateSelectedControlTextColor)
+        #expect(selected.attribute(.backgroundColor, at: 1, effectiveRange: nil) as? NSColor == .findHighlightColor)
     }
 
     @Test func voiceOverReadsTheRowAsOne() async throws {
