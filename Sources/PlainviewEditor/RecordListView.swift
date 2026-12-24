@@ -32,6 +32,12 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     public var onSelectLine: ((Int?) -> Void)?
     /// Called once scanning has found every line.
     public var onScanned: ((LineList) -> Void)?
+    private(set) lazy var findBar = makeFindBar()
+    private var matches: [LineMatch] = []
+    private var searchTask: Task<[LineMatch], Never>?
+    private var pendingSearch: Task<Void, Never>?
+    /// The most lines Find lists. Lowered in tests.
+    static var searchLimit = 100_000
 
     public var selectedLine: Int? { tableView.selectedRow >= 0 ? tableView.selectedRow : nil }
 
@@ -64,6 +70,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         tableView.dataSource = self
         tableView.delegate = self
         tableView.copiedText = { [weak self] in self?.copiedText() }
+        connectFindMenu()
         scrollView.documentView = tableView
         tableView.sizeLastColumnToFit()
         scrollView.hasVerticalScroller = true
@@ -72,7 +79,11 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     }
 
     /// Stops scanning, such as when the window replaces this surface.
-    public func close() { scanTask?.cancel() }
+    public func close() {
+        scanTask?.cancel()
+        pendingSearch?.cancel()
+        searchTask?.cancel()
+    }
 
     private static func rowHeight(for font: NSFont) -> CGFloat {
         ceil(font.ascender - font.descender + font.leading) + 4
@@ -98,7 +109,102 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
             tableView.noteNumberOfRowsChanged()
             updateGutter(rowCount: lines.count)
             onScanned?(lines)
+            // Only the lines found so far were searched.
+            if scrollView.isFindBarVisible, !findBar.field.stringValue.isEmpty { await find(findBar.field.stringValue) }
         }
+    }
+
+    // MARK: Find
+
+    private func makeFindBar() -> ListFindBar {
+        let bar = ListFindBar()
+        bar.onChange = { [weak self] query in
+            self?.pendingSearch?.cancel()
+            self?.pendingSearch = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(200))
+                guard !Task.isCancelled else { return }
+                await self?.find(query)
+            }
+        }
+        bar.onNext = { [weak self] in self?.findNext() }
+        bar.onPrevious = { [weak self] in self?.findPrevious() }
+        bar.onDone = { [weak self] in self?.hideFind() }
+        return bar
+    }
+
+    /// Connects the Find menu, through the table. Called from `init`.
+    private func connectFindMenu() {
+        tableView.onFind = { [weak self] action in
+            switch action {
+            case .showFindInterface: self?.showFind()
+            case .nextMatch: self?.findNext()
+            case .previousMatch: self?.findPrevious()
+            default: break
+            }
+        }
+    }
+
+    public func showFind() {
+        scrollView.findBarView = findBar
+        scrollView.isFindBarVisible = true
+        tableView.window?.makeFirstResponder(findBar.field)
+    }
+
+    public func hideFind() {
+        pendingSearch?.cancel()
+        scrollView.isFindBarVisible = false
+        highlight = nil
+        tableView.window?.makeFirstResponder(tableView)
+    }
+
+    /// Searches every line found so far in the background, then selects the first match after the selection.
+    public func find(_ query: String) async {
+        searchTask?.cancel()
+        guard !query.isEmpty else {
+            searchTask = nil
+            matches = []
+            highlight = nil
+            findBar.count.stringValue = ""
+            return
+        }
+        findBar.count.stringValue = "Searching…"
+        let lines = self.lines
+        let limit = Self.searchLimit
+        let task = Task.detached(priority: .userInitiated) {
+            LineSearch.lines(containing: query, in: lines, limit: limit, isCancelled: { Task.isCancelled })
+        }
+        searchTask = task
+        let found = await task.value
+        guard !task.isCancelled else { return }
+        matches = found
+        findBar.count.stringValue = Self.countText(found.count, limit: limit)
+        if found.isEmpty { highlight = nil } else { findNext() }
+    }
+
+    /// "Not found", "1 line", "12,345 lines", or "100,000+ lines" when the search stopped at its limit.
+    private static func countText(_ count: Int, limit: Int) -> String {
+        switch count {
+        case 0: "Not found"
+        case 1 where limit > 1: "1 line"
+        default: "\(count.formatted(.number.grouping(.automatic)))\(count >= limit ? "+" : "") lines"
+        }
+    }
+
+    public func findNext() {
+        let current = selectedLine ?? -1
+        guard let match = matches.first(where: { $0.line > current }) ?? matches.first else { return NSSound.beep() }
+        reveal(match)
+    }
+
+    public func findPrevious() {
+        let current = selectedLine ?? Int.max
+        guard let match = matches.last(where: { $0.line < current }) ?? matches.last else { return NSSound.beep() }
+        reveal(match)
+    }
+
+    private func reveal(_ match: LineMatch) {
+        highlight = match
+        select(line: match.line)
     }
 
     // MARK: Rows

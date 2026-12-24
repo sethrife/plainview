@@ -236,6 +236,85 @@ import PlainviewKit
         #expect(list.tableView.validateMenuItem(selectAll))
     }
 
+    // MARK: Find
+
+    @Test func findCountsLinesAndJumpsBetweenThem() async throws {
+        let list = try makeList("{\"n\":\"Ada\"}\n{\"n\":\"Bo\"}\n[\"ada\"]\n")
+        #expect(await scanned(list))
+        list.showFind()
+        #expect(list.scrollView.isFindBarVisible)
+        await list.find("ADA")
+        #expect(list.findBar.count.stringValue == "2 lines")
+        #expect(list.selectedLine == 0)
+        #expect(list.highlight == LineMatch(line: 0, range: NSRange(location: 6, length: 3)))
+        list.findNext()
+        #expect(list.selectedLine == 2)
+        list.findNext()
+        #expect(list.selectedLine == 0)   // wraps
+        list.findPrevious()
+        #expect(list.selectedLine == 2)
+    }
+
+    @Test func findReportsNothingFound() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        list.showFind()
+        await list.find("zzz")
+        #expect(list.findBar.count.stringValue == "Not found")
+        #expect(list.highlight == nil)
+    }
+
+    @Test func findSaysWhenItStoppedAtTheLimit() async throws {
+        let list = try makeList(String(repeating: "{\"a\":1}\n", count: 5))
+        #expect(await scanned(list))
+        let limit = RecordListView.searchLimit
+        defer { RecordListView.searchLimit = limit }
+        RecordListView.searchLimit = 3
+        list.showFind()
+        await list.find("a")
+        #expect(list.findBar.count.stringValue == "3+ lines")
+        RecordListView.searchLimit = 6
+        await list.find("a")
+        #expect(list.findBar.count.stringValue == "5 lines")
+        #expect(limit == 100_000)
+    }
+
+    @Test func closingFindRemovesTheHighlight() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        list.showFind()
+        await list.find("bad")
+        #expect(list.highlight != nil)
+        list.hideFind()
+        #expect(!list.scrollView.isFindBarVisible)
+        #expect(list.highlight == nil)
+    }
+
+    @Test func theFindMenuWorksInTheTable() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        func item(_ action: NSTextFinder.Action) -> NSMenuItem {
+            let item = NSMenuItem(title: "", action: #selector(NSResponder.performTextFinderAction(_:)), keyEquivalent: "")
+            item.tag = action.rawValue
+            return item
+        }
+        #expect(list.tableView.validateMenuItem(item(.showFindInterface)))
+        #expect(list.tableView.validateMenuItem(item(.nextMatch)))
+        #expect(!list.tableView.validateMenuItem(item(.showReplaceInterface)))
+        list.tableView.performTextFinderAction(item(.showFindInterface))
+        #expect(list.scrollView.isFindBarVisible)
+    }
+
+    @Test func theMatchIsHighlightedInItsRow() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        list.showFind()
+        await list.find("bad")
+        let text = try row(list, 3).content.attributedStringValue
+        #expect(text.attribute(.backgroundColor, at: 1, effectiveRange: nil) != nil)
+        #expect(text.attribute(.backgroundColor, at: 0, effectiveRange: nil) == nil)
+    }
+
     // MARK: How rows look
 
     @Test func theDotFollowsTheAppearance() async throws {
