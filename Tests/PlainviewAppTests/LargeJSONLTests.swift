@@ -252,6 +252,46 @@ extension AppTests {
             #expect(list.textView.font?.pointSize != 20)
         }
 
+        @Test func choosingJSONLWithUnsavedEditsSavesThemFirst() async throws {
+            let (document, window) = try open(Self.contents(clean: true), name: "edited.txt")
+            window.surface.textView.insertText("[0]\n", replacementRange: NSRange(location: 0, length: 0))
+            #expect(document.hasUnautosavedChanges)
+            document.chooseType("jsonl")
+            // The list reads the file, which doesn't have the edit yet.
+            #expect(window.surface is LargeTextView)
+            #expect(await waitUntil { window.surface is RecordListView })
+            let list = try #require(window.surface as? RecordListView)
+            #expect(!document.hasUnautosavedChanges)
+            #expect(await waitUntil { list.lines.isComplete })
+            #expect(list.lines.text(ofLine: 0) == "[0]")
+            #expect(list.lines.text(ofLine: 1) == Self.record(0))
+            #expect(window.status.typeID == "jsonl")
+        }
+
+        @Test func choosingJSONLOverAChangeOnDiskKeepsTheSimplifiedView() async throws {
+            let (document, window) = try open(Self.contents(clean: true), name: "changed.txt")
+            window.surface.textView.insertText("[0]\n", replacementRange: NSRange(location: 0, length: 0))
+            try await Task.sleep(for: .milliseconds(50))
+            try Data(Self.contents().utf8).write(to: try #require(document.fileURL))
+            document.checkDisk()
+            #expect(document.problem == .changedOnDisk)
+            document.chooseType("jsonl")
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(window.surface is LargeTextView)
+            #expect(window.surface.textView.string.hasPrefix("[0]\n"))
+        }
+
+        @Test func aFileThatCannotBeMappedIsNotTriedAgain() throws {
+            let (document, window) = try open(Self.contents(clean: true), name: "locked.txt")
+            let url = try #require(document.fileURL)
+            try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: url.path)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path) }
+            document.chooseType("jsonl")
+            let simplified = try #require(window.surface as? LargeTextView)
+            document.chooseType("jsonl")
+            #expect(window.surface === simplified)
+        }
+
         @Test func choosingJSONLTurnsALargeTextFileIntoAList() async throws {
             let (document, window) = try open(Self.contents(clean: true), name: "big.txt")
             #expect(window.surface is LargeTextView)

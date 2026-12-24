@@ -28,6 +28,10 @@ public final class DocumentWindowController: NSWindowController {
     private(set) var recordEditor: RecordEditor?
     /// The record list's problems, in line order.
     private var lineProblems: [LineProblem] = []
+    /// The file, as it was, that couldn't be mapped for the record list, so the list isn't tried again until it changes.
+    private var unmappableFile: FileVersion?
+    /// Whether unsaved edits are being saved so the record list can show.
+    private var isSavingForList = false
 
     /// The file text, when records are expanded.
     private var expandedFileText: FileText? {
@@ -39,7 +43,9 @@ public final class DocumentWindowController: NSWindowController {
     init(document: Document, settings: AppSettings = .shared) {
         source = document
         self.settings = settings
-        surface = Self.makeSurface(for: document, text: document.text, font: settings.font)
+        let text = document.text
+        (surface, unmappableFile) = Self.makeSurface(
+            Self.surfaceKind(for: document, length: text.utf16.count), for: document, text: text, font: settings.font)
         banner = NSHostingView(rootView: ProblemBanner(status: status, document: document))
         let actions = StatusActions()
         statusBar = NSHostingView(rootView: StatusBar(
@@ -109,11 +115,32 @@ public final class DocumentWindowController: NSWindowController {
 
     private enum SurfaceKind { case editor, list, simplified }
 
+    /// A file at one moment, told apart by its modification date.
+    private struct FileVersion: Equatable {
+        let url: URL?
+        let date: Date?
+
+        @MainActor init(_ document: Document) {
+            url = document.fileURL
+            date = document.fileModificationDate
+        }
+    }
+
     /// Small files get the editor. Large JSONL in UTF-8 or ASCII with LF or CRLF gets the record list,
-    /// and other large files the simplified view.
-    private static func surfaceKind(for document: Document, length: Int) -> SurfaceKind {
+    /// and other large files the simplified view. The list reads its rows from the file, so it also needs
+    /// the file to hold the text: no unsaved edits, no change on disk waiting, unless `ignoringEdits`,
+    /// and a file that can be mapped.
+    private static func surfaceKind(for document: Document, length: Int, unmappable: FileVersion? = nil,
+                                    ignoringEdits: Bool = false) -> SurfaceKind {
         guard length > largeFileLimit else { return .editor }
-        return document.bundle?.recordExpander != nil && canUseList(document) ? .list : .simplified
+        guard document.bundle?.recordExpander != nil, canUseList(document) else { return .simplified }
+        let fileIsCurrent = ignoringEdits || (!document.hasUnautosavedChanges && document.problem != .changedOnDisk)
+        return fileIsCurrent && unmappable != FileVersion(document) ? .list : .simplified
+    }
+
+    private func surfaceKind(ignoringEdits: Bool = false) -> SurfaceKind {
+        Self.surfaceKind(for: source, length: surface.textView.string.utf16.count, unmappable: unmappableFile,
+                         ignoringEdits: ignoringEdits)
     }
 
     /// Whether the file can be read as a record list: saved, in UTF-8 or ASCII, with LF or CRLF line endings.
@@ -122,17 +149,19 @@ public final class DocumentWindowController: NSWindowController {
         return document.fileURL != nil && format.encoding == .utf8 && (format.lineEnding == .lf || format.lineEnding == .crlf)
     }
 
-    private static func makeSurface(for document: Document, text: String, font: NSFont) -> any TextSurface {
-        switch surfaceKind(for: document, length: text.utf16.count) {
+    /// The surface of a kind, and the file if it couldn't be mapped for the list, which then gives the simplified view.
+    private static func makeSurface(_ kind: SurfaceKind, for document: Document, text: String,
+                                    font: NSFont) -> (any TextSurface, unmappable: FileVersion?) {
+        switch kind {
         case .editor:
-            return EditorView(text: text)
+            return (EditorView(text: text), nil)
         case .list:
             if let url = document.fileURL, let file = try? LineFile(contentsOf: url) {
-                return RecordListView(file: file, text: text, grammar: document.bundle?.grammar, font: font)
+                return (RecordListView(file: file, text: text, grammar: document.bundle?.grammar, font: font), nil)
             }
-            return LargeTextView(text: text)
+            return (LargeTextView(text: text), FileVersion(document))
         case .simplified:
-            return LargeTextView(text: text)
+            return (LargeTextView(text: text), nil)
         }
     }
 
@@ -151,7 +180,10 @@ public final class DocumentWindowController: NSWindowController {
         // Resign the old text view first, so nothing such as Writing Tools keeps working on it once it's gone.
         window?.makeFirstResponder(nil)
         surface.scrollView.removeFromSuperview()
-        surface = Self.makeSurface(for: source, text: text, font: settings.font)
+        let kind = Self.surfaceKind(for: source, length: text.utf16.count, unmappable: unmappableFile)
+        let (made, unmappable) = Self.makeSurface(kind, for: source, text: text, font: settings.font)
+        surface = made
+        if let unmappable { unmappableFile = unmappable }
         stack.insertArrangedSubview(surface.scrollView, at: index)
         connectSurface()
     }
@@ -240,7 +272,8 @@ public final class DocumentWindowController: NSWindowController {
         defer { isReloading = false }
         let text = source.reloadedText
         let caret = min(surface.textView.selectedRange().location, text.utf16.count)
-        if Self.surfaceKind(for: source, length: text.utf16.count) == currentKind, !(surface is RecordListView) {
+        let kind = Self.surfaceKind(for: source, length: text.utf16.count, unmappable: unmappableFile)
+        if kind == currentKind, !(surface is RecordListView) {
             surface.textView.string = text
             recordEditor?.reset()
         } else {
@@ -283,10 +316,12 @@ public final class DocumentWindowController: NSWindowController {
 
     private func applyType() {
         // A large file switches between the record list and the simplified view when its type changes.
-        let wanted = Self.surfaceKind(for: source, length: surface.textView.string.utf16.count)
+        let wanted = surfaceKind()
         if currentKind != .editor, wanted != currentKind {
             replaceSurface(text: surface.textView.string)
             refreshStatus()
+        } else if currentKind == .simplified, surfaceKind(ignoringEdits: true) == .list {
+            saveForList()
         }
         status.typeID = typeBundle?.info.id ?? Document.plainTextID
         status.canChooseType = !(surface is LargeTextView) || Self.canUseList(source)
@@ -309,6 +344,18 @@ public final class DocumentWindowController: NSWindowController {
     }
 
     static let typeDidChange = Notification.Name("PlainviewTypeDidChange")
+
+    /// Saves unsaved edits so the record list, which reads the file, can show them. Once only: a save that fails,
+    /// or a change on disk, leaves the simplified view.
+    private func saveForList() {
+        guard !isSavingForList, source.hasUnautosavedChanges, source.problem != .changedOnDisk else { return }
+        isSavingForList = true
+        source.saveNow { [weak self] in
+            guard let self else { return }
+            isSavingForList = false
+            if surfaceKind() == .list { applyType() }
+        }
+    }
 
     private func scheduleValidation() {
         validation?.cancel()
