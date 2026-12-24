@@ -341,6 +341,9 @@ extension AppTests {
 
         @Test func aNoticeDoesNotHideASaveProblem() async throws {
             let (document, window) = try open("{\"a\":1}\n[2]\n", name: "a.jsonl")
+            // Left open with unsaved changes over a changed file, AppKit's own autosave would later show an alert
+            // on this window, so the window tests' new windows would join it as tabs.
+            defer { document.close() }
             let textView = window.surface.textView
             textView.insertText(" ", replacementRange: NSRange(location: 0, length: 0))
             try await Task.sleep(for: .milliseconds(50))
