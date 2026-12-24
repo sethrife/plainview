@@ -28,11 +28,13 @@ public struct LineChecker: Sendable {
 
     public init(expander: any RecordExpander) { self.expander = expander }
 
-    /// Checks lines in order. `progress` gets the result so far every `every` lines;
+    /// Checks lines in order. Expects a complete list: blank lines at the end of it are treated as the end of the file,
+    /// so they don't warn. `progress` gets the result so far every `every` lines;
     /// `isCancelled` is asked every 1,000 lines. Both are called on the calling thread, so `Task.isCancelled` works,
     /// while the lines between are checked on a large stack.
     public func check(_ lines: LineList, every: Int = 20_000, isCancelled: () -> Bool = { false },
                       progress: ((Result) -> Void)? = nil) -> Result {
+        precondition(every > 0, "Report progress every one line or more.")
         let state = State(lines: lines, expander: expander)
         var line = 0
         let count = lines.count

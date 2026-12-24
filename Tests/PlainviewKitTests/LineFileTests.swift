@@ -86,3 +86,50 @@ struct LineFileTests {
         #expect(ContinuousClock.now - start < .seconds(2))
     }
 }
+
+extension LineFileTests {
+    @Test func aCarriageReturnIsOnlyDroppedBeforeALineFeed() throws {
+        #expect(rows(try list("a\r")) == ["a\r"])
+        #expect(rows(try list("a\r\n")) == ["a"])
+        #expect(rows(try list("a\r\nb\r")) == ["a", "b\r"])
+    }
+
+    @Test func slicesOfDataWork() throws {
+        let data = Data("xxa\nb\n".utf8)[2...]
+        #expect(data.startIndex == 2)
+        var lines = LineList(file: try LineFile(data: data))
+        lines.scanAll()
+        #expect(rows(lines) == ["a", "b"])
+    }
+
+    @Test func aByteOrderMarkAloneHasNoRows() throws {
+        #expect(try list([0xEF, 0xBB, 0xBF]).count == 0)
+        #expect(rows(try list([0xEF, 0xBB, 0xBF, 0x0A])) == [""])
+    }
+
+    @Test func lineEndingsSplitAcrossChunksAreFound() throws {
+        for chunk in [1, 2, 3] {
+            #expect(rows(try list("a\r\nbc\r\n\r\nd", chunk: chunk)) == ["a", "bc", "", "d"])
+        }
+    }
+
+    @Test func invalidUTF8BecomesReplacementCharacters() throws {
+        #expect(rows(try list([0x61, 0xFF, 0x62, 0x0A])) == ["a\u{FFFD}b"])
+    }
+
+    @Test func scanningNothingIsAMistake() async {
+        await #expect(processExitsWith: .failure) {
+            var lines = LineList(file: try LineFile(data: Data("a\n".utf8)))
+            lines.scan(next: 0)
+        }
+    }
+}
+
+extension LineFileTests {
+    @Test func breaksOutOfOrderAreAMistake() async {
+        await #expect(processExitsWith: .failure) {
+            var lines = LineList(file: try LineFile(data: Data("a\nb\n".utf8)))
+            lines.add([4, 2], through: 4)
+        }
+    }
+}

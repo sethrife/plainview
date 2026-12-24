@@ -165,6 +165,15 @@ private func format(_ text: String) throws -> String {
 }
 
 @Suite struct JSONLLineCheckingTests {
+    @Test func blankLineMessagesMatchTheEditor() throws {
+        let text = "{}\n\n{}\n"
+        #expect(problems(text).map(\.message) == ["Line 2: JSONL doesn't allow blank lines."])
+        var lines = LineList(file: try LineFile(data: Data(text.utf8)))
+        lines.scanAll()
+        let result = LineChecker(expander: try #require(jsonl.recordExpander)).check(lines)
+        #expect(result.problems.map(\.diagnostic.message) == ["Line 2: JSONL doesn't allow blank lines."])
+    }
+
     @Test func checkingManyLinesIsFast() throws {
         let line = Array(#"{"id":12345,"name":"Ada","ok":true}"#.utf8) + [0x0A]
         let data = Data((0..<200_000).flatMap { _ in line })

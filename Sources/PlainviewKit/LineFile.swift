@@ -1,7 +1,10 @@
 import Foundation
 
-/// A file of lines, mapped into memory instead of read. Lines end at `\n`.
+/// A file of lines, mapped into memory instead of read. Lines end at `\n`. Files must be under 4 GB.
 public struct LineFile: Sendable {
+    /// How many bytes `LineList.scanAll()` scans at a time.
+    public static let chunkSize = 4 << 20
+
     public enum Failure: Error, Equatable {
         /// Line starts are kept in 4 bytes.
         case tooLarge
@@ -55,10 +58,15 @@ public struct LineList: Sendable {
         scanned = file.bodyStart
     }
 
+    /// Whether the whole file has been scanned, so `count` includes a last line without a break.
     public var isComplete: Bool { scanned >= file.data.count }
 
     /// Adds line breaks found up to `end`, such as by a scan in the background.
+    /// The breaks must be in order, after the lines already found, and no later than `end`.
     public mutating func add(_ breaks: [UInt32], through end: Int) {
+        assert(zip(breaks, breaks.dropFirst()).allSatisfy { $0 < $1 }, "Line breaks must be in order.")
+        assert(breaks.first.map { $0 > starts[starts.count - 1] } ?? true, "Line breaks must follow the lines already found.")
+        assert(breaks.last.map { Int($0) <= end } ?? true, "Line breaks must be no later than the end of the scan.")
         starts.append(contentsOf: breaks)
         scanned = max(scanned, min(end, file.data.count))
     }
@@ -66,14 +74,16 @@ public struct LineList: Sendable {
     /// Scans the next `length` bytes. False when there was nothing left to scan.
     @discardableResult
     public mutating func scan(next length: Int) -> Bool {
+        precondition(length > 0, "Scan at least one byte.")
         guard !isComplete else { return false }
         let end = min(scanned + length, file.data.count)
         add(file.lineBreaks(in: scanned..<end), through: end)
         return true
     }
 
+    /// Scans the rest of the file, `LineFile.chunkSize` bytes at a time.
     public mutating func scanAll() {
-        while scan(next: 4 << 20) {}
+        while scan(next: LineFile.chunkSize) {}
     }
 
     /// Rows: every line ended by a break. Once scanning is done, also a last line without one,
@@ -83,14 +93,16 @@ public struct LineList: Sendable {
         return Int(starts[starts.count - 1]) == file.data.count ? starts.count - 1 : starts.count
     }
 
-    /// The bytes of a row, without `\n` or a `\r` before it.
+    /// The bytes of a row, without its `\n` or a `\r` before that. A `\r` at the end of a last line without a `\n` is kept.
     public func byteRange(ofLine line: Int) -> Range<Int> {
         let start = Int(starts[line])
-        var end = line + 1 < starts.count ? Int(starts[line + 1]) - 1 : file.data.count
+        guard line + 1 < starts.count else { return start..<file.data.count }
+        var end = Int(starts[line + 1]) - 1
         if end > start, file.data[end - 1] == 0x0D { end -= 1 }
         return start..<end
     }
 
+    /// The text of a row, as in `byteRange(ofLine:)`. Invalid UTF-8 becomes U+FFFD.
     public func text(ofLine line: Int) -> String {
         String(decoding: file.data[byteRange(ofLine: line)], as: UTF8.self)
     }

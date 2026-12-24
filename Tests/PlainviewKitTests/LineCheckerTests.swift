@@ -63,8 +63,13 @@ struct LineCheckerTests {
     @Test func checkingStopsWhenCancelled() throws {
         var lines = LineList(file: try LineFile(data: Data(String(repeating: "x\n", count: 5000).utf8)))
         lines.scanAll()
-        let result = LineChecker(expander: FakeExpander()).check(lines, isCancelled: { true })
-        #expect(result.errors < 5000)
+        var asked = 0
+        let result = LineChecker(expander: FakeExpander()).check(lines, isCancelled: {
+            asked += 1
+            return asked == 3
+        })
+        #expect(asked == 3)
+        #expect(result.errors == 2000)   // asked before lines 0, 1,000 and 2,000
     }
 }
 
@@ -110,5 +115,15 @@ extension LineCheckerTests {
         lines.scanAll()
         let result = LineChecker(expander: BlankFriendlyExpander()).check(lines)
         #expect(result == LineChecker.Result())
+    }
+}
+
+extension LineCheckerTests {
+    @Test func reportingEveryZeroLinesIsAMistake() async {
+        await #expect(processExitsWith: .failure) {
+            var lines = LineList(file: try LineFile(data: Data("x\n".utf8)))
+            lines.scanAll()
+            _ = LineChecker(expander: FakeExpander()).check(lines, every: 0)
+        }
     }
 }

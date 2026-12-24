@@ -25,8 +25,13 @@ struct LineSearchTests {
     }
 
     @Test func searchingStopsWhenCancelled() throws {
-        let found = LineSearch.lines(containing: "a", in: try lines(String(repeating: "a\n", count: 5000)), isCancelled: { true })
-        #expect(found.count < 5000)
+        var asked = 0
+        let found = LineSearch.lines(containing: "a", in: try lines(String(repeating: "a\n", count: 5000)), isCancelled: {
+            asked += 1
+            return asked == 3
+        })
+        #expect(asked == 3)
+        #expect(found.count == 2000)   // asked before lines 0, 1,000 and 2,000
     }
 }
 
