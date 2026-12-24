@@ -356,6 +356,14 @@ extension AppTests {
             #expect(await waitUntil { window.surface is LargeTextView })
         }
 
+        @Test func largeFilesOfferOnlyTypesThatMakeAList() throws {
+            let all = BundleRegistry.builtIn.bundles.map(\.info.id)
+            #expect(all.count > 1)
+            #expect(try open("{\"a\":1}\n", name: "small.jsonl").1.status.typeChoices.map(\.id) == all)
+            #expect(try open().1.status.typeChoices.map(\.id) == ["jsonl"])
+            #expect(try open(Self.contents(clean: true), name: "big.txt").1.status.typeChoices.map(\.id) == ["jsonl"])
+        }
+
         @Test func choosingJSONLTurnsALargeTextFileIntoAList() async throws {
             let (document, window) = try open(Self.contents(clean: true), name: "big.txt")
             #expect(window.surface is LargeTextView)

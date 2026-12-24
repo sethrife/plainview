@@ -330,6 +330,7 @@ public final class DocumentWindowController: NSWindowController {
         }
         status.typeID = typeBundle?.info.id ?? Document.plainTextID
         status.canChooseType = !(surface is LargeTextView) || Self.canUseList(source)
+        status.onlyListTypes = currentKind != .editor
         window?.toolbar?.validateVisibleItems()
         guard let editor = surface as? EditorView else {
             NotificationCenter.default.post(name: Self.typeDidChange, object: self)

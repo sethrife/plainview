@@ -12,6 +12,13 @@ final class WindowStatus {
     var isLarge = false
     /// Whether the type menu shows. The simplified view shows it when the file could open as a record list.
     var canChooseType = true
+    /// Whether the type menu offers only the types that make a record list, besides Plain Text: the others
+    /// would do nothing in the simplified view.
+    var onlyListTypes = false
+    /// The types in the type menu, after Plain Text.
+    var typeChoices: [BundleInfo] {
+        BundleRegistry.builtIn.bundles.filter { !onlyListTypes || $0.recordExpander != nil }.map(\.info)
+    }
     var encoding = ""
     var lineEnding = ""
     var problem: Document.Problem?
@@ -68,7 +75,7 @@ struct StatusBar: View {
             } else {
                 Picker("File type", selection: Binding(get: { status.typeID }, set: chooseType)) {
                     Text("Plain Text").tag(Document.plainTextID)
-                    ForEach(BundleRegistry.builtIn.bundles.map(\.info)) { Text($0.name).tag($0.id) }
+                    ForEach(status.typeChoices) { Text($0.name).tag($0.id) }
                 }
                 .labelsHidden()
                 .pickerStyle(.menu)
