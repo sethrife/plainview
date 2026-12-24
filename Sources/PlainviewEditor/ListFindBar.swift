@@ -84,7 +84,8 @@ final class ListFindBar: NSView, NSSearchFieldDelegate, NSMenuItemValidation {
 
     static let findActions: [NSTextFinder.Action] = [.showFindInterface, .nextMatch, .previousMatch]
 
-    /// NSResponder declares this. The field's editor passes it on to here, after the field.
+    /// NSResponder declares this. The responder chain reaches here from the field because its editor
+    /// says it doesn't handle it.
     @objc override func performTextFinderAction(_ sender: Any?) {
         guard let item = sender as? NSValidatedUserInterfaceItem, let action = NSTextFinder.Action(rawValue: item.tag) else { return }
         switch action {
@@ -103,6 +104,13 @@ final class ListFindBar: NSView, NSSearchFieldDelegate, NSMenuItemValidation {
 
 /// The find bar's search field. Its editor leaves the Find menu to the bar.
 final class FindField: NSSearchField {
+    /// Kept by the field, not the cell: AppKit copies cells, and a copied cell doesn't retain what Swift stores in it.
+    let editor: FindFieldEditor = {
+        let editor = FindFieldEditor()
+        editor.isFieldEditor = true
+        return editor
+    }()
+
     override class var cellClass: AnyClass? {
         get { FindFieldCell.self }
         set {}
@@ -110,13 +118,9 @@ final class FindField: NSSearchField {
 }
 
 final class FindFieldCell: NSSearchFieldCell {
-    private lazy var editor: FindFieldEditor = {
-        let editor = FindFieldEditor()
-        editor.isFieldEditor = true
-        return editor
-    }()
-
-    override func fieldEditor(for controlView: NSView) -> NSTextView? { editor }
+    override func fieldEditor(for controlView: NSView) -> NSTextView? {
+        (controlView as? FindField)?.editor ?? super.fieldEditor(for: controlView)
+    }
 }
 
 /// A field editor, which as a text view would take the Find menu and turn it off, as it has no find bar of its own.

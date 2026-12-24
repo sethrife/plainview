@@ -460,6 +460,15 @@ import PlainviewKit
         #expect(list.selectedLine == 3)
     }
 
+    @Test func copiesOfTheFindFieldsCellShareItsEditorSafely() {
+        let field = FindField()
+        let editor = field.cell?.fieldEditor(for: field)
+        #expect(editor === field.editor)
+        for _ in 0..<1000 { _ = field.cell?.copy() }
+        #expect(field.cell?.fieldEditor(for: field) === field.editor)
+        #expect(field.editor.isFieldEditor)
+    }
+
     @Test func theCountWhileScanningSaysMoreMayCome() async throws {
         // 40 MB: ten scans. The first and last lines match.
         let count = 4_000_000
@@ -467,7 +476,8 @@ import PlainviewKit
         let list = try makeList(text)
         list.showFind()
         list.findBar.field.stringValue = "end"
-        while list.lines.count == 0 || list.lines.isComplete { await Task.yield() }
+        // Wait for the first scan, but stop if scanning ends first, so the require below fails rather than hangs.
+        for _ in 0..<100_000 where list.lines.count == 0 && !list.lines.isComplete { await Task.yield() }
         try #require(!list.lines.isComplete, "scanned too fast to search before the end")
         await list.find("end")
         #expect(list.findBar.count.stringValue == "1+ lines…")
