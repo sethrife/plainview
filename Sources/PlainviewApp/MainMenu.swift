@@ -1,14 +1,14 @@
 import AppKit
 import PlainviewKit
 
-/// Builds the menu bar. The Drafts and Open Recent menus are filled when opened.
+/// Builds the menu bar. The Drafts menu is filled when opened. AppKit adds Open Recent after Open… by itself,
+/// leaving out drafts because `DocumentController` never notes them.
 @MainActor
 final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
     let menu = NSMenu()
     let windowMenu = NSMenu(title: "Window")
     let servicesMenu = NSMenu(title: "Services")
     let draftsMenu = NSMenu(title: "Drafts")
-    let recentMenu = NSMenu(title: "Open Recent")
     /// Named after the current file type. Holds Format and the bundle's commands.
     let languageMenu = NSMenu(title: "Plain Text")
     private let languageItem = NSMenuItem()
@@ -19,7 +19,6 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
         self.controller = controller
         super.init()
         draftsMenu.delegate = self
-        recentMenu.delegate = self
         add(appMenu()); add(fileMenu()); add(editMenu()); add(viewMenu())
         languageItem.submenu = languageMenu
         menu.addItem(languageItem)
@@ -74,7 +73,6 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
         let menu = NSMenu(title: "File")
         item(menu, "New", #selector(NSDocumentController.newDocument(_:)), "n")
         item(menu, "Open…", #selector(NSDocumentController.openDocument(_:)), "o")
-        submenu(menu, recentMenu)
         submenu(menu, draftsMenu)
         menu.addItem(.separator())
         item(menu, "Close", #selector(NSWindow.performClose(_:)), "w")
@@ -170,20 +168,14 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
             return
         }
         menu.removeAllItems()
-        let urls = menu === draftsMenu ? controller.drafts.all() : controller.recentDocumentURLs
+        let urls = controller.drafts.all()
         for url in urls {
             let open = controller.document(for: url) as? Document
-            let title = menu === draftsMenu ? open?.displayName ?? controller.drafts.name(of: url) : url.lastPathComponent
-            let item = item(menu, title, menu === draftsMenu ? #selector(openDraft(_:)) : #selector(openRecent(_:)), target: self)
+            let item = item(menu, open?.displayName ?? controller.drafts.name(of: url), #selector(openDraft(_:)), target: self)
             item.representedObject = url
-            if menu === draftsMenu { item.state = open == nil ? .off : .on } else { item.toolTip = url.path }
+            item.state = open == nil ? .off : .on
         }
-        if urls.isEmpty {
-            menu.addItem(withTitle: menu === draftsMenu ? "No Drafts" : "No Recent Files", action: nil, keyEquivalent: "")
-        } else if menu === recentMenu {
-            menu.addItem(.separator())
-            item(menu, "Clear Menu", #selector(NSDocumentController.clearRecentDocuments(_:)))
-        }
+        if urls.isEmpty { menu.addItem(withTitle: "No Drafts", action: nil, keyEquivalent: "") }
     }
 
     private var currentDraft: Document? {
@@ -203,13 +195,6 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
     @objc private func openDraft(_ item: NSMenuItem) {
         guard let url = item.representedObject as? URL else { return }
         do { try controller.openDraft(url) } catch { controller.presentError(error) }
-    }
-
-    @objc private func openRecent(_ item: NSMenuItem) {
-        guard let url = item.representedObject as? URL else { return }
-        controller.openDocument(withContentsOf: url, display: true) { [controller] _, _, error in
-            if let error { controller.presentError(error) }
-        }
     }
 
     @objc private func deleteDraft(_ sender: Any?) {
