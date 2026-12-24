@@ -67,3 +67,15 @@ struct LineCheckerTests {
         #expect(result.errors < 5000)
     }
 }
+
+extension LineCheckerTests {
+    @Test func taskCancellationIsSeen() async throws {
+        var lines = LineList(file: try LineFile(data: Data(String(repeating: "x\n", count: 5000).utf8)))
+        lines.scanAll()
+        let result = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return LineChecker(expander: FakeExpander()).check(lines, isCancelled: { Task.isCancelled })
+        }.value
+        #expect(result.errors == 0)
+    }
+}

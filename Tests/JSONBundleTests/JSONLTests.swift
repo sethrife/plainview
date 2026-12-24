@@ -163,3 +163,19 @@ private func format(_ text: String) throws -> String {
         #expect(problem?.message.hasPrefix("Line 2: ") == true)
     }
 }
+
+@Suite struct JSONLLineCheckingTests {
+    @Test func checkingManyLinesIsFast() throws {
+        let line = Array(#"{"id":12345,"name":"Ada","ok":true}"#.utf8) + [0x0A]
+        let data = Data((0..<200_000).flatMap { _ in line })
+        var lines = LineList(file: try LineFile(data: data))
+        lines.scanAll()
+        let checker = LineChecker(expander: try #require(JSONLLanguage().recordExpander))
+        let start = ContinuousClock.now
+        let result = checker.check(lines)
+        let elapsed = ContinuousClock.now - start
+        print("Checked 200,000 lines in \(elapsed)")
+        #expect(result.problems.isEmpty)
+        #expect(elapsed < .seconds(5))
+    }
+}

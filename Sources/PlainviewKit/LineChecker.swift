@@ -29,26 +29,52 @@ public struct LineChecker: Sendable {
     public init(expander: any RecordExpander) { self.expander = expander }
 
     /// Checks lines in order. `progress` gets the result so far every `every` lines;
-    /// `isCancelled` is asked every 1,000 lines.
+    /// `isCancelled` is asked every 1,000 lines. Both are called on the calling thread, so `Task.isCancelled` works,
+    /// while the lines between are checked on a large stack.
     public func check(_ lines: LineList, every: Int = 20_000, isCancelled: () -> Bool = { false },
                       progress: ((Result) -> Void)? = nil) -> Result {
+        let state = State(lines: lines, expander: expander)
+        var line = 0
+        let count = lines.count
+        while line < count {
+            if line % 1000 == 0, isCancelled() { break }
+            if line > 0, line % every == 0 { progress?(state.result) }
+            // Up to the next line where one of the above is due.
+            let end = min(count, (line / 1000 + 1) * 1000, (line / every + 1) * every)
+            let first = line
+            try? withLargeStack { for line in first..<end { state.check(line) } }
+            line = end
+        }
+        return state.result
+    }
+
+    /// The result so far, and what checking the next line needs to know. Safe to share because `withLargeStack`
+    /// waits for the work it runs, so only one thread uses it at a time.
+    private final class State: @unchecked Sendable {
+        let lines: LineList
+        let expander: any RecordExpander
         var result = Result()
-        // Blank lines are only a problem once a record follows them.
+        /// Blank lines are only a problem once a record follows them.
         var blanks: [Int] = []
+
+        init(lines: LineList, expander: any RecordExpander) {
+            self.lines = lines
+            self.expander = expander
+        }
+
         func add(_ problem: Diagnostic, line: Int) {
             if problem.severity == .error { result.errors += 1 } else { result.warnings += 1 }
             let kept = problem.severity == .error ? result.errors : result.warnings
-            guard kept <= Self.maxEach else { return }
+            guard kept <= LineChecker.maxEach else { return }
             result.problems.append(LineProblem(line: line, diagnostic: Diagnostic(
                 range: problem.range, severity: problem.severity, message: "Line \(line + 1): \(problem.message)")))
         }
-        for line in 0..<lines.count {
-            if line % 1000 == 0, isCancelled() { break }
-            if line > 0, line % every == 0 { progress?(result) }
+
+        func check(_ line: Int) {
             let text = lines.text(ofLine: line)
             if text.utf8.allSatisfy({ $0 == 0x20 || $0 == 0x09 || $0 == 0x0D }) {
                 blanks.append(line)
-                continue
+                return
             }
             if let warning = expander.blankLineWarning {
                 for blank in blanks {
@@ -59,6 +85,5 @@ public struct LineChecker: Sendable {
             blanks.removeAll()
             for problem in expander.validate(text) { add(problem, line: line) }
         }
-        return result
     }
 }
