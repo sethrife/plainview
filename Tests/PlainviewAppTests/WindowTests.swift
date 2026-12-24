@@ -38,6 +38,34 @@ extension AppTests {
             return false
         }
 
+        @Test func theTabBarIsAlwaysShown() throws {
+            let (document, window, _) = try open("a")
+            window.showWindow(nil)
+            defer { document.close() }
+            let shown = try #require(window.window)
+            #expect(shown.tabGroup?.isTabBarVisible == true)
+            // Hidden, then key again, such as after a tab is dragged into its own window: shown again.
+            shown.toggleTabBar(nil)
+            #expect(shown.tabGroup?.isTabBarVisible == false)
+            NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: shown)
+            #expect(shown.tabGroup?.isTabBarVisible == true)
+        }
+
+        @Test func newWindowsOpenAsTabsOfTheFrontWindow() throws {
+            let (first, firstWindow, _) = try open("a")
+            firstWindow.showWindow(nil)
+            let url = folder.appending(path: "b.txt")
+            try Data("b".utf8).write(to: url)
+            let second = try Document(contentsOf: url, ofType: "public.data")
+            testController.addDocument(second)
+            second.makeWindowControllers()
+            let secondWindow = try #require(second.windowControllers.first as? DocumentWindowController)
+            secondWindow.showWindow(nil)
+            defer { second.close(); first.close() }
+            #expect(firstWindow.window?.tabGroup === secondWindow.window?.tabGroup)
+            #expect(firstWindow.window?.tabbedWindows?.count == 2)
+        }
+
         @Test func typingMarksTheDocumentAndSaves() async throws {
             let (document, window, url) = try open("hello")
             #expect(!document.hasUnautosavedChanges)

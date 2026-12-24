@@ -78,6 +78,28 @@ public final class DocumentWindowController: NSWindowController {
         observeSettings()
         applyType()
         refreshStatus()
+        // A tab dragged into its own window becomes key there, so this also covers new windows made that way.
+        NotificationCenter.default.addObserver(self, selector: #selector(showTabBar),
+                                               name: NSWindow.didBecomeKeyNotification, object: window)
+    }
+
+    /// A new window joins the frontmost Plainview window as a tab. AppKit does this by itself only while
+    /// Plainview is the active app.
+    public override func showWindow(_ sender: Any?) {
+        if let window, !window.isVisible, (window.tabbedWindows?.count ?? 1) <= 1,
+           let front = NSApp.orderedWindows.first(where: {
+               $0 !== window && $0.isVisible && $0.windowController is DocumentWindowController
+           }) {
+            front.addTabbedWindow(window, ordered: .above)
+        }
+        super.showWindow(sender)
+        showTabBar()
+    }
+
+    /// The tab bar always shows, with its + button, even with one tab. AppKit hides it for a single tab otherwise.
+    @objc private func showTabBar() {
+        guard let window, window.tabGroup?.isTabBarVisible == false else { return }
+        window.toggleTabBar(nil)
     }
 
     @available(*, unavailable)
