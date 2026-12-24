@@ -135,12 +135,13 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
     }
 
     func updateLanguageMenu(for window: DocumentWindowController? = nil) {
-        let bundle = (window ?? currentWindow)?.bundle
-        languageMenu.title = bundle?.info.name ?? "Plain Text"
+        let window = window ?? currentWindow
+        // Named after the type shown, such as JSONL for the record list, which has no Format or commands yet.
+        languageMenu.title = window?.typeBundle?.info.name ?? "Plain Text"
         languageItem.title = languageMenu.title
         languageMenu.removeAllItems()
         item(languageMenu, "Format", #selector(format(_:)), "F", target: self)
-        guard let commands = bundle?.commands, !commands.isEmpty else { return }
+        guard let commands = window?.bundle?.commands, !commands.isEmpty else { return }
         languageMenu.addItem(.separator())
         for command in commands {
             item(languageMenu, command.title, #selector(runCommand(_:)), target: self).representedObject = command.id

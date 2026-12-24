@@ -146,6 +146,10 @@ extension AppTests {
                            #selector(DocumentWindowController.collapseRecord(_:))] {
                 #expect(!window.isAvailable(action), "\(action)")
             }
+            let menu = MainMenu(controller: testController)
+            menu.updateLanguageMenu(for: window)
+            #expect(menu.languageMenu.title == "JSONL")
+            #expect(menu.languageMenu.items.map(\.title) == ["Format"])
         }
 
         @Test func languageFeaturesDoNothingIfInvokedAnyway() async throws {
