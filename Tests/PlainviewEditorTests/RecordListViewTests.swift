@@ -240,9 +240,22 @@ import PlainviewKit
         #expect(!list.tableView.validateMenuItem(copy))
         list.select(line: 0)
         #expect(list.tableView.validateMenuItem(copy))
-        // Other items are the table's to check.
+        // Other items are the table's to check: Select All is on with rows, and off in an empty list.
         let selectAll = NSMenuItem(title: "Select All", action: #selector(NSResponder.selectAll(_:)), keyEquivalent: "")
         #expect(list.tableView.validateMenuItem(selectAll))
+        let empty = try makeList("")
+        #expect(await scanned(empty))
+        #expect(!empty.tableView.validateMenuItem(selectAll))
+    }
+
+    @Test func longLinesOfWideCharactersShowTheirStart() async throws {
+        // 3 bytes and 1 UTF-16 unit each: more bytes than a row decodes.
+        let line = "[\"" + String(repeating: "あ", count: 3000) + "\"]"
+        #expect(line.utf8.count > RowText.maxLength * 4)
+        let list = try makeList(line + "\n")
+        #expect(await scanned(list))
+        let shown = try row(list, 0).content.stringValue
+        #expect(shown == String(decoding: Array(line.utf16.prefix(RowText.maxLength)), as: UTF16.self) + "…")
     }
 
     @Test func aHighlightAcrossTheCutMarksTheShownPart() async throws {
@@ -387,6 +400,39 @@ import PlainviewKit
         #expect(selected.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == .alternateSelectedControlTextColor)
         #expect(selected.attribute(.foregroundColor, at: 4, effectiveRange: nil) as? NSColor == .alternateSelectedControlTextColor)
         #expect(selected.attribute(.backgroundColor, at: 1, effectiveRange: nil) as? NSColor == .findHighlightColor)
+    }
+
+    @Test func threeDigitNumbersEndWhereTheEditorsDo() async throws {
+        #expect(RecordRow.gutter(forRowCount: 0) == 34)
+        #expect(RecordRow.gutter(forRowCount: 999) == 34)
+        #expect(RecordRow.gutter(forRowCount: 1000) > 34)
+        let list = try makeList()
+        #expect(await scanned(list))
+        let window = inWindow(list)
+        let cell = try shown(list, 0)
+        cell.number.stringValue = "999"
+        layOut(window, list)
+        cell.layoutSubtreeIfNeeded()
+        // Alignment rects are where the digits and the text are drawn.
+        let digits = (cell.number.stringValue as NSString).size(withAttributes: [.font: RecordRow.numberFont]).width
+        #expect(abs(cell.number.alignmentRect(forFrame: cell.number.frame).maxX - 34) < 0.5)
+        #expect(cell.number.alignmentRect(forFrame: cell.number.frame).width >= digits)
+        #expect(abs(cell.content.alignmentRect(forFrame: cell.content.frame).minX - 56) < 0.5)
+    }
+
+    @Test func theSameFontDoesNotReload() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        let window = inWindow(list)
+        let cell = try shown(list, 0)
+        cell.content.stringValue = "unchanged"
+        let same = list.font
+        list.font = same
+        layOut(window, list)
+        #expect(try shown(list, 0).content.stringValue == "unchanged")
+        list.font = .monospacedSystemFont(ofSize: 14, weight: .regular)
+        layOut(window, list)
+        #expect(try shown(list, 0).content.stringValue == "{\"a\":1}")
     }
 
     @Test func voiceOverReadsTheRowAsOne() async throws {

@@ -17,6 +17,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
 
     public var font: NSFont {
         didSet {
+            guard font != oldValue else { return }
             cache.removeAllObjects()
             tableView.rowHeight = Self.rowHeight(for: font)
             tableView.reloadData()
@@ -355,11 +356,11 @@ public final class RecordRow: NSTableCellView {
     static let numberFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
 
     /// Where the line numbers end for a list of `count` rows: at 34 as in the editor's gutter,
-    /// or further for numbers of more than three digits.
+    /// or further for numbers of more than three digits, which start at 10, after the dot.
+    /// Measured without the label's inset, as the layout places the label by its alignment rect, which is the digits.
     static func gutter(forRowCount count: Int) -> CGFloat {
-        let probe = NSTextField(labelWithString: String(repeating: "0", count: max(3, String(count).count)))
-        probe.font = numberFont
-        return max(34, 10 + ceil(probe.fittingSize.width))
+        let digits = String(repeating: "0", count: max(3, String(count).count)) as NSString
+        return max(34, 10 + ceil(digits.size(withAttributes: [.font: numberFont]).width))
     }
 
     init() {
