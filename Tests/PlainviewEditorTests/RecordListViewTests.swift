@@ -338,6 +338,20 @@ import PlainviewKit
         #expect(list.scrollView.isFindBarVisible)
     }
 
+    @Test func theFindBarDoesNotCoverTheFirstRows() async throws {
+        let list = try makeList(String(repeating: "{\"a\":1}\n", count: 200))
+        #expect(await scanned(list))
+        let window = inWindow(list)
+        list.showFind()
+        layOut(window, list)
+        let clip = list.scrollView.contentView
+        #expect(clip.contentInsets.top > 0)   // the bar is over the content
+        #expect(clip.bounds.minY + clip.contentInsets.top <= list.tableView.rect(ofRow: 0).minY)
+        list.hideFind()
+        layOut(window, list)
+        #expect(clip.bounds.minY == 0)
+    }
+
     @Test func theMatchIsHighlightedInItsRow() async throws {
         let list = try makeList()
         #expect(await scanned(list))

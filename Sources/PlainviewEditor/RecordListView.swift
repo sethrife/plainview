@@ -147,7 +147,14 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
 
     public func showFind() {
         scrollView.findBarView = findBar
-        scrollView.isFindBarVisible = true
+        if !scrollView.isFindBarVisible {
+            scrollView.isFindBarVisible = true
+            // The bar lies over the content, which gets a top inset for it. Move the rows down by
+            // that inset, as the clip view stays where it was and would leave the first rows under the bar.
+            let clip = scrollView.contentView
+            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: clip.bounds.minY - clip.contentInsets.top))
+            scrollView.reflectScrolledClipView(clip)
+        }
         tableView.window?.makeFirstResponder(findBar.field)
     }
 
