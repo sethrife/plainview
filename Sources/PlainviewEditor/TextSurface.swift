@@ -37,11 +37,13 @@ func makeScrollingTextView(text: String, textKit2: Bool) -> (NSScrollView, NSTex
     textView.isVerticallyResizable = true
     textView.autoresizingMask = [.width]
     textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-    textView.string = text
-
     let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 700, height: 500))
     scrollView.hasVerticalScroller = true
     scrollView.documentView = textView
     textView.frame = NSRect(origin: .zero, size: scrollView.contentSize)
+    // Set once the text view is in place. Set before, the view kept its bottom in place as the text grew,
+    // so large files opened scrolled to the end. Setting the text also leaves the caret at the end.
+    textView.string = text
+    textView.setSelectedRange(NSRange(location: 0, length: 0))
     return (scrollView, textView)
 }

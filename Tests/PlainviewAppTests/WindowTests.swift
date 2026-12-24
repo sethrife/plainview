@@ -155,6 +155,19 @@ extension AppTests {
             #expect(try Data(contentsOf: url) == Data(("y" + contents).utf8))
         }
 
+        @Test func largeFilesOpenAtTheTop() async throws {
+            let line = String(repeating: "x", count: 99) + "\n"
+            let contents = String(repeating: line, count: DocumentWindowController.largeFileLimit / 100 + 1)
+            let (document, window, _) = try open(contents)
+            window.showWindow(nil)
+            defer { document.close() }
+            window.window?.layoutIfNeeded()
+            window.window?.displayIfNeeded()
+            try await Task.sleep(for: .milliseconds(200))
+            #expect(window.surface.textView.selectedRange().location == 0)
+            #expect(window.surface.scrollView.contentView.bounds.minY == 0)
+        }
+
         @Test func statusBarFillsTheWindowAndTheCaretStartsAtTheTop() throws {
             let (_, controller, _) = try open("a\nb")
             let window = try #require(controller.window)
