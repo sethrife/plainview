@@ -284,22 +284,15 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     /// The most bytes Copy puts on the pasteboard.
     public static let copyLimit = 64 << 20
 
-    /// The selected lines as they are in the file. Rows in one run are copied with the line ends
-    /// between them, `\r\n` or `\n`; rows apart are joined with `\n`. Nil when that is more than `limit` bytes.
+    /// The selected lines as they are in the file. Each run of rows is copied as one slice of the file,
+    /// with the line ends between its rows, `\r\n` or `\n`; runs apart are joined with `\n`.
+    /// Nil when that is more than `limit` bytes in all.
     public func copiedText(limit: Int = copyLimit) -> String? {
-        let rows = tableView.selectedRowIndexes
-        guard let first = rows.first, let last = rows.last else { return "" }
-        if rows.count == last - first + 1 {
-            let bytes = lines.byteRange(ofLine: first).lowerBound..<lines.byteRange(ofLine: last).upperBound
-            guard bytes.count <= limit else { return nil }
-            return String(decoding: lines.file.data[bytes], as: UTF8.self)
+        let runs = tableView.selectedRowIndexes.rangeView.map { run in
+            lines.byteRange(ofLine: run.lowerBound).lowerBound..<lines.byteRange(ofLine: run.upperBound - 1).upperBound
         }
-        var size = rows.count - 1
-        for row in rows {
-            size += lines.byteRange(ofLine: row).count
-            if size > limit { return nil }
-        }
-        return rows.map { lines.text(ofLine: $0) }.joined(separator: "\n")
+        guard runs.reduce(max(0, runs.count - 1), { $0 + $1.count }) <= limit else { return nil }
+        return runs.map { String(decoding: lines.file.data[$0], as: UTF8.self) }.joined(separator: "\n")
     }
 }
 

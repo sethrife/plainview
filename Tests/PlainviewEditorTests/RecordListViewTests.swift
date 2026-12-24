@@ -212,6 +212,15 @@ import PlainviewKit
         #expect(list.copiedText() == "a\nc")
     }
 
+    @Test func copyKeepsTheLineEndsInsideEachRunOfRowsApart() async throws {
+        let list = try makeList("a\r\nb\r\nc\r\nd\r\n")
+        #expect(await scanned(list))
+        list.tableView.selectRowIndexes(IndexSet([0, 1, 3]), byExtendingSelection: false)
+        #expect(list.copiedText() == "a\r\nb\nd")
+        #expect(list.copiedText(limit: 6) == "a\r\nb\nd")   // "a\r\nb" + "\n" + "d"
+        #expect(list.copiedText(limit: 5) == nil)
+    }
+
     @Test func copyRefusesTooMuchText() async throws {
         let list = try makeList()
         #expect(await scanned(list))
