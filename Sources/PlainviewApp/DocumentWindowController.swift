@@ -24,8 +24,10 @@ public final class DocumentWindowController: NSWindowController {
     private var editCount = 0
     private var validation: Task<Void, Never>?
     private var toolbar: WindowToolbar?
-    /// Expanded records in the editor. Nil for the large-file view.
+    /// Expanded records in the editor. Nil for the record list and the simplified view.
     private(set) var recordEditor: RecordEditor?
+    /// The record list's problems, in line order.
+    private var lineProblems: [LineProblem] = []
 
     /// The file text, when records are expanded.
     private var expandedFileText: FileText? {
@@ -37,7 +39,7 @@ public final class DocumentWindowController: NSWindowController {
     init(document: Document, settings: AppSettings = .shared) {
         source = document
         self.settings = settings
-        surface = Self.makeSurface(text: document.text)
+        surface = Self.makeSurface(for: document, text: document.text, font: settings.font)
         banner = NSHostingView(rootView: ProblemBanner(status: status, document: document))
         let actions = StatusActions()
         statusBar = NSHostingView(rootView: StatusBar(
@@ -105,8 +107,76 @@ public final class DocumentWindowController: NSWindowController {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("not supported") }
 
-    private static func makeSurface(text: String) -> any TextSurface {
-        text.utf16.count > largeFileLimit ? LargeTextView(text: text) : EditorView(text: text)
+    private enum SurfaceKind { case editor, list, simplified }
+
+    /// Small files get the editor. Large JSONL in UTF-8 or ASCII with LF or CRLF gets the record list,
+    /// and other large files the simplified view.
+    private static func surfaceKind(for document: Document, length: Int) -> SurfaceKind {
+        guard length > largeFileLimit else { return .editor }
+        return document.bundle?.recordExpander != nil && canUseList(document) ? .list : .simplified
+    }
+
+    /// Whether the file can be read as a record list: saved, in UTF-8 or ASCII, with LF or CRLF line endings.
+    private static func canUseList(_ document: Document) -> Bool {
+        let format = document.format
+        return document.fileURL != nil && format.encoding == .utf8 && (format.lineEnding == .lf || format.lineEnding == .crlf)
+    }
+
+    private static func makeSurface(for document: Document, text: String, font: NSFont) -> any TextSurface {
+        switch surfaceKind(for: document, length: text.utf16.count) {
+        case .editor:
+            return EditorView(text: text)
+        case .list:
+            if let url = document.fileURL, let file = try? LineFile(contentsOf: url) {
+                return RecordListView(file: file, text: text, grammar: document.bundle?.grammar, font: font)
+            }
+            return LargeTextView(text: text)
+        case .simplified:
+            return LargeTextView(text: text)
+        }
+    }
+
+    private var currentKind: SurfaceKind {
+        surface is EditorView ? .editor : surface is RecordListView ? .list : .simplified
+    }
+
+    /// Swaps in a new editing area for `text`, such as after a reload or a change of type.
+    private func replaceSurface(text: String) {
+        NotificationCenter.default.removeObserver(self, name: nil, object: surface.textView)
+        NotificationCenter.default.removeObserver(self, name: nil, object: surface.textView.textStorage)
+        stopWork()
+        status.diagnostics = nil
+        status.totalProblems = nil
+        let index = stack.arrangedSubviews.firstIndex(of: surface.scrollView) ?? 1
+        // Resign the old text view first, so nothing such as Writing Tools keeps working on it once it's gone.
+        window?.makeFirstResponder(nil)
+        surface.scrollView.removeFromSuperview()
+        surface = Self.makeSurface(for: source, text: text, font: settings.font)
+        stack.insertArrangedSubview(surface.scrollView, at: index)
+        connectSurface()
+    }
+
+    /// Stops checking the text, and the record list scanning and searching.
+    private func stopWork() {
+        (surface as? RecordListView)?.close()
+        validation?.cancel()
+        validation = nil
+        lineProblems = []
+    }
+
+    /// Settings for the text view, or just the font for the record list, whose rows never wrap
+    /// and whose hidden text view is never shown.
+    private func applySettings() {
+        if let list = surface as? RecordListView {
+            list.font = settings.font
+        } else {
+            settings.apply(to: surface.textView, in: surface.scrollView)
+        }
+    }
+
+    public override func close() {
+        stopWork()
+        super.close()
     }
 
     private func fillWidth(_ view: NSView) {
@@ -142,6 +212,10 @@ public final class DocumentWindowController: NSWindowController {
         } else {
             recordEditor = nil
         }
+        if let list = surface as? RecordListView {
+            list.onSelectLine = { [weak self] _ in self?.refreshPosition() }
+            list.onScanned = { [weak self] lines in self?.checkLines(lines) }
+        }
         source.textSource = { [unowned textView, weak self] in self?.recordEditor?.savedText ?? textView.string }
         source.textPrefixSource = { [unowned textView, weak self] length in
             self?.recordEditor?.savedPrefix(length) ?? String(textView.string.prefix(length))
@@ -155,9 +229,9 @@ public final class DocumentWindowController: NSWindowController {
         surface.scrollView.setContentHuggingPriority(.defaultLow, for: .vertical)
         fillWidth(surface.scrollView)
         textView.setSelectedRange(NSRange(location: 0, length: 0))
-        settings.apply(to: textView, in: surface.scrollView)
-        window?.initialFirstResponder = textView
-        window?.makeFirstResponder(textView)
+        applySettings()
+        window?.initialFirstResponder = surface.focusView
+        window?.makeFirstResponder(surface.focusView)
     }
 
     /// Replaces the text after the file was reloaded, keeping the caret where possible.
@@ -166,22 +240,15 @@ public final class DocumentWindowController: NSWindowController {
         defer { isReloading = false }
         let text = source.reloadedText
         let caret = min(surface.textView.selectedRange().location, text.utf16.count)
-        if (surface is LargeTextView) == (text.utf16.count > Self.largeFileLimit) {
+        if Self.surfaceKind(for: source, length: text.utf16.count) == currentKind, !(surface is RecordListView) {
             surface.textView.string = text
             recordEditor?.reset()
         } else {
-            NotificationCenter.default.removeObserver(self, name: nil, object: surface.textView)
-            NotificationCenter.default.removeObserver(self, name: nil, object: surface.textView.textStorage)
-            let index = stack.arrangedSubviews.firstIndex(of: surface.scrollView) ?? 1
-            // Resign the old text view first, so nothing such as Writing Tools keeps working on it once it's gone.
-            window?.makeFirstResponder(nil)
-            surface.scrollView.removeFromSuperview()
-            surface = Self.makeSurface(text: text)
-            stack.insertArrangedSubview(surface.scrollView, at: index)
-            connectSurface()
+            // The record list maps the file, so it starts again from the new file.
+            replaceSurface(text: text)
         }
         surface.textView.setSelectedRange(NSRange(location: caret, length: 0))
-        settings.apply(to: surface.textView, in: surface.scrollView)
+        applySettings()
         source.undoManager?.removeAllActions()
         applyType()
         refreshStatus()
@@ -208,13 +275,26 @@ public final class DocumentWindowController: NSWindowController {
 
     // MARK: Language features
 
-    /// The bundle in use. Large files have none.
+    /// The bundle whose language features are in use. Large files have none, including in the record list.
     var bundle: (any LanguageBundle)? { surface is EditorView ? source.bundle : nil }
 
+    /// The file type shown, including for the record list, which has none of the language features yet.
+    var typeBundle: (any LanguageBundle)? { surface is LargeTextView ? nil : source.bundle }
+
     private func applyType() {
-        status.typeID = bundle?.info.id ?? Document.plainTextID
+        // A large file switches between the record list and the simplified view when its type changes.
+        let wanted = Self.surfaceKind(for: source, length: surface.textView.string.utf16.count)
+        if currentKind != .editor, wanted != currentKind {
+            replaceSurface(text: surface.textView.string)
+            refreshStatus()
+        }
+        status.typeID = typeBundle?.info.id ?? Document.plainTextID
+        status.canChooseType = !(surface is LargeTextView) || Self.canUseList(source)
         window?.toolbar?.validateVisibleItems()
-        guard let editor = surface as? EditorView else { return }
+        guard let editor = surface as? EditorView else {
+            NotificationCenter.default.post(name: Self.typeDidChange, object: self)
+            return
+        }
         // A type without records would save the expanded text as it is, so collapse it first.
         if let recordEditor, !recordEditor.records.isEmpty, bundle?.recordExpander == nil {
             recordEditor.replaceAll(with: recordEditor.fileText.text, actionName: "Change File Type")
@@ -251,15 +331,55 @@ public final class DocumentWindowController: NSWindowController {
         }
     }
 
+    /// Checks every line of the record list in the background, showing problems as they are found.
+    private func checkLines(_ lines: LineList) {
+        validation?.cancel()
+        guard let expander = typeBundle?.recordExpander, let list = surface as? RecordListView else { return }
+        let checker = LineChecker(expander: expander)
+        validation = Task { [weak self, weak list] in
+            let results = AsyncStream<LineChecker.Result> { continuation in
+                let work = Task.detached(priority: .utility) {
+                    let final = checker.check(lines, isCancelled: { Task.isCancelled }) { continuation.yield($0) }
+                    if !Task.isCancelled { continuation.yield(final) }
+                    continuation.finish()
+                }
+                continuation.onTermination = { _ in work.cancel() }
+            }
+            for await result in results {
+                guard let self, let list, !Task.isCancelled, surface === list else { return }
+                show(result, in: list)
+            }
+        }
+    }
+
+    private func show(_ result: LineChecker.Result, in list: RecordListView) {
+        lineProblems = result.problems
+        var byLine: [Int: Diagnostic] = [:]
+        for problem in result.problems where byLine[problem.line]?.severity != .error {
+            byLine[problem.line] = problem.diagnostic
+        }
+        list.problems = byLine
+        status.diagnostics = result.problems.map(\.diagnostic)
+        status.totalProblems = result.errors + result.warnings
+    }
+
     private func show(_ diagnostics: [Diagnostic]) {
         status.diagnostics = diagnostics
         (surface as? EditorView)?.controller.diagnostics = diagnostics
     }
 
     private func showFirstProblem() {
+        if let list = surface as? RecordListView {
+            guard let first = lineProblems.first(where: { $0.diagnostic.severity == .error }) ?? lineProblems.first else { return }
+            list.select(line: first.line)
+            window?.makeFirstResponder(surface.focusView)
+            return
+        }
         guard let problems = status.diagnostics else { return }
         if let first = problems.first(where: { $0.severity == .error }) ?? problems.first { go(to: first) }
     }
+
+    func showFirstProblemForTesting() { showFirstProblem() }
 
     private func go(to problem: Diagnostic) {
         let length = surface.textView.string.utf16.count
@@ -268,7 +388,7 @@ public final class DocumentWindowController: NSWindowController {
         (surface as? EditorView)?.controller.reveal(range)
         surface.textView.setSelectedRange(range)
         surface.textView.scrollRangeToVisible(range)
-        window?.makeFirstResponder(surface.textView)
+        window?.makeFirstResponder(surface.focusView)
     }
 
     /// Formats the document. Does nothing if the type has no formatter.
@@ -321,6 +441,8 @@ public final class DocumentWindowController: NSWindowController {
         actionName: String, selectionOnly: Bool = false, keepsCharacters: Bool = false,
         _ work: @escaping @Sendable (String, FormatOptions) throws -> BundleCommand.Result
     ) async {
+        // The record list's text can't be changed yet; its menus and buttons are off.
+        guard !(surface is RecordListView) else { return }
         let textView = surface.textView
         let file = expandedFileText
         if file != nil, let problem = recordEditor?.firstProblem {
@@ -397,6 +519,12 @@ public final class DocumentWindowController: NSWindowController {
     }
 
     private func refreshPosition() {
+        if let list = surface as? RecordListView {
+            status.position = nil
+            status.line = list.selectedLine.map { $0 + 1 }
+            return
+        }
+        status.line = nil
         guard let editor = surface as? EditorView else {
             status.position = nil
             return
@@ -415,8 +543,8 @@ public final class DocumentWindowController: NSWindowController {
         } onChange: { [weak self] in
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.settings.apply(to: self.surface.textView, in: self.surface.scrollView)
-                if self.status.typeID != (self.bundle?.info.id ?? Document.plainTextID) { self.applyType() }
+                self.applySettings()
+                if self.status.typeID != (self.typeBundle?.info.id ?? Document.plainTextID) { self.applyType() }
                 self.observeSettings()
             }
         }

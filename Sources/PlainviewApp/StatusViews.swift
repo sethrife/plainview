@@ -5,7 +5,13 @@ import SwiftUI
 final class WindowStatus {
     /// Nil for large files, where counting lines would be slow.
     var position: (line: Int, column: Int)?
+    /// The selected line in the record list, which has no column.
+    var line: Int?
+    /// Every problem found, when more were found than are kept in `diagnostics`.
+    var totalProblems: Int?
     var isLarge = false
+    /// Whether the type menu shows. The simplified view shows it when the file could open as a record list.
+    var canChooseType = true
     var encoding = ""
     var lineEnding = ""
     var problem: Document.Problem?
@@ -17,7 +23,8 @@ final class WindowStatus {
     var validity: String? {
         guard let diagnostics else { return nil }
         guard let first = diagnostics.first(where: { $0.severity == .error }) ?? diagnostics.first else { return "Valid" }
-        return diagnostics.count == 1 ? first.message : "\(diagnostics.count) problems. \(first.message)"
+        let count = totalProblems ?? diagnostics.count
+        return count == 1 ? first.message : "\(count) problems. \(first.message)"
     }
 }
 
@@ -41,12 +48,13 @@ struct StatusBar: View {
                 .help(isValid ? "No problems found" : "Go to the first problem")
             }
             if let position = status.position { Text("Line \(position.line), Column \(position.column)") }
+            if status.position == nil, let line = status.line { Text("Line \(line)") }
             if status.isLarge {
                 Text("Large file: simplified view")
                     .help("Files over 5 MB open without line numbers or language features, so typing stays fast.")
             }
             Spacer()
-            if status.isLarge {
+            if !status.canChooseType {
                 Text("Plain Text")
             } else {
                 Picker("File type", selection: Binding(get: { status.typeID }, set: chooseType)) {
