@@ -67,6 +67,12 @@ public protocol RecordExpander: Sendable {
     func collapse(_ text: String) throws -> String
     /// Problems in one record, expanded or not. Ranges are in `text`.
     func validate(_ text: String) -> [Diagnostic]
+    /// The warning for a blank line between records, or nil when blank lines are fine.
+    var blankLineWarning: String? { get }
+}
+
+extension RecordExpander {
+    public var blankLineWarning: String? { nil }
 }
 
 /// An action such as Minify. `run` throws a `Diagnostic` when the text is invalid.

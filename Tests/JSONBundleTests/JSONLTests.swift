@@ -12,6 +12,11 @@ private func format(_ text: String) throws -> String {
 }
 
 @Suite struct JSONLTests {
+    @Test func theExpanderNamesBlankLines() throws {
+        let expander = try #require(JSONLLanguage().recordExpander)
+        #expect(expander.blankLineWarning == "JSONL doesn't allow blank lines.")
+    }
+
     @Test func opensJSONLAndNDJSONFiles() {
         #expect(jsonl.info.id == "jsonl")
         #expect(jsonl.info.fileExtensions == ["jsonl", "ndjson"])
