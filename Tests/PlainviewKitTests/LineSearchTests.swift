@@ -29,3 +29,52 @@ struct LineSearchTests {
         #expect(found.count < 5000)
     }
 }
+
+extension LineSearchTests {
+    @Test func asciiQueriesAfterOtherTextHaveUTF16Ranges() throws {
+        let found = LineSearch.lines(containing: "ADA", in: try lines("{\"é😀\":\"日本 ada\"}\n"))
+        #expect(found == [LineMatch(line: 0, range: NSRange(location: 11, length: 3))])
+    }
+
+    @Test func otherQueriesIgnoreCase() throws {
+        let found = LineSearch.lines(containing: "É", in: try lines("abc\nxé\nÉ\n"))
+        #expect(found == [LineMatch(line: 1, range: NSRange(location: 1, length: 1)),
+                          LineMatch(line: 2, range: NSRange(location: 0, length: 1))])
+    }
+
+    @Test func carriageReturnsAreNotPartOfTheLine() throws {
+        #expect(LineSearch.lines(containing: "a\r", in: try lines("a\r\nb\n")).isEmpty)
+        #expect(LineSearch.lines(containing: "a", in: try lines("a\r\nb\n")) == [LineMatch(line: 0, range: NSRange(location: 0, length: 1))])
+    }
+
+    /// Letters such as "ß" and "K" (Kelvin) match ASCII queries without containing them.
+    @Test func matchesAreTheSameAsStringSearch() throws {
+        let rows = ["Straße", "STRASSE", "\u{212A}elvin", "kelvin", "ﬁle", "FILE", "ſun", "Ẋ marks", "x\u{0307}", "e\u{0301}",
+                    "café", "naïve İstanbul", "a;b", "a\u{037E}b", "\u{1FEF}tick`", "日本語", "ǰ", "plain", "\u{FB06}op"]
+        let text = rows.joined(separator: "\n") + "\n"
+        for query in ["ss", "s", "k", "K", "fi", "FILE", "sun", "x", "e", "é", "i", "İ", ";", "`", "st", "j", "plain", "zz", "日本"] {
+            let expected = rows.enumerated().compactMap { line, row in
+                row.range(of: query, options: .caseInsensitive).map { LineMatch(line: line, range: NSRange($0, in: row)) }
+            }
+            #expect(LineSearch.lines(containing: query, in: try lines(text)) == expected, "query \(query)")
+        }
+    }
+
+    @Test func searchingStopsAtTheLimit() throws {
+        let found = LineSearch.lines(containing: "a", in: try lines(String(repeating: "a\n", count: 50)), limit: 3)
+        #expect(found.map(\.line) == [0, 1, 2])
+    }
+
+    @Test func searchingIsFast() throws {
+        let line = Array(#"{"id":12345,"name":"Ada Lovelace","tags":["x","y"],"note":"nothing to see here"}"#.utf8) + [0x0A]
+        let data = Data((0..<500_000).flatMap { _ in line })   // 42 MB
+        var lines = LineList(file: try LineFile(data: data))
+        lines.scanAll()
+        let start = ContinuousClock.now
+        let found = LineSearch.lines(containing: "Babbage", in: lines)
+        let elapsed = ContinuousClock.now - start
+        print("Searched \(data.count) bytes in \(elapsed)")
+        #expect(found.isEmpty)
+        #expect(elapsed < .seconds(2))
+    }
+}
