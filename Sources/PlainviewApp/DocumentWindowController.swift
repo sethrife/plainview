@@ -352,6 +352,9 @@ public final class DocumentWindowController: NSWindowController {
         }
     }
 
+    /// The record list's checking, while it is the surface.
+    var checkingForTesting: Task<Void, Never>? { surface is RecordListView ? validation : nil }
+
     private func show(_ result: LineChecker.Result, in list: RecordListView) {
         lineProblems = result.problems
         var byLine: [Int: Diagnostic] = [:]

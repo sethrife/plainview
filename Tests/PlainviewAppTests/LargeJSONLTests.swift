@@ -17,7 +17,13 @@ extension AppTests {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         }
 
-        deinit { try? FileManager.default.removeItem(at: folder) }
+        /// Every document a test opened, closed when it ends so no window or background work outlives it.
+        private var documents: [Document] = []
+
+        isolated deinit {
+            for document in documents { document.close() }
+            try? FileManager.default.removeItem(at: folder)
+        }
 
         /// About 90 bytes, so the file passes 5 MB with few records.
         static func record(_ n: Int) -> String {
@@ -39,6 +45,7 @@ extension AppTests {
             try data.write(to: url)
             let document = try Document(contentsOf: url, ofType: "public.data")
             testController.addDocument(document)
+            documents.append(document)
             return document
         }
 
@@ -118,6 +125,14 @@ extension AppTests {
             #expect(list.lines.text(ofLine: 0) == Self.record(0))
         }
 
+        @Test func utf8WithAByteOrderMarkUsesTheList() async throws {
+            let (_, window) = try open(Data([0xEF, 0xBB, 0xBF]) + Data(Self.contents(clean: true).utf8))
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { list.lines.isComplete })
+            #expect(list.lines.count == Self.recordCount)
+            #expect(list.lines.text(ofLine: 0) == Self.record(0))
+        }
+
         @Test func smallJSONLKeepsTheEditor() throws {
             #expect(try open("{\"a\":1}\n", name: "small.jsonl").1.surface is EditorView)
         }
@@ -194,10 +209,30 @@ extension AppTests {
             let (document, window) = try open()
             let list = try #require(window.surface as? RecordListView)
             #expect(await waitUntil { list.lines.isComplete })
+            let checking = try #require(window.checkingForTesting)
             document.chooseType(Document.plainTextID)
+            #expect(checking.isCancelled)
             try await Task.sleep(for: .milliseconds(500))
             #expect(window.status.diagnostics == nil)
             #expect(window.status.totalProblems == nil)
+        }
+
+        @Test func closingTheDocumentStopsScanning() async throws {
+            let (document, window) = try open()
+            let list = try #require(window.surface as? RecordListView)
+            // Before the scan has found anything, so a scan left running would finish.
+            document.close()
+            try await Task.sleep(for: .milliseconds(500))
+            #expect(!list.lines.isComplete)
+        }
+
+        @Test func closingTheDocumentStopsChecking() async throws {
+            let (document, window) = try open()
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { list.lines.isComplete })
+            let checking = try #require(window.checkingForTesting)
+            document.close()
+            #expect(checking.isCancelled)
         }
 
         @Test func settingsGiveTheListOnlyTheFont() async throws {
@@ -207,6 +242,7 @@ extension AppTests {
             let settings = AppSettings(defaults: defaults)
             let document = try write(Data(Self.contents().utf8), name: "settings.jsonl")
             let window = DocumentWindowController(document: document, settings: settings)
+            defer { window.close() }
             let list = try #require(window.surface as? RecordListView)
             settings.wrapsLines = false
             settings.fontSize = 20
