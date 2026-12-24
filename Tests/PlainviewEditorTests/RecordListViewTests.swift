@@ -288,6 +288,57 @@ import PlainviewKit
         #expect(list.selectedLine == 2)
     }
 
+    @Test func typingMoreKeepsTheMatchedLine() async throws {
+        let list = try makeList("x\nbad\nad\nada\n")
+        #expect(await scanned(list))
+        list.showFind()
+        await list.find("a")
+        #expect(list.selectedLine == 1)
+        await list.find("ad")   // line 1 still matches
+        #expect(list.selectedLine == 1)
+        #expect(list.highlight == LineMatch(line: 1, range: NSRange(location: 1, length: 2)))
+        await list.find("ada")   // it no longer does: the next line that does
+        #expect(list.selectedLine == 3)
+    }
+
+    @Test func searchingAgainDoesNotMoveTheSelection() async throws {
+        let list = try makeList("x\nbad\nad\n")
+        #expect(await scanned(list))
+        list.showFind()
+        await list.find("a")
+        #expect(list.selectedLine == 1)
+        await list.find("a")
+        #expect(list.selectedLine == 1)
+    }
+
+    @Test func aSearchStartsAtTheSelectedLine() async throws {
+        let list = try makeList("ada\nx\nzz\nada\nada\n")
+        #expect(await scanned(list))
+        list.showFind()
+        list.select(line: 1)   // not a match: the first match after it
+        await list.find("ada")
+        #expect(list.selectedLine == 3)
+        list.hideFind()
+        list.showFind()
+        list.select(line: 4)   // a match, without a highlight: that line
+        await list.find("ada")
+        #expect(list.selectedLine == 4)
+        list.hideFind()
+        list.showFind()
+        list.select(line: 2)
+        await list.find("bad")   // no match after it, none at all: nothing moves
+        #expect(list.selectedLine == 2)
+    }
+
+    @Test func aSearchWrapsToTheFirstMatch() async throws {
+        let list = try makeList("ada\nx\nzz\n")
+        #expect(await scanned(list))
+        list.showFind()
+        list.select(line: 2)
+        await list.find("ada")
+        #expect(list.selectedLine == 0)
+    }
+
     @Test func findReportsNothingFound() async throws {
         let list = try makeList()
         #expect(await scanned(list))

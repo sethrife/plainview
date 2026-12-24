@@ -165,7 +165,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         tableView.window?.makeFirstResponder(tableView)
     }
 
-    /// Searches every line found so far in the background, then selects the first match after the selection.
+    /// Searches every line found so far in the background, then selects the first match at or after the selection.
     public func find(_ query: String) async {
         searchTask?.cancel()
         guard !query.isEmpty else {
@@ -186,7 +186,10 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         guard !task.isCancelled else { return }
         matches = found
         findBar.count.stringValue = Self.countText(found.count, limit: limit)
-        if found.isEmpty { highlight = nil } else { findNext() }
+        // From the selected line, or the highlighted one: that line while it matches, so typing more
+        // or searching again after scanning stays put, or else the next line that does.
+        let anchor = selectedLine ?? highlight?.line ?? 0
+        if let match = found.first(where: { $0.line >= anchor }) ?? found.first { reveal(match) } else { highlight = nil }
     }
 
     /// "Not found", "1 line", "12,345 lines", or "100,000+ lines" when the search stopped at its limit.
