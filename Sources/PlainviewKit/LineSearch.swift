@@ -26,10 +26,11 @@ public enum LineSearch {
                 if line % 1000 == 0, isCancelled() { break }
                 let bytes = UnsafeRawBufferPointer(rebasing: raw[lines.byteRange(ofLine: line)])
                 if let folded, !contains(folded, in: bytes), isASCII(bytes) || !mayFoldToASCII(bytes) { continue }
-                let text = String(decoding: bytes, as: UTF8.self) as NSString
-                let match = text.range(of: query, options: .caseInsensitive)
-                guard match.location != NSNotFound else { continue }
-                found.append(LineMatch(line: line, range: match))
+                // String's search, not NSString's: they differ around marks and joiners after ASCII,
+                // and the prefilter above is exact for String's.
+                let text = String(decoding: bytes, as: UTF8.self)
+                guard let match = text.range(of: query, options: .caseInsensitive) else { continue }
+                found.append(LineMatch(line: line, range: NSRange(match, in: text)))
                 if found.count >= limit { break }
             }
         }

@@ -55,9 +55,11 @@ extension LineSearchTests {
     /// Letters such as "ß" and "K" (Kelvin) match ASCII queries without containing them.
     @Test func matchesAreTheSameAsStringSearch() throws {
         let rows = ["Straße", "STRASSE", "\u{212A}elvin", "kelvin", "ﬁle", "FILE", "ſun", "Ẋ marks", "x\u{0307}", "e\u{0301}",
-                    "café", "naïve İstanbul", "a;b", "a\u{037E}b", "\u{1FEF}tick`", "日本語", "ǰ", "plain", "\u{FB06}op"]
+                    "café", "naïve İstanbul", "a;b", "a\u{037E}b", "\u{1FEF}tick`", "日本語", "ǰ", "plain", "\u{FB06}op",
+                    // Marks, joiners and selectors after ASCII, where NSString's search differs from String's.
+                    "x\u{200D}y", "0\u{301}aß", "0\u{301}a", "\t\u{331}", "{\"n\":\"1\u{FE0F}\u{20E3}\"}", "a`\u{200D}b`"]
         let text = rows.joined(separator: "\n") + "\n"
-        for query in ["ss", "s", "k", "K", "fi", "FILE", "sun", "x", "e", "é", "i", "İ", ";", "`", "st", "j", "plain", "zz", "日本"] {
+        for query in ["ss", "s", "k", "K", "fi", "FILE", "sun", "x", "e", "é", "i", "İ", ";", "`", "st", "j", "plain", "zz", "日本", "0a", "\t", "1"] {
             let expected = rows.enumerated().compactMap { line, row in
                 row.range(of: query, options: .caseInsensitive).map { LineMatch(line: line, range: NSRange($0, in: row)) }
             }

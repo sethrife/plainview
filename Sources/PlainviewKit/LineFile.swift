@@ -64,9 +64,9 @@ public struct LineList: Sendable {
     /// Adds line breaks found up to `end`, such as by a scan in the background.
     /// The breaks must be in order, after the lines already found, and no later than `end`.
     public mutating func add(_ breaks: [UInt32], through end: Int) {
-        assert(zip(breaks, breaks.dropFirst()).allSatisfy { $0 < $1 }, "Line breaks must be in order.")
-        assert(breaks.first.map { $0 > starts[starts.count - 1] } ?? true, "Line breaks must follow the lines already found.")
-        assert(breaks.last.map { Int($0) <= end } ?? true, "Line breaks must be no later than the end of the scan.")
+        precondition(zip(breaks, breaks.dropFirst()).allSatisfy { $0 < $1 }, "Line breaks must be in order.")
+        precondition(breaks.first.map { $0 > starts[starts.count - 1] } ?? true, "Line breaks must follow the lines already found.")
+        precondition(breaks.last.map { Int($0) <= end } ?? true, "Line breaks must be no later than the end of the scan.")
         starts.append(contentsOf: breaks)
         scanned = max(scanned, min(end, file.data.count))
     }

@@ -174,17 +174,35 @@ private func format(_ text: String) throws -> String {
         #expect(result.problems.map(\.diagnostic.message) == ["Line 2: JSONL doesn't allow blank lines."])
     }
 
-    @Test func checkingManyLinesIsFast() throws {
+    /// Uses a large stack for each line, as the JSON expander does, so a new thread per line would show.
+    private struct StackExpander: RecordExpander {
+        func expand(_ line: String, options: FormatOptions) throws -> String { line }
+        func collapse(_ text: String) throws -> String { text }
+        func validate(_ text: String) -> [Diagnostic] { (try? withLargeStack { [Diagnostic]() }) ?? [] }
+    }
+
+    @Test func checkingManyLinesUsesFewThreads() throws {
         let line = Array(#"{"id":12345,"name":"Ada","ok":true}"#.utf8) + [0x0A]
         let data = Data((0..<200_000).flatMap { _ in line })
         var lines = LineList(file: try LineFile(data: data))
         lines.scanAll()
-        let checker = LineChecker(expander: try #require(JSONLLanguage().recordExpander))
         let start = ContinuousClock.now
-        let result = checker.check(lines)
+        let result = LineChecker(expander: StackExpander()).check(lines)
         let elapsed = ContinuousClock.now - start
         print("Checked 200,000 lines in \(elapsed)")
         #expect(result.problems.isEmpty)
-        #expect(elapsed < .seconds(5))
+        // A thread per line takes about 4 s here; a thread per 1,000 lines well under 1 s.
+        #expect(elapsed < .seconds(1))
+    }
+
+    @Test func checkingRealJSONLinesIsFast() throws {
+        let line = Array(#"{"id":12345,"name":"Ada","ok":true}"#.utf8) + [0x0A]
+        let data = Data((0..<200_000).flatMap { _ in line })
+        var lines = LineList(file: try LineFile(data: data))
+        lines.scanAll()
+        let start = ContinuousClock.now
+        let result = LineChecker(expander: try #require(JSONLLanguage().recordExpander)).check(lines)
+        #expect(result.problems.isEmpty)
+        #expect(ContinuousClock.now - start < .seconds(5))
     }
 }
