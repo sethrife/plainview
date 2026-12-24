@@ -12,7 +12,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     public var focusView: NSView { tableView }
     public private(set) var lines: LineList
     private let grammar: Grammar?
-    private let cache = NSCache<NSNumber, NSAttributedString>()
+    private let cache = NSCache<NSNumber, ShownRow>()
     private var scanTask: Task<Void, Never>?
 
     public var font: NSFont {
@@ -46,6 +46,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 700, height: 500))
         super.init()
         cache.countLimit = 5000
+        cache.totalCostLimit = 8_000_000   // UTF-16 units
 
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("line"))
         column.resizingMask = .autoresizingMask
@@ -62,7 +63,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         tableView.rowHeight = Self.rowHeight(for: font)
         tableView.dataSource = self
         tableView.delegate = self
-        tableView.copiedText = { [weak self] in self?.copiedText() ?? "" }
+        tableView.copiedText = { [weak self] in self?.copiedText() }
         scrollView.documentView = tableView
         tableView.sizeLastColumnToFit()
         scrollView.hasVerticalScroller = true
@@ -111,8 +112,9 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     }
 
     private func show(_ row: Int, in cell: RecordRow) {
-        var text = rowText(row)
-        if let highlight, highlight.line == row, NSMaxRange(highlight.range) <= text.length {
+        let shown = rowText(row)
+        var text = shown.text
+        if let highlight, highlight.line == row, NSMaxRange(highlight.range) <= shown.length {
             let marked = NSMutableAttributedString(attributedString: text)
             marked.addAttribute(.backgroundColor, value: NSColor.findHighlightColor, range: highlight.range)
             text = marked
@@ -122,11 +124,24 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
 
     public func tableViewSelectionDidChange(_ notification: Notification) { onSelectLine?(selectedLine) }
 
-    private func rowText(_ row: Int) -> NSAttributedString {
+    private func rowText(_ row: Int) -> ShownRow {
         if let cached = cache.object(forKey: row as NSNumber) { return cached }
-        let made = RowText.attributed(lines.text(ofLine: row), grammar: grammar, font: font)
-        cache.setObject(made, forKey: row as NSNumber)
+        let line = lines.byteRange(ofLine: row)
+        let bytes = Self.shownBytes(of: line)
+        // A character split at the end of the bytes becomes U+FFFD there, which is past the cut.
+        let start = String(decoding: lines.file.data[bytes], as: UTF8.self)
+        let length = start.utf16.count
+        let isCut = bytes != line || length > RowText.maxLength
+        let made = ShownRow(text: RowText.attributed(start, isCut: isCut, grammar: grammar, font: font),
+                            length: min(length, RowText.maxLength))
+        cache.setObject(made, forKey: row as NSNumber, cost: made.text.length)
         return made
+    }
+
+    /// The start of a line's bytes that a row shows: enough for `RowText.maxLength` UTF-16 units,
+    /// as a character is at most 4 bytes, so a huge line is never decoded whole.
+    static func shownBytes(of line: Range<Int>) -> Range<Int> {
+        line.lowerBound..<min(line.upperBound, line.lowerBound + RowText.maxLength * 4)
     }
 
     /// Shows the problems, the highlight and the gutter again in every row the table has made,
@@ -154,21 +169,53 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         tableView.scrollRowToVisible(row)
     }
 
-    /// The selected lines as they are in the file, one per line.
-    public func copiedText() -> String {
-        tableView.selectedRowIndexes.map { lines.text(ofLine: $0) }.joined(separator: "\n")
+    /// The most bytes Copy puts on the pasteboard.
+    public static let copyLimit = 64 << 20
+
+    /// The selected lines as they are in the file. Rows in one run are copied with the line ends
+    /// between them, `\r\n` or `\n`; rows apart are joined with `\n`. Nil when that is more than `limit` bytes.
+    public func copiedText(limit: Int = copyLimit) -> String? {
+        let rows = tableView.selectedRowIndexes
+        guard let first = rows.first, let last = rows.last else { return "" }
+        if rows.count == last - first + 1 {
+            let bytes = lines.byteRange(ofLine: first).lowerBound..<lines.byteRange(ofLine: last).upperBound
+            guard bytes.count <= limit else { return nil }
+            return String(decoding: lines.file.data[bytes], as: UTF8.self)
+        }
+        var size = rows.count - 1
+        for row in rows {
+            size += lines.byteRange(ofLine: row).count
+            if size > limit { return nil }
+        }
+        return rows.map { lines.text(ofLine: $0) }.joined(separator: "\n")
+    }
+}
+
+/// A row's colored text, and how much of it is the line, without a "…" after a cut.
+private final class ShownRow {
+    let text: NSAttributedString
+    let length: Int
+
+    init(text: NSAttributedString, length: Int) {
+        self.text = text
+        self.length = length
     }
 }
 
 /// The table, which copies whole lines and handles the Find menu for the list.
 public final class RecordTable: NSTableView, NSMenuItemValidation {
-    var copiedText: (() -> String)?
+    /// The text to copy, or nil when there is too much of it.
+    var copiedText: (() -> String?)?
     /// Set by the list in Task 5. Find, Find Next and Find Previous.
     var onFind: ((NSTextFinder.Action) -> Void)?
     static let findActions: [NSTextFinder.Action] = [.showFindInterface, .nextMatch, .previousMatch]
 
     @objc func copy(_ sender: Any?) {
-        guard !selectedRowIndexes.isEmpty, let text = copiedText?() else { return }
+        guard !selectedRowIndexes.isEmpty else { return }
+        guard let text = copiedText?() else {
+            NSSound.beep()
+            return
+        }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
     }
@@ -180,14 +227,12 @@ public final class RecordTable: NSTableView, NSMenuItemValidation {
         onFind?(action)
     }
 
-    // If the compiler reports that NSTableView already has this method, mark it `override` and
-    // return `super.validateMenuItem(item)` in the default case.
     public func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
         case #selector(copy(_:)): !selectedRowIndexes.isEmpty
         case #selector(performTextFinderAction(_:)):
             onFind != nil && NSTextFinder.Action(rawValue: item.tag).map(Self.findActions.contains) == true
-        default: true
+        default: super.validateUserInterfaceItem(item)
         }
     }
 }

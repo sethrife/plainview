@@ -173,4 +173,67 @@ import PlainviewKit
         #expect(ahead.content.attributedStringValue.attribute(.backgroundColor, at: 1, effectiveRange: nil) == nil)
         #expect(first.content.attributedStringValue.attribute(.backgroundColor, at: 1, effectiveRange: nil) != nil)
     }
+
+    // MARK: Large lines and copying
+
+    @Test func hugeLinesAreCutWithoutDecodingThemWhole() async throws {
+        let long = "[\"" + String(repeating: "x", count: 1_000_000) + "\"]\n"
+        let list = try makeList(long)
+        #expect(await scanned(list))
+        #expect(try row(list, 0).content.stringValue == "[\"" + String(repeating: "x", count: RowText.maxLength - 2) + "…")
+        #expect(RecordListView.shownBytes(of: 0..<1_000_004) == 0..<RowText.maxLength * 4)
+        #expect(RecordListView.shownBytes(of: 10..<20) == 10..<20)
+    }
+
+    @Test func aLineCutBeforeColoringEndsInAnEllipsis() {
+        let font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        #expect(RowText.attributed("[1, 2", isCut: true, grammar: JSONLLanguage().grammar, font: font).string == "[1, 2…")
+        #expect(RowText.attributed("[1, 2]", grammar: JSONLLanguage().grammar, font: font).string == "[1, 2]")
+    }
+
+    @Test func theHighlightIsNotPutOnTheEllipsis() async throws {
+        let list = try makeList("[\"" + String(repeating: "x", count: 5000) + "\"]\n")
+        #expect(await scanned(list))
+        list.highlight = LineMatch(line: 0, range: NSRange(location: RowText.maxLength, length: 1))
+        let past = try row(list, 0).content.attributedStringValue
+        #expect(past.attribute(.backgroundColor, at: RowText.maxLength, effectiveRange: nil) == nil)
+        list.highlight = LineMatch(line: 0, range: NSRange(location: RowText.maxLength - 1, length: 1))
+        let last = try row(list, 0).content.attributedStringValue
+        #expect(last.attribute(.backgroundColor, at: RowText.maxLength - 1, effectiveRange: nil) != nil)
+    }
+
+    @Test func copyKeepsTheFilesLineEndsInARunOfRows() async throws {
+        let list = try makeList("a\r\nb\r\nc\r\n")
+        #expect(await scanned(list))
+        list.tableView.selectRowIndexes(IndexSet([0, 1]), byExtendingSelection: false)
+        #expect(list.copiedText() == "a\r\nb")
+        list.tableView.selectRowIndexes(IndexSet([1, 2]), byExtendingSelection: false)
+        #expect(list.copiedText() == "b\r\nc")
+        list.tableView.selectRowIndexes(IndexSet([0, 2]), byExtendingSelection: false)
+        #expect(list.copiedText() == "a\nc")
+    }
+
+    @Test func copyRefusesTooMuchText() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        list.tableView.selectRowIndexes(IndexSet([0, 1]), byExtendingSelection: false)   // 16 bytes
+        #expect(list.copiedText(limit: 16) != nil)
+        #expect(list.copiedText(limit: 15) == nil)
+        list.tableView.selectRowIndexes(IndexSet([0, 3]), byExtendingSelection: false)   // 7 + "\n" + 5
+        #expect(list.copiedText(limit: 13) == "{\"a\":1}\n{bad}")
+        #expect(list.copiedText(limit: 12) == nil)
+        #expect(RecordListView.copyLimit == 64 << 20)
+    }
+
+    @Test func copyIsOffWithNothingSelected() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        let copy = NSMenuItem(title: "Copy", action: #selector(RecordTable.copy(_:)), keyEquivalent: "")
+        #expect(!list.tableView.validateMenuItem(copy))
+        list.select(line: 0)
+        #expect(list.tableView.validateMenuItem(copy))
+        // Other items are the table's to check.
+        let selectAll = NSMenuItem(title: "Select All", action: #selector(NSResponder.selectAll(_:)), keyEquivalent: "")
+        #expect(list.tableView.validateMenuItem(selectAll))
+    }
 }
