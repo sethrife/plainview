@@ -39,6 +39,40 @@ extension AppTests {
             return false
         }
 
+        @Test func unsavedChangesCanBeAskedFromAnyThread() async throws {
+            let (document, _) = try open("a")
+            edit(document, "ab")
+            // AppKit asks from its own queues while saving, as when quitting.
+            nonisolated(unsafe) let shared = document
+            let answers = await withCheckedContinuation { done in
+                DispatchQueue.global().async {
+                    // Through Objective-C, as AppKit asks, which is where Swift checks the thread.
+                    let names = ["hasUnautosavedChanges", "documentEdited"]
+                    done.resume(returning: names.map { shared.value(forKey: $0) as? Bool })
+                }
+            }
+            #expect(answers == [true, true])
+            #expect(document.hasUnautosavedChanges)
+        }
+
+        @Test func theFileLocationCanChangeOnAnyThread() async throws {
+            let (document, _) = try open("a", name: "a.txt")
+            var changes = 0
+            document.onTypeChange = { changes += 1 }
+            let moved = folder.appending(path: "b.json")
+            // AppKit sets it from a background queue while saving to a new place.
+            nonisolated(unsafe) let shared = document
+            await withCheckedContinuation { done in
+                DispatchQueue.global().async {
+                    shared.fileURL = moved
+                    done.resume()
+                }
+            }
+            #expect(await eventually { changes == 1 })
+            #expect(document.fileURL == moved)
+            #expect(document.bundle?.info.id == "json")
+        }
+
         @Test func sharedControllerIsOurs() { #expect(NSDocumentController.shared === testController) }
 
         @Test func savesByItselfAfterAPauseKeepingLineEndings() async throws {

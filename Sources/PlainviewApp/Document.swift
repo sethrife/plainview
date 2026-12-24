@@ -1,5 +1,6 @@
 import AppKit
 import PlainviewKit
+import Synchronization
 
 /// One open file or draft. Saves itself about a second after typing stops.
 public final class Document: NSDocument {
@@ -31,21 +32,25 @@ public final class Document: NSDocument {
 
     // AppKit notices edits through the undo manager, which is late (the end of the event) and can miss
     // edits after a reload. Counting edits here means no edit is ever mistaken for saved.
-    private var editCount = 0
-    private var writtenEditCount = 0
-    private var savedEditCount = 0
+    // AppKit also asks for unsaved changes from its own queues while saving, so the counts are behind a lock.
+    private struct EditCounts {
+        var edits = 0
+        var written = 0
+        var saved = 0
+    }
+    private nonisolated let counts = Mutex(EditCounts())
     /// The text as it is on disk, once read or saved. Nil when unknown, such as after keeping this version
     /// over a change on disk: the disk then holds something else, so matching it says nothing.
     private var diskText: String?
     private var writtenText: String?
 
-    public override var hasUnautosavedChanges: Bool { editCount != savedEditCount }
-    public override var isDocumentEdited: Bool { hasUnautosavedChanges }
+    public nonisolated override var hasUnautosavedChanges: Bool { counts.withLock { $0.edits != $0.saved } }
+    public nonisolated override var isDocumentEdited: Bool { hasUnautosavedChanges }
 
     /// Counts the edit at once, so quitting right away still saves it. Telling AppKit redraws the title bar,
     /// which must wait: laying out a text view in the middle of an edit crashes.
     private func markEdited() {
-        editCount += 1
+        counts.withLock { $0.edits += 1 }
         DispatchQueue.main.async { [weak self] in
             guard let self, self.hasUnautosavedChanges else { return }
             self.updateChangeCount(.changeDone)
@@ -57,9 +62,24 @@ public final class Document: NSDocument {
 
     public var isPlainviewDraft: Bool { drafts.contains(fileURL) }
 
-    public override var displayName: String! {
-        get { isPlainviewDraft ? DraftStore.name(for: textPrefixSource?(4096) ?? String(text.prefix(4096))) : super.displayName }
-        set { super.displayName = newValue }
+    /// A draft is named after its first line. AppKit also reads and sets this from a background queue while saving.
+    /// There the text can't be read, so the name comes from the file, and setting it waits for the main thread.
+    public nonisolated override var displayName: String! {
+        get {
+            guard Thread.isMainThread else { return fileURL.map { FileManager.default.displayName(atPath: $0.path) } ?? "Untitled" }
+            return MainActor.assumeIsolated { draftName ?? super.displayName }
+        }
+        set {
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { super.displayName = newValue }
+            } else {
+                DispatchQueue.main.async { super.displayName = newValue }
+            }
+        }
+    }
+
+    private var draftName: String? {
+        isPlainviewDraft ? DraftStore.name(for: textPrefixSource?(4096) ?? String(text.prefix(4096))) : nil
     }
 
     /// The text as last read from disk.
@@ -94,12 +114,21 @@ public final class Document: NSDocument {
         onTypeChange?()
     }
 
-    public override var fileURL: URL? {
+    /// AppKit sets this from a background queue while saving to a new place, so the change is handled on the main thread.
+    public nonisolated override var fileURL: URL? {
         didSet {
             guard fileURL != oldValue else { return }
-            if let fileURL, isPlainviewDraft { chosenType = drafts.type(of: fileURL) }
-            onTypeChange?()
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { fileURLDidChange() }
+            } else {
+                DispatchQueue.main.async { self.fileURLDidChange() }
+            }
         }
+    }
+
+    private func fileURLDidChange() {
+        if let fileURL, isPlainviewDraft { chosenType = drafts.type(of: fileURL) }
+        onTypeChange?()
     }
 
     func show(notice: String) { problem = .notice(notice) }
@@ -112,14 +141,14 @@ public final class Document: NSDocument {
         MainActor.assumeIsolated {
             self.loadedText = text
             self.format = format
-            self.savedEditCount = self.editCount
+            self.counts.withLock { $0.saved = $0.edits }
             self.diskText = text
             self.onReload?()
         }
     }
 
     public override func data(ofType typeName: String) throws -> Data {
-        writtenEditCount = editCount
+        counts.withLock { $0.written = $0.edits }
         let text = text
         writtenText = text
         return try TextFile.encode(text, as: format)
@@ -141,7 +170,7 @@ public final class Document: NSDocument {
     func textMayMatchDisk() {
         guard hasUnautosavedChanges, problem != .changedOnDisk, let diskText, text == diskText else { return }
         pendingSave?.cancel()
-        savedEditCount = editCount
+        counts.withLock { $0.saved = $0.edits }
         updateChangeCount(.changeCleared)
     }
 
@@ -168,7 +197,7 @@ public final class Document: NSDocument {
             } else {
                 // A notice stays until it is dismissed.
                 if case .notice = self.problem {} else { self.problem = nil }
-                self.savedEditCount = self.writtenEditCount
+                self.counts.withLock { $0.saved = $0.written }
                 self.diskText = self.writtenText
                 // The text now lives where the user chose, so the draft is no longer needed.
                 if operation == .saveAsOperation, let draft, draft != url { try? FileManager.default.removeItem(at: draft) }

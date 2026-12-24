@@ -128,6 +128,7 @@ public final class GutterView: NSRulerView {
     }
 
     // NSRulerView answers through the older accessibility methods, which would hide the controls.
+    // Overriding the older method is the only way in, so its deprecation warning stays.
     // AppKit asks on the main thread, though the method isn't marked so.
     public nonisolated override func accessibilityAttributeValue(_ attribute: NSAccessibility.Attribute) -> Any? {
         guard attribute == .children else { return super.accessibilityAttributeValue(attribute) }
@@ -189,9 +190,14 @@ private final class GutterControl: NSAccessibilityElement {
         setAccessibilityLabel(label)
     }
 
+    // Accessibility asks on the main thread, though the method isn't marked so.
     override func accessibilityFrame() -> NSRect {
-        guard let gutter, let window = gutter.window else { return .zero }
-        return window.convertToScreen(gutter.convert(frame, to: nil))
+        let frame = frame
+        let gutter = gutter
+        return MainActor.assumeIsolated {
+            guard let gutter, let window = gutter.window else { return .zero }
+            return window.convertToScreen(gutter.convert(frame, to: nil))
+        }
     }
 
     override func accessibilityPerformPress() -> Bool {
