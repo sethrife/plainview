@@ -13,8 +13,8 @@ import PlainviewKit
                               grammar: JSONLLanguage().grammar, font: .monospacedSystemFont(ofSize: 13, weight: .regular))
     }
 
-    func scanned(_ list: RecordListView) async -> Bool {
-        for _ in 0..<400 {
+    func scanned(_ list: RecordListView, tries: Int = 400) async -> Bool {
+        for _ in 0..<tries {
             if list.lines.isComplete { return true }
             try? await Task.sleep(for: .milliseconds(5))
         }
@@ -112,7 +112,6 @@ import PlainviewKit
         var reported: LineList?
         list.onScanned = { reported = $0 }
         #expect(await scanned(list))
-        try? await Task.sleep(for: .milliseconds(20))
         #expect(reported?.count == 4)
     }
 
@@ -279,5 +278,62 @@ import PlainviewKit
         #expect(!cell.number.isAccessibilityElement())
         #expect(!cell.content.isAccessibilityElement())
         #expect(!cell.dot.isAccessibilityElement())
+    }
+
+    // MARK: Files
+
+    @Test func filesLongerThanOneScanAreListedWhole() async throws {
+        // 9.9 MB in lines of 9 bytes: three scans, and the first ends inside a line.
+        let count = 1_100_000
+        let text = String(repeating: "{\"n\":12}\n", count: count - 1) + "[\"end\"]\n"
+        #expect(text.utf8.count > 2 * LineFile.chunkSize)
+        let list = try makeList(text)
+        let small = list.gutter
+        #expect(await scanned(list, tries: 2000))
+        #expect(list.lines.count == count)
+        #expect(list.tableView.numberOfRows == count)
+        let split = LineFile.chunkSize / 9   // the line the first scan ends in
+        #expect(try row(list, split).content.stringValue == "{\"n\":12}")
+        #expect(try row(list, count - 1).content.stringValue == "[\"end\"]")
+        #expect(list.gutter > small)
+    }
+
+    @Test func closingStopsScanning() async throws {
+        let list = try makeList()
+        var reported = false
+        list.onScanned = { _ in reported = true }
+        list.close()
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(!reported)
+        #expect(!list.lines.isComplete)
+    }
+
+    @Test func emptyFilesHaveNoRows() async throws {
+        for text in ["", "\u{FEFF}"] {
+            let list = try makeList(text)
+            #expect(await scanned(list))
+            #expect(list.numberOfRows(in: list.tableView) == 0)
+            #expect(list.tableView.numberOfRows == 0)
+        }
+    }
+
+    @Test func rowsLeaveOutLineEnds() async throws {
+        let list = try makeList("[1]\r\n{\"k\":2}\r\n\"last\"")
+        #expect(await scanned(list))
+        #expect(list.numberOfRows(in: list.tableView) == 3)
+        #expect(try row(list, 0).content.stringValue == "[1]")
+        #expect(try row(list, 1).content.stringValue == "{\"k\":2}")
+        #expect(try row(list, 2).content.stringValue == "\"last\"")
+    }
+
+    @Test func aNewFontSetsTheRowHeight() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        let before = list.tableView.rowHeight
+        let font = NSFont.monospacedSystemFont(ofSize: 22, weight: .regular)
+        list.font = font
+        #expect(list.tableView.rowHeight == ceil(font.ascender - font.descender + font.leading) + 4)
+        #expect(list.tableView.rowHeight > before)
+        #expect(try row(list, 0).content.attributedStringValue.attribute(.font, at: 0, effectiveRange: nil) as? NSFont == font)
     }
 }
