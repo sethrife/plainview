@@ -25,9 +25,21 @@ public enum LineSearch {
             for line in 0..<lines.count {
                 if line % 1000 == 0, isCancelled() { break }
                 let bytes = UnsafeRawBufferPointer(rebasing: raw[lines.byteRange(ofLine: line)])
-                if let folded, !contains(folded, in: bytes), isASCII(bytes) || !mayFoldToASCII(bytes) { continue }
-                // String's search, not NSString's: they differ around marks and joiners after ASCII,
-                // and the prefilter above is exact for String's.
+                if let folded {
+                    let start = firstIndex(of: folded, in: bytes)
+                    if isASCII(bytes) {
+                        // In ASCII a byte is a UTF-16 unit and a character, and only A–Z have another case,
+                        // so the first place the bytes match is String's match.
+                        guard let start else { continue }
+                        found.append(LineMatch(line: line, range: NSRange(location: start, length: folded.count)))
+                        if found.count >= limit { break }
+                        continue
+                    }
+                    if start == nil, !mayFoldToASCII(bytes) { continue }
+                }
+                // String's search, not NSString's, though it is several times faster: they differ around marks
+                // and joiners after ASCII, and for letters that fold to more than one, such as ᾳ, ﬆ and Å, even
+                // without marks. The prefilter above is exact for String's.
                 let text = String(decoding: bytes, as: UTF8.self)
                 guard let match = text.range(of: query, options: .caseInsensitive) else { continue }
                 found.append(LineMatch(line: line, range: NSRange(match, in: text)))
@@ -40,9 +52,9 @@ public enum LineSearch {
     /// Lowercases A–Z and leaves every other byte alone.
     private static func fold(_ byte: UInt8) -> UInt8 { byte &- 0x41 < 26 ? byte | 0x20 : byte }
 
-    /// Whether `bytes` contain `query`, which is folded, ignoring the case of A–Z.
-    private static func contains(_ query: [UInt8], in bytes: UnsafeRawBufferPointer) -> Bool {
-        guard let base = bytes.baseAddress, bytes.count >= query.count else { return false }
+    /// Where `bytes` first contain `query`, which is folded, ignoring the case of A–Z, or nil.
+    private static func firstIndex(of query: [UInt8], in bytes: UnsafeRawBufferPointer) -> Int? {
+        guard let base = bytes.baseAddress, bytes.count >= query.count else { return nil }
         let end = bytes.count - query.count + 1   // just after the last place a match can start
         let lower = query[0]
         let upper = lower &- 0x61 < 26 ? lower ^ 0x20 : lower
@@ -54,10 +66,10 @@ public enum LineSearch {
         var (nextLower, nextUpper) = (next(lower, from: 0), lower == upper ? end : next(upper, from: 0))
         while true {
             let start = min(nextLower, nextUpper)
-            guard start < end else { return false }
+            guard start < end else { return nil }
             var index = 1
             while index < query.count, fold(bytes[start + index]) == query[index] { index += 1 }
-            if index == query.count { return true }
+            if index == query.count { return start }
             if start == nextLower { nextLower = next(lower, from: start + 1) }
             if start == nextUpper { nextUpper = next(upper, from: start + 1) }
         }
