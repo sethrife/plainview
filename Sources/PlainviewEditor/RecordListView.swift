@@ -6,15 +6,21 @@ import PlainviewKit
 /// so saving and reloading work as for the other surfaces.
 @MainActor
 public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource, NSTableViewDelegate {
+    /// Holds the table, and the find bar over it.
     public let scrollView: NSScrollView
+    /// The document's text, never shown and not editable, so saving and reloading work as for the other surfaces.
     public let textView: NSTextView
+    /// One row per line.
     public let tableView: RecordTable
+    /// The table, which takes the focus in the window.
     public var focusView: NSView { tableView }
+    /// The lines found so far. Complete once scanning ends, when `onScanned` is called.
     public private(set) var lines: LineList
     private let grammar: Grammar?
     private let cache = NSCache<NSNumber, ShownRow>()
     private var scanTask: Task<Void, Never>?
 
+    /// The font of the rows' text. Changing it sets the row height and shows every row again.
     public var font: NSFont {
         didSet {
             guard font != oldValue else { return }
@@ -30,6 +36,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     var highlight: LineMatch? { didSet { updateRows() } }
     /// Where the line numbers end, wide enough for the number of the last row.
     private(set) var gutter = RecordRow.gutter(forRowCount: 0)
+    /// Called when the selection changes, with the first selected line, zero-based, or nil when none is.
     public var onSelectLine: ((Int?) -> Void)?
     /// Called once scanning has found every line.
     public var onScanned: ((LineList) -> Void)?
@@ -43,10 +50,13 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     /// Finds the matching lines, off the main thread. Slowed down in tests.
     var searcher: Searcher = { LineSearch.lines(containing: $0, in: $1, limit: $2, isCancelled: $3) }
 
+    /// The first selected line, zero-based, or nil when none is.
     public var selectedLine: Int? { tableView.selectedRow >= 0 ? tableView.selectedRow : nil }
     /// A line to select once scanning reaches it, or ends.
     private var pendingLine: Int?
 
+    /// Lists the lines of `file`, which scanning finds in the background, starting now.
+    /// `text` is the document's text, kept for saving; `grammar` colors the rows.
     public init(file: LineFile, text: String, grammar: Grammar?, font: NSFont) {
         lines = LineList(file: file)
         self.grammar = grammar
@@ -85,7 +95,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         startScan()
     }
 
-    /// Stops scanning, such as when the window replaces this surface.
+    /// Stops scanning and searching, such as when the window replaces this surface. Nothing changes after this.
     public func close() {
         scanTask?.cancel()
         cancelSearch()
@@ -103,7 +113,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
             var offset = file.bodyStart
             while offset < file.data.count {
                 let start = offset
-                let end = min(start + (4 << 20), file.data.count)
+                let end = min(start + LineFile.chunkSize, file.data.count)
                 let breaks = await Task.detached(priority: .userInitiated) { file.lineBreaks(in: start..<end) }.value
                 guard let self, !Task.isCancelled else { return }
                 lines.add(breaks, through: end)
@@ -158,6 +168,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         }
     }
 
+    /// Shows the find bar and puts the focus in its field. Opening it again searches for the query left in the field.
     public func showFind() {
         scrollView.findBarView = findBar
         if !scrollView.isFindBarVisible {
@@ -245,12 +256,14 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         }
     }
 
+    /// Selects the next matching line after the selection, wrapping to the first. Beeps when there is none.
     public func findNext() {
         let current = selectedLine ?? -1
         guard let match = matches.first(where: { $0.line > current }) ?? matches.first else { return NSSound.beep() }
         reveal(match)
     }
 
+    /// Selects the previous matching line before the selection, wrapping to the last. Beeps when there is none.
     public func findPrevious() {
         let current = selectedLine ?? Int.max
         guard let match = matches.last(where: { $0.line < current }) ?? matches.last else { return NSSound.beep() }
@@ -264,8 +277,10 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
 
     // MARK: Rows
 
+    /// The lines found so far.
     public func numberOfRows(in tableView: NSTableView) -> Int { lines.count }
 
+    /// A row showing the line's number, colored text and problem.
     public func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let cell = tableView.makeView(withIdentifier: RecordRow.identifier, owner: nil) as? RecordRow ?? RecordRow()
         show(row, in: cell)
@@ -289,6 +304,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         cell.show(line: row, text: text, problem: problems[row], gutter: gutter)
     }
 
+    /// Reports the new selection, which replaces a line waiting for the scan.
     public func tableViewSelectionDidChange(_ notification: Notification) {
         // A row chosen meanwhile replaces a line waiting for the scan.
         pendingLine = nil
@@ -385,7 +401,7 @@ private final class ShownRow {
 public final class RecordTable: NSTableView, NSMenuItemValidation {
     /// The text to copy, or nil when there is too much of it.
     var copiedText: (() -> String?)?
-    /// Set by the list in Task 5. Find, Find Next and Find Previous.
+    /// Find, Find Next and Find Previous, handled by the list.
     var onFind: ((NSTextFinder.Action) -> Void)?
     static let findActions: [NSTextFinder.Action] = [.showFindInterface, .nextMatch, .previousMatch]
 
@@ -399,13 +415,14 @@ public final class RecordTable: NSTableView, NSMenuItemValidation {
         NSPasteboard.general.setString(text, forType: .string)
     }
 
-    // NSResponder declares this; text views handle it themselves, the table hands it to the list.
+    /// Hands Find, Find Next and Find Previous to the list. NSResponder declares this; text views handle it themselves.
     public override func performTextFinderAction(_ sender: Any?) {
         guard let item = sender as? NSValidatedUserInterfaceItem, let action = NSTextFinder.Action(rawValue: item.tag),
               Self.findActions.contains(action) else { return }
         onFind?(action)
     }
 
+    /// Copy needs a selected row; the Find items need the list.
     public func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
         case #selector(copy(_:)): !selectedRowIndexes.isEmpty
@@ -486,6 +503,7 @@ public final class RecordRow: NSTableCellView {
         setAccessibilityLabel("Line \(line + 1): \(text.string)" + (problem.map { ". \($0.message)" } ?? ""))
     }
 
+    /// Emphasized in a selected row, which shows the text in one color.
     public override var backgroundStyle: NSView.BackgroundStyle {
         didSet { showText() }
     }

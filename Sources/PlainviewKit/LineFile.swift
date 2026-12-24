@@ -2,7 +2,7 @@ import Foundation
 
 /// A file of lines, mapped into memory instead of read. Lines end at `\n`. Files must be under 4 GB.
 public struct LineFile: Sendable {
-    /// How many bytes `LineList.scanAll()` scans at a time.
+    /// How many bytes a scan reads at a time: `LineList.scanAll()`, and the record list's scan in the background.
     public static let chunkSize = 4 << 20
 
     public enum Failure: Error, Equatable {
@@ -71,7 +71,9 @@ public struct LineList: Sendable {
         scanned = max(scanned, min(end, file.data.count))
     }
 
-    /// Scans the next `length` bytes. False when there was nothing left to scan.
+    /// Scans the next `length` bytes, on the calling thread. False when there was nothing left to scan.
+    /// For synchronous callers, such as tests: the record list scans in the background with
+    /// `LineFile.lineBreaks(in:)` and adds what it finds with `add(_:through:)`.
     @discardableResult
     public mutating func scan(next length: Int) -> Bool {
         precondition(length > 0, "Scan at least one byte.")
@@ -81,7 +83,8 @@ public struct LineList: Sendable {
         return true
     }
 
-    /// Scans the rest of the file, `LineFile.chunkSize` bytes at a time.
+    /// Scans the rest of the file, `LineFile.chunkSize` bytes at a time, on the calling thread.
+    /// For synchronous callers; the record list scans in the background with `LineFile.lineBreaks(in:)`.
     public mutating func scanAll() {
         while scan(next: LineFile.chunkSize) {}
     }
