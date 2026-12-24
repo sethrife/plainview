@@ -530,6 +530,17 @@ import PlainviewKit
         #expect(list.selectedLine == 0)
     }
 
+    @Test func theSearchAfterScanningKeepsALineThatWaitedForTheScan() async throws {
+        let list = try makeList()
+        list.showFind()
+        list.findBar.field.stringValue = "a"   // lines 1 and 4
+        #expect(!list.lines.isComplete)
+        list.select(line: 1)   // as from Go to Line, before the scan
+        #expect(await scanned(list))
+        #expect(await eventually { list.findBar.count.stringValue == "2 lines" })
+        #expect(list.selectedLine == 1)
+    }
+
     @Test func searchingIsShownOnlyWhenTheSearchTakesAWhile() async throws {
         let list = try makeList()
         #expect(await scanned(list))

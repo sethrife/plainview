@@ -54,6 +54,8 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     public var selectedLine: Int? { tableView.selectedRow >= 0 ? tableView.selectedRow : nil }
     /// A line to select once scanning reaches it, or ends.
     private var pendingLine: Int?
+    /// Whether a line waited for the scan, such as from Go to Line. The search after scanning then leaves the selection.
+    private var aLineWaitedForTheScan = false
 
     /// Lists the lines of `file`, which scanning finds in the background, starting now.
     /// `text` is the document's text, kept for saving; `grammar` colors the rows.
@@ -127,8 +129,10 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
             updateGutter(rowCount: lines.count)
             selectPendingLine()
             onScanned?(lines)
-            // Only the lines found so far were searched.
-            if scrollView.isFindBarVisible, !findBar.field.stringValue.isEmpty { await find(findBar.field.stringValue) }
+            // Only the lines found so far were searched. A line that waited for the scan stays selected.
+            if scrollView.isFindBarVisible, !findBar.field.stringValue.isEmpty {
+                await find(findBar.field.stringValue, movesSelection: !aLineWaitedForTheScan)
+            }
         }
     }
 
@@ -200,6 +204,11 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
 
     /// Searches every line found so far in the background, then selects the first match at or after the selection.
     public func find(_ query: String) async {
+        await find(query, movesSelection: true)
+    }
+
+    /// Searches, then selects a match unless `movesSelection` is false, which only updates the matches and the count.
+    private func find(_ query: String, movesSelection: Bool) async {
         searchTask?.cancel()
         guard !query.isEmpty else {
             searchTask = nil
@@ -228,6 +237,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         searchTask = nil
         matches = found
         findBar.show(count: Self.countText(found.count, limit: limit, isComplete: lines.isComplete))
+        guard movesSelection else { return }
         // From the selected line, or the highlighted one: that line while it matches, so typing more
         // or searching again after scanning stays put, or else the next line that does.
         let anchor = selectedLine ?? highlight?.line ?? 0
@@ -357,6 +367,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     public func select(line: Int) {
         guard line < lines.count || lines.isComplete else {
             pendingLine = line
+            aLineWaitedForTheScan = true
             return
         }
         pendingLine = nil
