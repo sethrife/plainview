@@ -1,10 +1,11 @@
 import AppKit
 
 /// The record list's find bar: a search field, how many lines match, Previous, Next and Done.
-/// The standard find bar only works with text views.
+/// The standard find bar only works with text views. It takes Find, Find Next and Find Previous
+/// from the menu while the field has focus.
 @MainActor
-final class ListFindBar: NSView, NSSearchFieldDelegate {
-    let field = NSSearchField()
+final class ListFindBar: NSView, NSSearchFieldDelegate, NSMenuItemValidation {
+    let field = FindField()
     let count = NSTextField(labelWithString: "")
     private let steps = NSSegmentedControl()
     private let done = NSButton(title: "Done", target: nil, action: nil)
@@ -59,4 +60,50 @@ final class ListFindBar: NSView, NSSearchFieldDelegate {
     }
 
     @objc private func close(_ sender: Any?) { onDone?() }
+
+    // MARK: The Find menu
+
+    static let findActions: [NSTextFinder.Action] = [.showFindInterface, .nextMatch, .previousMatch]
+
+    /// NSResponder declares this. The field's editor passes it on to here, after the field.
+    @objc override func performTextFinderAction(_ sender: Any?) {
+        guard let item = sender as? NSValidatedUserInterfaceItem, let action = NSTextFinder.Action(rawValue: item.tag) else { return }
+        switch action {
+        case .nextMatch: onNext?()
+        case .previousMatch: onPrevious?()
+        case .showFindInterface: field.selectText(nil)   // to type over the query
+        default: break
+        }
+    }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        guard item.action == #selector(performTextFinderAction(_:)) else { return true }
+        return NSTextFinder.Action(rawValue: item.tag).map(Self.findActions.contains) == true
+    }
+}
+
+/// The find bar's search field. Its editor leaves the Find menu to the bar.
+final class FindField: NSSearchField {
+    override class var cellClass: AnyClass? {
+        get { FindFieldCell.self }
+        set {}
+    }
+}
+
+final class FindFieldCell: NSSearchFieldCell {
+    private lazy var editor: FindFieldEditor = {
+        let editor = FindFieldEditor()
+        editor.isFieldEditor = true
+        return editor
+    }()
+
+    override func fieldEditor(for controlView: NSView) -> NSTextView? { editor }
+}
+
+/// A field editor, which as a text view would take the Find menu and turn it off, as it has no find bar of its own.
+/// Without it the menu goes on along the responder chain, to the find bar.
+final class FindFieldEditor: NSTextView {
+    override func responds(to selector: Selector!) -> Bool {
+        selector == #selector(performTextFinderAction(_:)) ? false : super.responds(to: selector)
+    }
 }

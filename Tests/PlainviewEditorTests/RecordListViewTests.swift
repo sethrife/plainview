@@ -460,14 +460,58 @@ import PlainviewKit
         #expect(list.selectedLine == 3)
     }
 
+    /// A Find menu item, as the app's menu has.
+    func item(_ action: NSTextFinder.Action) -> NSMenuItem {
+        let item = NSMenuItem(title: "", action: #selector(NSResponder.performTextFinderAction(_:)), keyEquivalent: "")
+        item.tag = action.rawValue
+        return item
+    }
+
+    /// The object the menu sends `item`'s action to: `NSApp.target(forAction:to:from:)`, which looks in the key window.
+    /// A test's window can't become key, so then the first responder in `window`'s chain that takes the action, as AppKit finds it.
+    func target(of item: NSMenuItem, in window: NSWindow) throws -> AnyObject? {
+        let action = try #require(item.action)
+        if NSApp.keyWindow === window { return NSApp.target(forAction: action, to: nil, from: item) as AnyObject? }
+        var responder = window.firstResponder
+        while let next = responder, !next.responds(to: action) { responder = next.nextResponder }
+        return responder
+    }
+
+    @Test func theFindMenuWorksInTheFindField() async throws {
+        let list = try makeList("ada\nx\nada\n")
+        #expect(await scanned(list))
+        let window = inWindow(list)
+        list.showFind()
+        let editor = try #require(window.firstResponder as? NSTextView)
+        #expect(editor.delegate === list.findBar.field)   // the field's editor
+        list.findBar.field.stringValue = "ada"
+        await list.find("ada")
+        #expect(list.selectedLine == 0)
+        let next = item(.nextMatch)
+        let target = try #require(try self.target(of: next, in: window))
+        #expect(target === list.findBar)
+        #expect(list.findBar.validateMenuItem(next))
+        #expect(NSApp.sendAction(#selector(NSResponder.performTextFinderAction(_:)), to: target, from: next))
+        #expect(list.selectedLine == 2)
+        let previous = item(.previousMatch)
+        #expect(try self.target(of: previous, in: window) === list.findBar)
+        #expect(list.findBar.validateMenuItem(previous))
+        list.findBar.performTextFinderAction(previous)
+        #expect(list.selectedLine == 0)
+        // Find selects the query, to type over it.
+        let find = item(.showFindInterface)
+        #expect(list.findBar.validateMenuItem(find))
+        editor.setSelectedRange(NSRange(location: 3, length: 0))
+        list.findBar.performTextFinderAction(find)
+        let focused = try #require(window.firstResponder as? NSTextView)
+        #expect(focused.selectedRange() == NSRange(location: 0, length: 3))
+        #expect(!list.findBar.validateMenuItem(item(.showReplaceInterface)))
+        #expect(!list.findBar.validateMenuItem(item(.setSearchString)))
+    }
+
     @Test func theFindMenuWorksInTheTable() async throws {
         let list = try makeList()
         #expect(await scanned(list))
-        func item(_ action: NSTextFinder.Action) -> NSMenuItem {
-            let item = NSMenuItem(title: "", action: #selector(NSResponder.performTextFinderAction(_:)), keyEquivalent: "")
-            item.tag = action.rawValue
-            return item
-        }
         #expect(list.tableView.validateMenuItem(item(.showFindInterface)))
         #expect(list.tableView.validateMenuItem(item(.nextMatch)))
         #expect(!list.tableView.validateMenuItem(item(.showReplaceInterface)))
