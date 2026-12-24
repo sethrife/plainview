@@ -160,6 +160,46 @@ extension AppTests {
             #expect((testController.documents.first as? Document)?.text == "\n  Shopping list\nmilk")
         }
 
+        func openFile(_ url: URL) async throws -> Document {
+            try await withCheckedThrowingContinuation { done in
+                testController.openDocument(withContentsOf: url, display: false) { document, _, error in
+                    if let document = document as? Document { done.resume(returning: document) } else {
+                        done.resume(throwing: error ?? CocoaError(.fileReadUnknown))
+                    }
+                }
+            }
+        }
+
+        @Test func openingAFileReplacesTheEmptyLaunchDraft() async throws {
+            testController.openDraftsAtLaunch(display: false)
+            let launch = try #require(testController.documents.first as? Document)
+            let (_, url) = try open("hello", name: "b.txt")
+            testController.removeDocument(try #require(testController.document(for: url)))
+            let opened = try await openFile(url)
+            #expect(testController.documents.map { $0 as AnyObject }.contains { $0 === opened })
+            #expect(!testController.documents.map { $0 as AnyObject }.contains { $0 === launch })
+            #expect(testController.drafts.all().isEmpty)
+        }
+
+        @Test func aLaunchDraftWithTextStays() async throws {
+            testController.openDraftsAtLaunch(display: false)
+            let launch = try #require(testController.documents.first as? Document)
+            edit(launch, "notes")
+            let (_, url) = try open("hello", name: "b.txt")
+            testController.removeDocument(try #require(testController.document(for: url)))
+            _ = try await openFile(url)
+            #expect(testController.documents.map { $0 as AnyObject }.contains { $0 === launch })
+        }
+
+        @Test func emptyTabsTheUserMadeStay() async throws {
+            testController.newDocument(nil)
+            let made = try #require(testController.documents.last as? Document)
+            let (_, url) = try open("hello", name: "b.txt")
+            testController.removeDocument(try #require(testController.document(for: url)))
+            _ = try await openFile(url)
+            #expect(testController.documents.map { $0 as AnyObject }.contains { $0 === made })
+        }
+
         @Test func emptyDraftsDisappearOnClose() throws {
             let draft = try testController.openDraft(testController.drafts.create(), display: false)
             draft.close()

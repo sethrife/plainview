@@ -4,6 +4,8 @@ import AppKit
 public final class DocumentController: NSDocumentController {
     public let drafts: DraftStore
     private var lastDeleted: URL?
+    /// The empty draft made because nothing else was open. Opening a file replaces it while it is still empty.
+    private weak var launchDraft: Document?
 
     public init(drafts: DraftStore) {
         self.drafts = drafts
@@ -50,6 +52,23 @@ public final class DocumentController: NSDocumentController {
         return document
     }
 
+    /// Opens a file, then closes the launch draft if nothing was typed in it.
+    public override func openDocument(withContentsOf url: URL, display displayDocument: Bool,
+                                      completionHandler: @escaping (NSDocument?, Bool, (any Error)?) -> Void) {
+        super.openDocument(withContentsOf: url, display: displayDocument) { [weak self] document, wasOpen, error in
+            if let document { self?.replaceLaunchDraft(with: document) }
+            completionHandler(document, wasOpen, error)
+        }
+    }
+
+    /// Closes the launch draft once another document is open, unless it has text.
+    func replaceLaunchDraft(with document: NSDocument) {
+        guard let draft = launchDraft, draft !== document else { return }
+        launchDraft = nil
+        // Closing an empty draft also deletes its file.
+        if draft.text.isEmpty { draft.close() }
+    }
+
     public override func newDocument(_ sender: Any?) {
         do { try openDraft(drafts.create()) } catch { presentError(error) }
     }
@@ -60,7 +79,7 @@ public final class DocumentController: NSDocumentController {
             try? FileManager.default.removeItem(at: url)
         }
         for url in drafts.all() { _ = try? openDraft(url, display: display) }
-        if documents.isEmpty, let url = try? drafts.create() { _ = try? openDraft(url, display: display) }
+        if documents.isEmpty, let url = try? drafts.create() { launchDraft = try? openDraft(url, display: display) }
     }
 
     private func isEmpty(_ url: URL) -> Bool {

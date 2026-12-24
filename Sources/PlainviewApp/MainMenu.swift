@@ -194,7 +194,7 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
 
     @objc private func openDraft(_ item: NSMenuItem) {
         guard let url = item.representedObject as? URL else { return }
-        do { try controller.openDraft(url) } catch { controller.presentError(error) }
+        do { controller.replaceLaunchDraft(with: try controller.openDraft(url)) } catch { controller.presentError(error) }
     }
 
     @objc private func deleteDraft(_ sender: Any?) {
