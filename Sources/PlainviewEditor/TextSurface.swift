@@ -5,6 +5,12 @@ import AppKit
 public protocol TextSurface: AnyObject {
     var scrollView: NSScrollView { get }
     var textView: NSTextView { get }
+    /// The view that takes keyboard focus. The text view, except for the record list.
+    var focusView: NSView { get }
+}
+
+extension TextSurface {
+    public var focusView: NSView { textView }
 }
 
 /// A plain editing area on TextKit 1, which stays fast with very large files.
