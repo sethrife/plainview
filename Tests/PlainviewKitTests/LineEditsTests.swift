@@ -27,6 +27,16 @@ struct LineEditsTests {
         #expect(edits.isEmpty)
     }
 
+    @Test func aChangeCanBeRemoved() throws {
+        var edits = LineEdits()
+        edits.replace(line: 0, with: "x", original: "a")
+        edits.set(line: 2, to: "c")
+        edits.removeChange(line: 0)
+        edits.removeChange(line: 2)
+        edits.removeChange(line: 5)   // nothing to remove
+        #expect(edits.isEmpty)
+    }
+
     @Test func savedChangesAreRemovedAndLaterOnesKept() throws {
         var saved = LineEdits()
         saved.replace(line: 0, with: "x", original: "a")

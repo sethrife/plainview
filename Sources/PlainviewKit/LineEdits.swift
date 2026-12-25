@@ -43,6 +43,11 @@ public struct LineEdits: Sendable, Equatable {
         replaced[line] = text
     }
 
+    /// Removes any change to a line, whatever its text, such as a change left behind once its text is on disk.
+    public mutating func removeChange(line: Int) {
+        replaced[line] = nil
+    }
+
     private static func checkLine(_ text: String, mayEndInCR: Bool) {
         precondition(!text.utf8.contains(0x0A), "A line can't hold a line break.")
         precondition(mayEndInCR || text.utf8.last != 0x0D, "A line can't end in a carriage return.")
