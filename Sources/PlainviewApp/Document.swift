@@ -52,6 +52,10 @@ public final class Document: NSDocument {
     /// over a change on disk: the disk then holds something else, so matching it says nothing.
     private var diskText: String?
     private var writtenText: String?
+    /// In line mode, where `diskText` isn't kept, whether the disk may hold something other than the mapped file, such
+    /// as after keeping this version over a change on disk or trying a failed save again, until a save works: having no
+    /// changes left then says nothing.
+    private var isDiskUnknown = false
 
     public nonisolated override var hasUnautosavedChanges: Bool { counts.withLock { $0.edits != $0.saved } }
     public nonisolated override var isDocumentEdited: Bool { hasUnautosavedChanges }
@@ -189,6 +193,7 @@ public final class Document: NSDocument {
             self.format = format
             self.counts.withLock { $0.saved = $0.edits }
             self.diskText = nil
+            self.isDiskUnknown = false
             self.onReload?()
         }
     }
@@ -202,6 +207,7 @@ public final class Document: NSDocument {
             self.format = format
             self.counts.withLock { $0.saved = $0.edits }
             self.diskText = text
+            self.isDiskUnknown = false
             self.onReload?()
         }
     }
@@ -227,6 +233,7 @@ public final class Document: NSDocument {
         loadedText = ""
         self.format = format
         diskText = nil
+        isDiskUnknown = false
         return true
     }
 
@@ -243,6 +250,7 @@ public final class Document: NSDocument {
         loadedText = text
         self.format = format
         diskText = text
+        isDiskUnknown = false
         return true
     }
 
@@ -309,10 +317,10 @@ public final class Document: NSDocument {
 
     /// In line mode, with no changes and no changed expanded record, the document matches the disk again.
     /// Not while a save in line mode is writing: the change it writes isn't on disk yet, and once it is, what is left
-    /// (`linesSaved`) brings the file's old text back as a change to save.
+    /// (`linesSaved`) brings the file's old text back as a change to save. Nor while what the disk holds is unknown.
     func linesMayMatchDisk() {
-        guard isLineMode, hasUnautosavedChanges, problem != .changedOnDisk, lineEdits.isEmpty, !isWritingLines,
-              expandedLinesSource?().isEmpty ?? true else { return }
+        guard isLineMode, hasUnautosavedChanges, problem != .changedOnDisk, !isDiskUnknown, lineEdits.isEmpty,
+              !isWritingLines, expandedLinesSource?().isEmpty ?? true else { return }
         pendingSave?.cancel()
         counts.withLock { $0.saved = $0.edits }
         updateChangeCount(.changeCleared)
@@ -565,6 +573,7 @@ public final class Document: NSDocument {
                     // Saved first, so the window sees the saved state when the problem changes.
                     let written = snapshot?.written
                     self.counts.withLock { $0.saved = written ?? $0.written }
+                    self.isDiskUnknown = false
                     // A save in line mode may end after the document left line mode, as on a Save As to a type without
                     // records. Leaving needs every change saved, so the text it decoded, now `diskText`, is what was written.
                     if snapshot == nil || self.isLineMode { self.diskText = self.writtenText }
@@ -597,6 +606,7 @@ public final class Document: NSDocument {
 
     func retrySave() {
         diskText = nil
+        isDiskUnknown = true
         markEdited()
         saveNow()
     }
@@ -641,6 +651,7 @@ public final class Document: NSDocument {
         fileModificationDate = diskDate
         problem = nil
         diskText = nil
+        isDiskUnknown = true
         markEdited()
         saveNow()
     }

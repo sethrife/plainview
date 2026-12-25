@@ -595,6 +595,33 @@ extension AppTests {
             #expect(document.text == Self.expected(changing: 3, to: "{}"))
         }
 
+        @Test func keepingMineLeavesTheDocumentEditedUntilASaveWorks() async throws {
+            let document = try open()
+            scanned(document)
+            let original = document.lines!.text(ofLine: 3)
+            document.replaceLine(3, with: "{}")
+            try await Task.sleep(for: .milliseconds(20))
+            try Data((Self.contents + "{\"new\":1}\n").utf8).write(to: document.fileURL!)
+            document.checkDisk()
+            #expect(document.problem == .changedOnDisk)
+            try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+            document.keepMine()
+            #expect(await waitUntil { if case .saveFailed = document.problem { true } else { false } })
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+            // Undone, the changes are gone, but the disk holds the other program's text, not the lines mapped.
+            document.replaceLine(3, with: original)
+            #expect(document.lineEdits.isEmpty)
+            #expect(document.hasUnautosavedChanges)
+            await saved(document)
+            #expect(!document.hasUnautosavedChanges)
+            #expect(try String(contentsOf: document.fileURL!, encoding: .utf8) == Self.contents)
+            // Once a save has worked, undoing every change clears Edited again.
+            document.replaceLine(4, with: "{}")
+            document.replaceLine(4, with: document.lines!.text(ofLine: 4))
+            #expect(!document.hasUnautosavedChanges)
+        }
+
         @Test func aCancelledSaveIsNotAFailure() {
             #expect(Document.problem(afterSaving: CocoaError(.userCancelled)) == nil)
             #expect(Document.problem(afterSaving: CocoaError(.fileWriteNoPermission)) != nil)
