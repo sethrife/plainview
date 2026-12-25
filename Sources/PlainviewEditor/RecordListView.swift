@@ -479,7 +479,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     public func tableView(_ tableView: NSTableView, selectionIndexesForProposedSelection proposed: IndexSet) -> IndexSet {
         guard !rows.expansions.isEmpty else { return proposed }
         let current = tableView.selectedRowIndexes
-        let isClick = NSApp.currentEvent?.type == .leftMouseDown
+        let isClick = NSApp?.currentEvent?.type == .leftMouseDown
         let count = numberOfRows(in: tableView)
         var chosen = IndexSet()
         for row in proposed {
