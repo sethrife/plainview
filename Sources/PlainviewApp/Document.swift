@@ -352,13 +352,15 @@ public final class Document: NSDocument {
     }
 
     /// Finds the save in line mode this write is for: the first not yet written to the same place in the same way,
-    /// and failing that, in the same way. `write(to:ofType:)`, called from here on this thread, writes its snapshot.
+    /// and failing that, in the same way, but only away from the main thread, where AppKit writes the saves this
+    /// document started. A write on the main thread to another place, such as Duplicate's, never takes another save's
+    /// snapshot. `write(to:ofType:)`, called from here on this thread, writes the snapshot found.
     public override nonisolated func writeSafely(to url: URL, ofType typeName: String,
                                                  for saveOperation: NSDocument.SaveOperationType) throws {
         let snapshot = lineSaves.withLock { saves -> LineSnapshot? in
             let waiting = saves.indices.filter { !saves[$0].isClaimed && saves[$0].operation == saveOperation }
             guard let index = waiting.first(where: { saves[$0].url.standardizedFileURL == url.standardizedFileURL })
-                    ?? waiting.first else { return nil }
+                    ?? (Thread.isMainThread ? nil : waiting.first) else { return nil }
             saves[index].isClaimed = true
             return saves[index].snapshot
         }

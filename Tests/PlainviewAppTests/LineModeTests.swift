@@ -452,6 +452,25 @@ extension AppTests {
             #expect(document.hasUnautosavedChanges)
         }
 
+        @Test func aWriteOnTheMainThreadNeverTakesAnotherSavesSnapshot() async throws {
+            let document = try open()
+            scanned(document)
+            document.replaceLine(1, with: "{}")
+            let copy = folder.appending(path: "copy.jsonl")
+            var copyError: (any Error)?
+            var copied = false
+            document.save(to: copy, ofType: "public.data", for: .saveToOperation) { copyError = $0; copied = true }
+            document.replaceLine(2, with: "[]")
+            // As Duplicate writes, on the main thread, to another place: with what the document holds now, never with
+            // the snapshot of a save under way in the same way.
+            let duplicate = folder.appending(path: "duplicate.jsonl")
+            try document.writeSafely(to: duplicate, ofType: "public.data", for: .saveToOperation)
+            #expect(try String(contentsOf: duplicate, encoding: .utf8) == Self.expected([1: "{}", 2: "[]"]))
+            #expect(await waitUntil { copied })
+            #expect(copyError == nil)
+            #expect(try String(contentsOf: copy, encoding: .utf8) == Self.expected(changing: 1, to: "{}"))
+        }
+
         @Test func aFailedSaveKeepsTheChangesAndTheNextOneWorks() async throws {
             let document = try open()
             scanned(document)
