@@ -111,5 +111,255 @@ extension AppTests {
             #expect(!document.isPlainviewDraft)
             #expect(document.displayName == "big.jsonl")
         }
+
+        // MARK: Saving
+
+        /// Completes the document's list, as the window's scan does.
+        func scanned(_ document: Document) {
+            var lines = document.lines!
+            lines.scanAll()
+            document.linesScanned(lines)
+        }
+
+        func saved(_ document: Document) async {
+            await withCheckedContinuation { done in document.saveNow { done.resume() } }
+        }
+
+        func save(_ document: Document, to url: URL, for operation: NSDocument.SaveOperationType) async -> (any Error)? {
+            await withCheckedContinuation { done in
+                document.save(to: url, ofType: "public.data", for: operation) { done.resume(returning: $0) }
+            }
+        }
+
+        static func expected(changing line: Int, to text: String) -> String {
+            var expected = contents.split(separator: "\n", omittingEmptySubsequences: false)
+            expected[line] = Substring(text)
+            return expected.joined(separator: "\n")
+        }
+
+        @Test func savingWritesOnlyTheChangedLine() async throws {
+            let document = try open()
+            scanned(document)
+            let before = try Data(contentsOf: document.fileURL!)
+            document.replaceLine(5, with: "{\"id\":5}")
+            #expect(document.hasUnautosavedChanges)
+            await saved(document)
+            #expect(!document.hasUnautosavedChanges)
+            let after = try Data(contentsOf: document.fileURL!)
+            #expect(String(decoding: after, as: UTF8.self) == Self.expected(changing: 5, to: "{\"id\":5}"))
+            #expect(after.count == before.count - Self.record(5).utf8.count + 8)
+            // The document now maps the new file and has no changes left.
+            #expect(document.lineEdits.isEmpty)
+            #expect(document.lines?.text(ofLine: 5) == "{\"id\":5}")
+            #expect(document.lines?.isComplete == true)
+            #expect(document.problem == nil)
+        }
+
+        @Test func aSaveTellsTheWindowOnceTheNewFileIsMapped() async throws {
+            let document = try open()
+            scanned(document)
+            let old = document.lines!.file.id
+            var mapped: [UUID] = []
+            document.onLinesSaved = { mapped.append(document.lines!.file.id) }
+            document.replaceLine(1, with: "{}")
+            await saved(document)
+            #expect(mapped.count == 1)
+            #expect(mapped.first != old)
+        }
+
+        @Test func changesMadeDuringASaveAreKept() async throws {
+            let document = try open()
+            scanned(document)
+            document.replaceLine(1, with: "{}")
+            let save = Task { await saved(document) }
+            document.replaceLine(2, with: "[]")   // after the snapshot
+            await save.value
+            #expect(document.lineEdits.changedLines == [2] || document.lineEdits.isEmpty)
+            await saved(document)
+            #expect(document.lines?.text(ofLine: 2) == "[]")
+        }
+
+        @Test func aChangeMadeWhileTheSnapshotIsTakenIsKept() async throws {
+            let document = try open()
+            scanned(document)
+            document.replaceLine(1, with: "{}")
+            var once = true
+            // The window's expanded lines are asked for while the snapshot is taken: change a line then.
+            document.expandedLinesSource = {
+                if once { once = false; document.replaceLine(2, with: "[]") }
+                return [:]
+            }
+            await saved(document)
+            #expect(document.lines?.text(ofLine: 1) == "{}")
+            #expect(document.lines?.text(ofLine: 2) == Self.record(2))
+            #expect(document.lineEdits.changedLines == [2])
+            #expect(document.hasUnautosavedChanges)
+            await saved(document)
+            #expect(document.lines?.text(ofLine: 2) == "[]")
+            #expect(!document.hasUnautosavedChanges)
+        }
+
+        @Test func expandedRecordsAreSavedAsOneLine() async throws {
+            let document = try open()
+            scanned(document)
+            document.expandedLinesSource = { [3: "{\"id\":3,\"x\":true}"] }
+            document.textDidChange()   // as the window does when an expanded record is edited
+            await saved(document)
+            #expect(document.lines?.text(ofLine: 3) == "{\"id\":3,\"x\":true}")
+            // The record holds the line: no change is left to bring the old text back.
+            #expect(document.lineEdits.isEmpty)
+            #expect(!document.hasUnautosavedChanges)
+        }
+
+        @Test func anExpandedRecordWinsOverAnOlderChangeToItsLine() async throws {
+            let document = try open()
+            scanned(document)
+            document.replaceLine(3, with: "{\"old\":1}")
+            document.expandedLinesSource = { [3: "{\"new\":1}"] }
+            await saved(document)
+            #expect(document.lines?.text(ofLine: 3) == "{\"new\":1}")
+            #expect(document.lineEdits.isEmpty)
+        }
+
+        @Test func undoingEveryChangeClearsEdited() throws {
+            let document = try open()
+            scanned(document)
+            let original = document.lines!.text(ofLine: 7)
+            document.replaceLine(7, with: "{}")
+            #expect(document.isDocumentEdited)
+            document.replaceLine(7, with: original)
+            #expect(!document.hasUnautosavedChanges)
+        }
+
+        @Test func aChangedExpandedRecordKeepsTheDocumentEdited() throws {
+            let document = try open()
+            scanned(document)
+            let original = document.lines!.text(ofLine: 7)
+            document.expandedLinesSource = { [3: "{}"] }
+            document.replaceLine(7, with: "{}")
+            document.replaceLine(7, with: original)
+            #expect(document.hasUnautosavedChanges)
+        }
+
+        @Test func savingWaitsForTheScan() async throws {
+            let document = try open()
+            document.replaceLine(0, with: "{}")
+            let save = Task { await saved(document) }
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(document.hasUnautosavedChanges)
+            scanned(document)
+            await save.value
+            #expect(!document.hasUnautosavedChanges)
+            #expect(document.lines?.text(ofLine: 0) == "{}")
+        }
+
+        @Test func aSaveByAppKitScansTheRestItself() async throws {
+            // As when quitting or closing: AppKit autosaves without waiting for the window's scan.
+            let document = try open()
+            document.replaceLine(0, with: "{}")
+            #expect(document.lines?.isComplete == false)
+            let error: (any Error)? = await withCheckedContinuation { done in
+                document.autosave(withImplicitCancellability: false) { done.resume(returning: $0) }
+            }
+            #expect(error == nil)
+            #expect(!document.hasUnautosavedChanges)
+            #expect(try String(contentsOf: document.fileURL!, encoding: .utf8) == Self.expected(changing: 0, to: "{}"))
+        }
+
+        @Test func savingAsMapsTheNewFile() async throws {
+            let document = try open()
+            scanned(document)
+            let old = document.fileURL!
+            document.replaceLine(4, with: "{}")
+            let new = folder.appending(path: "copy.jsonl")
+            #expect(await save(document, to: new, for: .saveAsOperation) == nil)
+            #expect(document.fileURL == new)
+            #expect(!document.hasUnautosavedChanges)
+            #expect(document.lineEdits.isEmpty)
+            #expect(document.lines?.text(ofLine: 4) == "{}")
+            #expect(try String(contentsOf: new, encoding: .utf8) == Self.expected(changing: 4, to: "{}"))
+            #expect(try String(contentsOf: old, encoding: .utf8) == Self.contents)
+            // The new file is the one mapped: a change there is seen in the next save.
+            document.replaceLine(5, with: "[]")
+            await saved(document)
+            #expect(try String(contentsOf: new, encoding: .utf8).split(separator: "\n")[4] == "{}")
+        }
+
+        @Test func savingACopyLeavesTheDocumentAsItWas() async throws {
+            let document = try open()
+            scanned(document)
+            let lines = document.lines!.file.id
+            document.replaceLine(4, with: "{}")
+            let copy = folder.appending(path: "copy.jsonl")
+            #expect(await save(document, to: copy, for: .saveToOperation) == nil)
+            #expect(try String(contentsOf: copy, encoding: .utf8) == Self.expected(changing: 4, to: "{}"))
+            #expect(document.lines?.file.id == lines)
+            #expect(document.lineEdits.changedLines == [4])
+            #expect(document.hasUnautosavedChanges)
+        }
+
+        @Test func aFailedSaveKeepsTheChangesAndTheNextOneWorks() async throws {
+            let document = try open()
+            scanned(document)
+            let lines = document.lines!.file.id
+            document.replaceLine(4, with: "{}")
+            try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+            await saved(document)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+            guard case .saveFailed = document.problem else { Issue.record("expected a failed save"); return }
+            #expect(document.lines?.file.id == lines)
+            #expect(document.lineEdits.changedLines == [4])
+            #expect(document.hasUnautosavedChanges)
+            document.retrySave()
+            #expect(await waitUntil { !document.hasUnautosavedChanges })
+            #expect(document.problem == nil)
+            #expect(document.lines?.text(ofLine: 4) == "{}")
+        }
+
+        @Test func emptyingALastLineWithoutABreakLeavesOneLineFewer() async throws {
+            let document = try open(String(Self.contents.dropLast()))
+            scanned(document)
+            let last = Self.recordCount - 1
+            let original = document.lines!.text(ofLine: last)
+            document.replaceLine(last, with: "")
+            var once = true
+            // Changed back while the snapshot is taken: the line no longer exists once saved, so the change goes.
+            document.expandedLinesSource = {
+                if once { once = false; document.replaceLine(last, with: original) }
+                return [:]
+            }
+            await saved(document)
+            #expect(document.lines?.count == Self.recordCount - 1)
+            #expect(document.lineEdits.isEmpty)
+            #expect(!document.hasUnautosavedChanges)
+        }
+
+        @Test func copyingTheDataWritesTheChanges() throws {
+            let document = try open()
+            document.replaceLine(2, with: "{}")
+            let data = try document.data(ofType: "public.data")
+            #expect(String(decoding: data, as: UTF8.self) == Self.expected(changing: 2, to: "{}"))
+            #expect(document.hasUnautosavedChanges)
+        }
+
+        @Test func aChangeOnDiskRemapsTheFile() async throws {
+            let document = try open()
+            scanned(document)
+            try await Task.sleep(for: .milliseconds(20))
+            try Data((Self.contents + "{\"new\":1}\n").utf8).write(to: document.fileURL!)
+            document.checkDisk()
+            #expect(document.isLineMode)
+            var lines = try #require(document.lines)
+            lines.scanAll()
+            #expect(lines.count == Self.recordCount + 1)
+        }
+
+        func waitUntil(_ condition: () -> Bool) async -> Bool {
+            for _ in 0..<500 {
+                if condition() { return true }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            return condition()
+        }
     }
 }
