@@ -4,7 +4,7 @@ public struct ListRows: Sendable, Equatable {
     public static let limit = 10
 
     public struct Expansion: Sendable, Equatable {
-        public let line: Int
+        public fileprivate(set) var line: Int
         /// Rows the expanded record covers, its own included. At least 1.
         public fileprivate(set) var rows: Int
     }
@@ -53,6 +53,16 @@ public struct ListRows: Sendable, Equatable {
     }
 
     public mutating func collapse(line: Int) { expansions.removeAll { $0.line == line } }
+
+    /// Moves the expansions with their lines. Expansions of removed lines go: remove their records first.
+    public mutating func move(_ move: LineMove) {
+        expansions = expansions.compactMap { expansion in
+            guard let line = move.line(for: expansion.line) else { return nil }
+            var moved = expansion
+            moved.line = line
+            return moved
+        }
+    }
 
     public mutating func setRows(_ rows: Int, forLine line: Int) {
         guard let index = expansions.firstIndex(where: { $0.line == line }) else { return }

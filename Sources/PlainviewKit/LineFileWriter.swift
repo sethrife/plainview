@@ -13,6 +13,11 @@ public enum LineFileWriter {
         public let starts: ContiguousArray<UInt32>
         /// The new file's size in bytes. A file mapped later with another size has changed since.
         public let size: Int
+
+        public init(starts: ContiguousArray<UInt32>, size: Int) {
+            self.starts = starts
+            self.size = size
+        }
     }
 
     /// Writes the document to `url`, replacing any file there, and returns the line starts and size of the new file,

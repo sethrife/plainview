@@ -57,4 +57,14 @@ extension ListRowsTests {
             rows.expand(line: -1, rows: 3)
         }
     }
+
+    @Test func expansionsMoveWithTheirLines() {
+        var rows = ListRows()
+        rows.expand(line: 2, rows: 3)
+        rows.expand(line: 8, rows: 2)
+        rows.move(LineMove(removed: [0..<1], inserted: [5..<7]))
+        #expect(rows.expansions.map(\.line) == [1, 9])
+        rows.move(LineMove(removed: [1..<2]))
+        #expect(rows.expansions.map(\.line) == [8])
+    }
 }
