@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import PlainviewKit
 
@@ -76,7 +77,8 @@ struct LineTransformTests {
         let text = (0..<3000).map { "\($0)" }.joined(separator: "\n")
         var asked = 0
         #expect(throws: CancellationError.self) {
-            try LineTransform.write(try document(text), to: url, isCancelled: { asked += 1; return asked > 2 }, change: { $0 })
+            try LineTransform.write(try document(text), to: url, every: 1000, isCancelled: { asked += 1; return asked > 2 },
+                                    change: { $0 })
         }
         #expect(!FileManager.default.fileExists(atPath: url.path))
         #expect(throws: LineTransform.Failure.self) {
@@ -95,5 +97,98 @@ struct LineTransformTests {
         _ = try LineTransform.write(try document("a\nb\nc\nd\n"), to: url, every: 2,
                                     progress: { shares.append($0) }, change: { $0 })
         #expect(shares == [0.5])
+    }
+
+    @Test func aLineFeedFromTheChangeStopsItNamingTheLine() throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: "plainview-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let failure = #expect(throws: LineTransform.Failure.self) {
+            try LineTransform.write(try document("a\nbb\n"), to: url, change: { $0 == "a" ? $0 : "b\nb" })
+        }
+        #expect(failure?.line == 1)
+        #expect(failure?.diagnostic.message.hasPrefix("Line 2: ") == true)
+        #expect(failure?.diagnostic.range == NSRange(location: 0, length: 2))
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+    }
+
+    struct Other: Error, Equatable {}
+
+    @Test func anotherErrorFromTheChangeComesThroughAndLeavesNoFile() throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: "plainview-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: url) }
+        #expect(throws: Other()) {
+            try LineTransform.write(try document("a\nb\n"), to: url, change: { _ in throw Other() })
+        }
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+    }
+
+    /// Counts calls from any thread.
+    final class Counter: Sendable {
+        let count = Mutex(0)
+        func add() -> Int { count.withLock { $0 += 1; return $0 } }
+        var value: Int { count.withLock { $0 } }
+    }
+
+    @Test func slowLinesAreCheckedForCancellationBetweenShortBlocks() throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: "plainview-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let changed = Counter()
+        var asked = 0
+        // Far fewer lines than `every` or 1,000, each slow, as with records of a megabyte.
+        let text = (0..<10).map { "\($0)" }.joined(separator: "\n")
+        #expect(throws: CancellationError.self) {
+            try LineTransform.write(try document(text), to: url, isCancelled: { asked += 1; return asked == 3 },
+                                    change: { line in _ = changed.add(); Thread.sleep(forTimeInterval: 0.03); return line })
+        }
+        #expect(asked == 3)
+        #expect(changed.value < 10)
+    }
+
+    @Test func slowLinesReportProgress() throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: "plainview-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: url) }
+        var shares: [Double] = []
+        let text = (0..<10).map { "\($0)" }.joined(separator: "\n")
+        _ = try LineTransform.write(try document(text), to: url, progress: { shares.append($0) },
+                                    change: { line in Thread.sleep(forTimeInterval: 0.03); return line })
+        #expect(!shares.isEmpty)
+        #expect(zip(shares, shares.dropFirst()).allSatisfy { $0 < $1 } && shares.allSatisfy { $0 > 0 && $0 < 1 })
+    }
+
+    /// Whether the file ends with a break, as Save writes it: every line here is a record with an LF ending, so the
+    /// unchanged lines come out as the writer writes them.
+    @Test func theFinalBreakIsTheOneSaveWrites() throws {
+        func edited(_ text: String, _ change: (inout LineEdits) -> Void) throws -> LineDocument {
+            var edits = LineEdits()
+            change(&edits)
+            return try document(text, edits: edits)
+        }
+        let documents: [LineDocument] = [
+            try edited("a\nb") { $0.insert(["c"], at: 2) },
+            try edited("a\nb") { $0.delete(1..<2) },
+            try edited("a\nb\n") { $0.delete(1..<2) },
+            try edited("a\nb") { $0.replace(line: 1, with: "c", original: "b") },
+            try edited("a\nb\n") { $0.replace(line: 1, with: "c", original: "b") },
+            try edited("a\nb") { $0.insert(["c"], at: 1) },
+            try edited("a\nb\n") { $0.insert(["c"], at: 2) },
+            try edited("a\nb") { $0.delete(0..<2) },
+            try document("a\nb"),
+            try document("a\nb\n"),
+        ]
+        for document in documents {
+            let url = FileManager.default.temporaryDirectory.appending(path: "plainview-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: url) }
+            _ = try LineFileWriter.write(document.lines, edits: document.edits, to: url)
+            let saved = String(decoding: try Data(contentsOf: url), as: UTF8.self)
+            #expect(try run(document, { $0 }) == saved)
+            #expect(document.endsWithBreak == saved.hasSuffix("\n"), "\(saved.debugDescription)")
+        }
+    }
+
+    @Test func aLineLargerThanTheBufferComesOutInOrder() throws {
+        let huge = String(repeating: "x", count: LineFileWriter.bufferSize + 10)
+        let text = "a\n\(huge)\nb\n"
+        #expect(try run(document(text), { $0 }) == text)
+        #expect(try run(document(text), { $0 == "a" ? huge : $0 }) == "\(huge)\n\(huge)\nb\n")
     }
 }

@@ -32,6 +32,14 @@ struct LineMoveTests {
         #expect(moved.errors == 1 && moved.warnings == 1)
     }
 
+    @Test func rangesThatTouchMoveLinesAsOneRange() {
+        let apart = LineMove(removed: [1..<2, 2..<4], inserted: [1..<3, 3..<4])
+        let joined = LineMove(removed: [1..<4], inserted: [1..<4])
+        #expect((0..<10).map(apart.line(for:)) == (0..<10).map(joined.line(for:)))
+        #expect((0..<10).map(apart.inverse.line(for:)) == (0..<10).map(joined.inverse.line(for:)))
+        #expect([0, 1, 4, 5].map(apart.line(for:)) == [0, nil, 4, 5])
+    }
+
     /// Lines removed and added at random, against a list of lines changed the same way.
     @Test func manyRangesMoveLinesAsTheListDoes() {
         var generator = SystemRandomNumberGenerator()
@@ -43,7 +51,7 @@ struct LineMoveTests {
                 line += Int.random(in: 0...4, using: &generator)
                 let end = min(count, line + Int.random(in: 0...3, using: &generator))
                 if line < end { removed.append(line..<end) }
-                line = end + 1
+                line = end + Int.random(in: 0...1, using: &generator)   // sometimes touching
             }
             // Each line is its old number; added lines are nil.
             var after: [Int?] = Array(0..<count).filter { old in !removed.contains { $0.contains(old) } }
@@ -55,7 +63,7 @@ struct LineMoveTests {
                 let added = Int.random(in: 0...3, using: &generator)
                 after.insert(contentsOf: Array(repeating: nil, count: added), at: at)
                 if added > 0 { inserted.append(at..<at + added) }
-                at += added + 1
+                at += added + Int.random(in: 0...1, using: &generator)
             }
             let move = LineMove(removed: removed, inserted: inserted)
             for old in 0..<count {

@@ -67,4 +67,11 @@ extension ListRowsTests {
         rows.move(LineMove(removed: [1..<2]))
         #expect(rows.expansions.map(\.line) == [8])
     }
+
+    @Test func anExpansionWhereLinesAreAddedGoesAfterThem() {
+        var rows = ListRows()
+        rows.expand(line: 3, rows: 2)
+        rows.move(LineMove(inserted: [3..<5]))
+        #expect(rows.expansions.map(\.line) == [5])
+    }
 }
