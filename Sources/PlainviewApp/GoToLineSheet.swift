@@ -12,9 +12,9 @@ final class GoToLineSheet: NSObject {
         field.placeholderString = "Line number"
         alert.accessoryView = field
         // Go checks the number first, and ends the sheet itself only once it can read it.
-        let go = alert.addButton(withTitle: "Go")
-        go.target = self
-        go.action = #selector(go(_:))
+        let button = alert.addButton(withTitle: "Go")
+        button.target = self
+        button.action = #selector(go(_:))
         alert.addButton(withTitle: "Cancel")
         alert.window.initialFirstResponder = field
     }
@@ -28,6 +28,7 @@ final class GoToLineSheet: NSObject {
         }
     }
 
+    /// Go: ends the sheet with a number it can read, or else beeps and selects the text.
     @objc func go(_ sender: Any?) {
         guard Self.lineNumber(from: field.stringValue) != nil else {
             NSSound.beep()
