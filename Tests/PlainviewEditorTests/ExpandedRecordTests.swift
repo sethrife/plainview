@@ -544,4 +544,21 @@ import PlainviewKit
         #expect(problems.first?.message.hasPrefix("Line 2:") == true)
         #expect(changed.isEmpty)
     }
+
+    @Test func theCountSaysWhenFindStoppedAtTheLimitWithRecords() async throws {
+        let list = try await makeList(String(repeating: "{\"n\":1}\n", count: 5))
+        list.findLimit = 3
+        list.expand(line: 0)
+        list.showFind()
+        // Lines 0 to 2 match; the record's indented text doesn't.
+        await list.find("{\"n")
+        #expect(list.matches.map(\.line) == [1, 2])
+        #expect(list.findBar.count.stringValue == "2+ lines")
+        // Lines 0 to 2 match, the record's text too; then typing makes it not match.
+        await list.find("\"n\"")
+        #expect(list.findBar.count.stringValue == "3+ lines")
+        list.expandedRecord(ofLine: 0)!.text = "[1]"
+        #expect(list.matches.map(\.line) == [1, 2])
+        #expect(list.findBar.count.stringValue == "2+ lines")
+    }
 }

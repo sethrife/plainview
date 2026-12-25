@@ -363,7 +363,7 @@ extension RecordListView {
         if highlight?.line == record.line, highlight != match { highlight = match }
         // A search still running shows its own count when it ends.
         if !isSearching {
-            findBar.show(count: Self.countText(matches.count, limit: shownLimit, isComplete: lines.isComplete))
+            findBar.show(count: Self.countText(matches.count, atLimit: shownAtLimit, isComplete: lines.isComplete))
         }
     }
 

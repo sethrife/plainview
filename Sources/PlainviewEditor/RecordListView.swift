@@ -50,8 +50,8 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     public var onCollapseRequest: ((Int) -> Void)?
     /// The query of the last search, while its matches are shown. Typing in a record finds it again there.
     var shownQuery: String?
-    /// The limit of the last search, for its count.
-    var shownLimit = 0
+    /// Whether the last search stopped at its limit, for its count, which records' matches change.
+    var shownAtLimit = false
 
     /// Changes to `lines` not yet saved. Rows, copying and Find read changed lines from here.
     public var edits = LineEdits() {
@@ -94,6 +94,8 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     private var pendingSearch: Task<Void, Never>?
     /// The most lines Find lists. Lowered in tests.
     static var searchLimit = 100_000
+    /// This list's limit instead of `searchLimit`, in tests.
+    var findLimit: Int?
     typealias Searcher = @Sendable (String, LineList, LineEdits, Int, () -> Bool) -> [LineMatch]
     /// Finds the matching lines, off the main thread. Slowed down in tests.
     var searcher: Searcher = { LineSearch.lines(containing: $0, in: $1, edits: $2, limit: $3, isCancelled: $4) }
@@ -337,7 +339,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         }
         let lines = self.lines
         let edits = self.edits
-        let limit = Self.searchLimit
+        let limit = findLimit ?? Self.searchLimit
         let searcher = self.searcher
         let task = Task.detached(priority: .userInitiated) {
             searcher(query, lines, edits, limit, { Task.isCancelled })
@@ -356,15 +358,18 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         searchTask = nil
         let count = self.lines.count
         if let last = found.last, last.line >= count { found.removeAll { $0.line >= count } }
+        // Before records' matches replace their lines', which changes the count.
+        let atLimit = found.count >= limit
+        let searchedTo = found.last?.line ?? -1
         found = withRecords(found, query: query, limit: limit)
         matches = found
         shownQuery = query
-        shownLimit = limit
-        findBar.show(count: Self.countText(found.count, limit: limit, isComplete: lines.isComplete))
+        shownAtLimit = atLimit
+        findBar.show(count: Self.countText(found.count, atLimit: atLimit, isComplete: lines.isComplete))
         guard movesSelection else {
             // The highlighted line may have changed. One past the last match of a search that stopped at its limit
             // wasn't searched, so its highlight stays.
-            if let highlight, found.count < limit || highlight.line <= found.last?.line ?? -1 {
+            if let highlight, !atLimit || highlight.line <= searchedTo {
                 let match = found.first { $0.line == highlight.line }
                 if match != highlight { self.highlight = match }
             }
@@ -397,15 +402,15 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
 
     static let searching = "Searching…"
 
-    /// "Not found", "1 line", "12,345 lines", or "100,000+ lines" when the search stopped at its limit.
+    /// "Not found", "1 line", "12,345 lines", or "100,000+ lines" when the search stopped at its limit (`atLimit`).
     /// While scanning, more lines may match: "Not found yet…" or "12,345+ lines…".
-    static func countText(_ count: Int, limit: Int, isComplete: Bool) -> String {
+    static func countText(_ count: Int, atLimit: Bool, isComplete: Bool) -> String {
         let number = count.formatted(.number.grouping(.automatic))
         guard isComplete else { return count == 0 ? "Not found yet…" : "\(number)+ lines…" }
         switch count {
-        case 0: return "Not found"
-        case 1 where limit > 1: return "1 line"
-        default: return "\(number)\(count >= limit ? "+" : "") lines"
+        case 0 where !atLimit: return "Not found"
+        case 1 where !atLimit: return "1 line"
+        default: return "\(number)\(atLimit ? "+" : "") lines"
         }
     }
 
