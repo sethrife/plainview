@@ -187,7 +187,7 @@ extension AppTests {
             let menu = MainMenu(controller: testController).menu
             let view = try #require(menu.items.first { $0.title == "View" }?.submenu)
             #expect(view.items.map(\.title)
-                == ["Command Palette…", "", "Collapse All", "Expand All", "", "Expand Record", "Collapse Record"])
+                == ["Command Palette…", "", "Collapse All", "Expand All", "", "Expand Record", "Collapse Record", "Add Record Below"])
             #expect(PaletteEntry.shortcut(of: view.items[2]) == "⌥⇧⌘←")
             #expect(PaletteEntry.shortcut(of: view.items[3]) == "⌥⇧⌘→")
         }

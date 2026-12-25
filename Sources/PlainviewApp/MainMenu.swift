@@ -99,6 +99,7 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
         item(menu, "Copy", #selector(NSText.copy(_:)), "c")
         item(menu, "Paste", #selector(NSText.paste(_:)), "v")
         item(menu, "Select All", #selector(NSText.selectAll(_:)), "a")
+        item(menu, "Delete", #selector(DocumentWindowController.delete(_:)))
         menu.addItem(.separator())
         let find = NSMenu(title: "Find")
         let action = #selector(NSTextView.performTextFinderAction(_:))
@@ -121,6 +122,7 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
         menu.addItem(.separator())
         item(menu, "Expand Record", #selector(DocumentWindowController.expandRecord(_:)))
         item(menu, "Collapse Record", #selector(DocumentWindowController.collapseRecord(_:)))
+        item(menu, "Add Record Below", #selector(DocumentWindowController.addRecordBelow(_:)), "\r")
         return menu
     }
 

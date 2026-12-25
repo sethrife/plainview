@@ -552,7 +552,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     }
 
     /// The text a row of a line shows, cut as it is cut there.
-    func rowTextForTesting(_ row: Int) -> String { rowText(row).text.string }
+    public func rowTextForTesting(_ row: Int) -> String { rowText(row).text.string }
 
     /// Forgets every row's text, such as after lines moved, which changes which line each row shows.
     func clearRowCache() { cache.removeAllObjects() }

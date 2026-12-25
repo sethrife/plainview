@@ -47,8 +47,8 @@ public struct LineChecker: Sendable {
     public init(expander: any RecordExpander) { self.expander = expander }
 
     /// Whether a line is blank: JSON whitespace only (spaces, tabs and carriage returns, as a line holds no line feed),
-    /// or nothing. A blank line holds no record: it isn't checked as one, nor expanded. The checker, the record list
-    /// and its menus all decide so here.
+    /// or nothing. A blank line holds no record: it isn't checked as one, and the record list expands it as an empty
+    /// record, with no ▸ button on its row. The checker, the record list and its menus all decide so here.
     public static func isBlank(_ text: String) -> Bool {
         text.utf8.allSatisfy { $0 == 0x20 || $0 == 0x09 || $0 == 0x0D }
     }

@@ -105,8 +105,8 @@ extension RecordListView {
 
     // MARK: Lines deleted and added
 
-    /// Lines were removed and added (`move`), and `edits` is the document now. Records of removed lines must be dropped
-    /// first (`dropRecord(ofLine:)`), keeping what was typed in them where undo wants it; any left are dropped here.
+    /// Lines were removed and added (`move`), and `edits` is the document now. Records of removed lines must be removed
+    /// first (`removeRecord(ofLine:)`), keeping what was typed in them where undo wants it; any left are dropped here.
     /// Moves the expanded records, the problems, the highlight, the matches, the selection and a line waiting for the
     /// scan with their lines, shows every row again and finds the last search again. It doesn't call `onRecordsChange`:
     /// the caller changed the document, and says so itself.
@@ -116,7 +116,11 @@ extension RecordListView {
         let selected = Self.lines(selectedLines, movedBy: move)
         // Choosing rows drops a line waiting for the scan: it is put back, moved, after the selection below.
         let waiting = pendingLine.flatMap(move.line(for:))
-        for line in records.keys where move.line(for: line) == nil { dropRecord(ofLine: line, updatesTable: false) }
+        for line in records.keys where move.line(for: line) == nil {
+            assert(records[line].map { !$0.isChanged || savedLine(of: $0) == $0.original } ?? true,
+                   "Keep a changed record's text and remove it (removeRecord(ofLine:)) before its line goes.")
+            dropRecord(ofLine: line, updatesTable: false)
+        }
         let moved = records.values.map { record in
             record.line = move.line(for: record.line)!
             return record
@@ -220,6 +224,10 @@ extension RecordListView {
         scrollRecordToVisible(record)
         onRecordsChange?()
     }
+
+    /// Removes a record, changing no line: what was typed in it goes, so keep it first if it matters, as before
+    /// deleting its line (`move(_:edits:)`).
+    public func removeRecord(ofLine line: Int) { dropRecord(ofLine: line) }
 
     /// Removes a record's view and filler rows, changing no line. `updatesTable` false leaves the table's rows to the
     /// caller, such as when the line is gone and the row count is noted after.

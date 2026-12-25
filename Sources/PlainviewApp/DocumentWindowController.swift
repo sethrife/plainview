@@ -49,6 +49,8 @@ public final class DocumentWindowController: NSWindowController {
     private var recheckedLines: Set<Int> = []
     /// After typing in a record, whether the document matches the disk again, worked out once typing pauses.
     private var diskComparison: Task<Void, Never>?
+    /// Work under way on every line of the list, such as Format, which gives the lines to read instead.
+    private var lineWork: Task<Result<LineList, any Error>, Never>?
 
     /// The file text, when records are expanded.
     private var expandedFileText: FileText? {
@@ -237,6 +239,8 @@ public final class DocumentWindowController: NSWindowController {
         validation = nil
         diskComparison?.cancel()
         diskComparison = nil
+        lineWork?.cancel()
+        lineWork = nil
         lineProblems = []
         recheckedLines = []
         status.isChecking = false
@@ -342,6 +346,7 @@ public final class DocumentWindowController: NSWindowController {
         list.onRecordsChange = { [weak self] in self?.recordsChanged() }
         list.onExpandRequest = { [weak self] in self?.expandRecord(line: $0) }
         list.onCollapseRequest = { [weak self] in self?.collapseRecord(line: $0) }
+        list.onDeleteRequest = { [weak self] in self?.deleteLines($0) }
         source.expandedLinesSource = { [weak list] in list?.expandedSavedLines() ?? [:] }
     }
 
@@ -552,6 +557,7 @@ public final class DocumentWindowController: NSWindowController {
             status.isChecking = false
             return
         }
+        status.isChecking = true
         let checker = LineChecker(expander: expander)
         // The document as it is now: lines changed later are checked again as they change (`recheck(lines:)`).
         let edits = source.lineEdits
@@ -741,6 +747,8 @@ public final class DocumentWindowController: NSWindowController {
         case #selector(expandRecord(_:)): return bundle?.recordExpander != nil && !caretIsInRecord
         case #selector(collapseRecord(_:)): return caretIsInRecord
         case #selector(goToLine(_:)): return !(surface is LargeTextView) && window?.attachedSheet == nil
+        // A text view in the responder chain takes Delete first.
+        case #selector(delete(_:)), #selector(addRecordBelow(_:)): return false
         default: return true
         }
     }
@@ -752,10 +760,12 @@ public final class DocumentWindowController: NSWindowController {
         case #selector(formatDocument(_:)), #selector(expandAll(_:)): return false
         case #selector(collapseAll(_:)): return !list.expandedLines.isEmpty
         case #selector(expandRecord(_:)):
-            guard list.expander != nil, let line = list.selectedLine, list.expandedRecord(ofLine: line) == nil,
-                  let text = lineText(line, in: list) else { return false }
-            return !LineChecker.isBlank(text)
+            // A blank line expands as an empty record.
+            guard list.expander != nil, let line = list.selectedLine, list.expandedRecord(ofLine: line) == nil else { return false }
+            return lineText(line, in: list) != nil
         case #selector(collapseRecord(_:)): return list.selectedLine.flatMap(list.expandedRecord(ofLine:)) != nil
+        case #selector(delete(_:)): return canChangeLines(in: list) && !list.selectedLines.isEmpty
+        case #selector(addRecordBelow(_:)): return canChangeLines(in: list) && list.expander != nil
         case #selector(goToLine(_:)): return window?.attachedSheet == nil
         default: return true
         }
@@ -919,6 +929,168 @@ public final class DocumentWindowController: NSWindowController {
         window?.makeFirstResponder(textView)
         textView.setSelectedRange(range)
         textView.scrollRangeToVisible(range)
+    }
+
+    // MARK: Deleting and adding lines in the list
+
+    /// Whether the list's lines can be deleted, added or all replaced: once its scan has found every line, and while
+    /// no Format or command is running on it.
+    private func canChangeLines(in list: RecordListView) -> Bool {
+        list.lines.isComplete && source.lines?.isComplete == true && list.lines.file.id == source.lines?.file.id
+            && lineWork == nil
+    }
+
+    /// An expanded record taken off a line that went, to bring back when the change is undone: as it was, or when ten
+    /// records are open, as what it would be saved as, in its line.
+    private struct RemovedRecord {
+        let line: Int
+        let original: String
+        let text: String
+        let isChanged: Bool
+        /// The line it would be saved as, when that isn't its original (`RecordListView.expandedSavedLines()`).
+        let saved: String?
+    }
+
+    /// Changes the list's lines as one undo step: `move` says which lines go and come, and `make` gives the new changes
+    /// from the document's, or nil to change nothing. Records of removed lines go, kept in the undo step with what was
+    /// typed in them; `restoring` are such records to bring back, on the lines they come back to, with their text in
+    /// their lines instead for those there is no room for. Undo puts back the document as it was, kept apart from the
+    /// mapped file, which a save may replace before then, and its records, and its redo puts back the document as it
+    /// is when undone.
+    private func changeLines(_ move: LineMove, actionName: String, restoring: [RemovedRecord] = [],
+                             make: (LineEdits) -> LineEdits?) {
+        guard let list = surface as? RecordListView, let lines = source.lines, lines.isComplete,
+              list.lines.file.id == lines.file.id else { return }
+        let before = source.lineEdits
+        guard var after = make(before) else { return }
+        let saved = list.expandedSavedLines()
+        let removed = list.expandedLines.filter { move.line(for: $0) == nil }.compactMap { line in
+            list.expandedRecord(ofLine: line).map {
+                RemovedRecord(line: line, original: $0.original, text: $0.text, isChanged: $0.isChanged, saved: saved[line])
+            }
+        }
+        let room = max(0, ListRows.limit - (list.expandedLines.count - removed.count))
+        let restored = restoring.prefix(room)
+        for record in restoring.dropFirst(room) {
+            if let saved = record.saved { after.set(line: record.line, to: saved) }
+        }
+        for record in removed { list.removeRecord(ofLine: record.line) }
+        apply(after, move: move, in: list)
+        restore(restored, in: list, notice: restored.count < restoring.count)
+        let kept = before.absolute(in: lines)
+        let undo = source.undoManager
+        undo?.registerUndo(withTarget: self) { window in
+            guard let lines = window.source.lines else { return }
+            window.changeLines(move.inverse, actionName: actionName, restoring: removed) { _ in kept.relative(to: lines) }
+        }
+        undo?.setActionName(actionName)
+    }
+
+    /// Sets the document's changes and moves the list, its problems and the checking with them.
+    private func apply(_ edits: LineEdits, move: LineMove, in list: RecordListView) {
+        source.setLineEdits(edits)
+        list.move(move, edits: source.lineEdits)
+        moveProblems(move)
+        if source.isPlainviewDraft { synchronizeWindowTitleWithDocumentName() }
+    }
+
+    /// Brings back records of lines that came back. One that can't come back after all gets what it would be saved as
+    /// in its line. `notice` says some had no room.
+    private func restore(_ records: some Collection<RemovedRecord>, in list: RecordListView, notice: Bool) {
+        var changed = false
+        var refused = notice
+        for record in records {
+            if changingRecords({ list.restore(line: record.line, original: record.original, text: record.text,
+                                              isChanged: record.isChanged) }) {
+                changed = changed || record.isChanged
+            } else if let saved = record.saved {
+                source.replaceLine(record.line, with: saved)
+                list.edits = source.lineEdits
+                recheck(lines: [record.line])
+                refused = true
+            }
+        }
+        if refused { show(notice: RecordListView.limitNotice) }
+        // A record that comes back changed is a change to save.
+        if changed { source.textDidChange() }
+        source.linesMayMatchDisk()
+    }
+
+    /// Moves the problems with their lines (the list moved its own), and checks again the lines added and those next to
+    /// where lines went. When the problems kept aren't all the problems, a check is running, or many lines came,
+    /// everything is checked again; until it reports, the problems moved stay.
+    private func moveProblems(_ move: LineMove) {
+        guard surface is RecordListView, let lines = source.lines else { return }
+        let allKept = status.totalProblems == lineProblems.count
+        let moved = move.move(lineProblems)
+        lineProblems = moved.problems
+        status.totalProblems = status.totalProblems.map { max(0, $0 - moved.errors - moved.warnings) }
+        status.diagnostics = lineProblems.map(\.diagnostic)
+        // Lines checked again before were counted before the move; a check that starts now reads the lines as they are.
+        recheckedLines = []
+        let added = move.inserted.reduce(0) { $0 + $1.count }
+        if status.isChecking || !allKept || added > 1000 {
+            checkLines(lines)
+            return
+        }
+        // Added lines, and the lines either side of each change, whose blank line warnings may change.
+        var near = Set<Int>()
+        for range in move.inserted {
+            near.formUnion(range)
+            near.insert(range.lowerBound - 1)
+            near.insert(range.upperBound)
+        }
+        for range in move.removed {
+            if let line = move.line(for: range.upperBound) {
+                near.insert(line)
+                near.insert(line - 1)
+            }
+        }
+        let count = source.lineEdits.count(in: lines)
+        recheck(lines: near.filter { $0 >= 0 && $0 < count }.sorted())
+    }
+
+    /// Deletes lines of the list as one undo step, and selects the line now where the first one was.
+    func deleteLines(_ lines: IndexSet) {
+        guard let list = surface as? RecordListView, canChangeLines(in: list), let first = lines.first,
+              let last = lines.last, last < list.lineCount else { return }
+        let ranges = Array(lines.rangeView)
+        changeLines(LineMove(removed: ranges), actionName: lines.count == 1 ? "Delete Record" : "Delete Records") { edits in
+            var edits = edits
+            for range in ranges.reversed() { edits.delete(range) }
+            return edits
+        }
+        list.select(line: min(first, max(0, list.lineCount - 1)))
+    }
+
+    /// Edit > Delete: the selected rows of the list.
+    @objc func delete(_ sender: Any?) {
+        guard let list = surface as? RecordListView else { return }
+        deleteLines(list.selectedLines)
+    }
+
+    /// Adds an empty line after the selected one (or at the end), expanded to type a record in, as one undo step.
+    @objc func addRecordBelow(_ sender: Any?) {
+        guard let list = surface as? RecordListView, canChangeLines(in: list), list.expander != nil else { return }
+        guard !list.rows.isFull else {
+            show(notice: RecordListView.limitNotice)
+            return
+        }
+        let count = list.lineCount
+        let line = list.selectedLine.map { $0 + 1 } ?? count
+        let undo = source.undoManager
+        undo?.beginUndoGrouping()
+        changeLines(LineMove(inserted: [line..<line + 1]), actionName: "Add Record") { edits in
+            var edits = edits
+            edits.insert([""], at: line)
+            return edits
+        }
+        // Only the line added expands, never the one that was there.
+        if list.lineCount == count + 1 { expandRecord(line: line) }
+        undo?.setActionName("Add Record")
+        undo?.endUndoGrouping()
+        list.select(line: line)
+        if let record = list.expandedRecord(ofLine: line) { window?.makeFirstResponder(record.editor.textView) }
     }
 
     /// The one-based line a problem from the list names ("Line 4: …").

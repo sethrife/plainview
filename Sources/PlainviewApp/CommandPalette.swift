@@ -39,7 +39,7 @@ struct PaletteEntry: Identifiable {
         guard !item.keyEquivalent.isEmpty else { return "" }
         let mask = item.keyEquivalentModifierMask
         let shifted = mask.contains(.shift) || item.keyEquivalent != item.keyEquivalent.lowercased()
-        let symbols = ["\u{8}": "⌫", "\u{F702}": "←", "\u{F703}": "→"]
+        let symbols = ["\u{8}": "⌫", "\r": "↩", "\u{F702}": "←", "\u{F703}": "→"]
         let key = symbols[item.keyEquivalent] ?? item.keyEquivalent.uppercased()
         return (mask.contains(.control) ? "⌃" : "") + (mask.contains(.option) ? "⌥" : "")
             + (shifted ? "⇧" : "") + (mask.contains(.command) ? "⌘" : "") + key
