@@ -530,6 +530,26 @@ import PlainviewKit
         #expect(list.selectedLine == 3)
     }
 
+    @Test func aChangedLineMovesOrDropsItsHighlight() async throws {
+        let list = try makeList("x\nbad\nad\n")
+        #expect(await scanned(list))
+        list.showFind()
+        list.findBar.field.stringValue = "a"
+        await list.find("a")
+        #expect(list.highlight == LineMatch(line: 1, range: NSRange(location: 1, length: 1)))
+        var edits = LineEdits()
+        edits.replace(line: 1, with: "zzza", original: "bad")
+        list.edits = edits
+        // Found again on the same line: the highlight follows the match, and the selection stays.
+        #expect(await eventually { list.highlight == LineMatch(line: 1, range: NSRange(location: 3, length: 1)) })
+        #expect(list.selectedLine == 1)
+        edits.replace(line: 1, with: "zzz", original: "bad")
+        list.edits = edits
+        // The line no longer matches: no highlight.
+        #expect(await eventually { list.highlight == nil })
+        #expect(list.selectedLine == 1)
+    }
+
     @Test func searchingAgainDoesNotMoveTheSelection() async throws {
         let list = try makeList("x\nbad\nad\n")
         #expect(await scanned(list))

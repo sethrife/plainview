@@ -279,6 +279,8 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     }
 
     /// Searches, then selects a match unless `movesSelection` is false, which only updates the matches and the count.
+    /// After `movesSelection` false, the highlight moves to the new match on its line, or goes when the line no longer
+    /// matches.
     private func find(_ query: String, movesSelection: Bool) async {
         guard !isClosed else { return }
         searchTask?.cancel()
@@ -310,7 +312,15 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         searchTask = nil
         matches = found
         findBar.show(count: Self.countText(found.count, limit: limit, isComplete: lines.isComplete))
-        guard movesSelection else { return }
+        guard movesSelection else {
+            // The highlighted line may have changed. One past the last match of a search that stopped at its limit
+            // wasn't searched, so its highlight stays.
+            if let highlight, found.count < limit || highlight.line <= found.last?.line ?? -1 {
+                let match = found.first { $0.line == highlight.line }
+                if match != highlight { self.highlight = match }
+            }
+            return
+        }
         // From the selected line, or the highlighted one: that line while it matches, so typing more
         // or searching again after scanning stays put, or else the next line that does.
         let anchor = selectedLine ?? highlight?.line ?? 0
