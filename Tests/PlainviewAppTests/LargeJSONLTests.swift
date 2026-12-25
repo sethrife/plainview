@@ -1133,6 +1133,37 @@ extension AppTests {
             #expect(document.lineEdits.isEmpty)
         }
 
+        @Test func savingACleanListAsPlainTextSavesOnce() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            _ = try await list(window)
+            let url = folder.appending(path: "copy.txt")
+            let error: (any Error)? = await withCheckedContinuation { done in
+                document.save(to: url, ofType: "public.data", for: .saveAsOperation) { done.resume(returning: $0) }
+            }
+            #expect(error == nil)
+            #expect(await waitUntil { window.surface is LargeTextView })
+            // No second save of the whole text after leaving the list: nothing was left to save.
+            #expect(!document.hasUnautosavedChanges)
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(!document.hasUnautosavedChanges)
+            #expect(try Data(contentsOf: url) == Data(Self.contents(clean: true).utf8))
+        }
+
+        @Test func savingAChangedListAsPlainTextSavesTheChange() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.expandRecord(line: 0)
+            list.expandedRecord(ofLine: 0)!.text = "{\n  \"id\": 0\n}"
+            let url = folder.appending(path: "copy.txt")
+            let error: (any Error)? = await withCheckedContinuation { done in
+                document.save(to: url, ofType: "public.data", for: .saveAsOperation) { done.resume(returning: $0) }
+            }
+            #expect(error == nil)
+            #expect(await waitUntil { window.surface is LargeTextView && !document.hasUnautosavedChanges })
+            #expect(try String(contentsOf: url, encoding: .utf8).hasPrefix("{\"id\":0}\n" + Self.record(1) + "\n"))
+            #expect(window.surface.textView.string.hasPrefix("{\"id\":0}\n"))
+        }
+
         @Test func aDraftsTitleFollowsItsFirstLine() async throws {
             let document = try testController.openDraft(text: Self.contents(clean: true), type: "jsonl", display: false)
             documents.append(document)

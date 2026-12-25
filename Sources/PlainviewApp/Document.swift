@@ -549,7 +549,7 @@ public final class Document: NSDocument {
                 // undone while it was written may leave nothing to save.
                 if snapshot != nil { self.linesMayMatchDisk() }
             } else {
-                if let snapshot, self.lines?.file.id != snapshot.lines.file.id {
+                if let snapshot, let lines = self.lines, lines.file.id != snapshot.lines.file.id {
                     // Another save replaced the mapped file after this one started, such as an autosave under way when
                     // a Save As began: the changes left are relative to that file, not this one. Save them again here.
                     self.markEdited()
@@ -558,8 +558,10 @@ public final class Document: NSDocument {
                     // Saved first, so the window sees the saved state when the problem changes.
                     let written = snapshot?.written
                     self.counts.withLock { $0.saved = written ?? $0.written }
-                    self.diskText = self.writtenText
-                    if let snapshot, let output = finished?.output {
+                    // A save in line mode may end after the document left line mode, as on a Save As to a type without
+                    // records. Leaving needs every change saved, so the text it decoded, now `diskText`, is what was written.
+                    if snapshot == nil || self.isLineMode { self.diskText = self.writtenText }
+                    if let snapshot, let output = finished?.output, self.isLineMode {
                         self.linesSaved(snapshot, output: output, writtenDate: finished?.writtenDate, at: url)
                         // Changes made during the save may have been undone since.
                         self.linesMayMatchDisk()
