@@ -234,8 +234,14 @@ extension AppTests {
         }
 
         @Test func aFileThatCannotBeDecodedStaysAListAndSaysSoOnce() async throws {
+            let name = "plainview-tests-\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: name))
+            defer { defaults.removePersistentDomain(forName: name) }
+            let settings = AppSettings(defaults: defaults)
             // A NUL byte past the sample `LineFile.listFormat` reads: a list, but not text Plainview can decode.
-            let (document, window) = try open(Self.contents(clean: true) + "[\"\u{0}\"]\n")
+            let document = try write(Data((Self.contents(clean: true) + "[\"\u{0}\"]\n").utf8), name: "big.jsonl")
+            let window = DocumentWindowController(document: document, settings: settings)
+            document.addWindowController(window)
             let list = try #require(window.surface as? RecordListView)
             #expect(document.isLineMode)
             var notices = 0
@@ -251,8 +257,7 @@ extension AppTests {
             document.dismissNotice()
             // Nothing tries again until the file changes, such as when the settings change.
             document.chooseType(Document.plainTextID)
-            AppSettings.shared.fontSize += 1
-            defer { AppSettings.shared.fontSize -= 1 }
+            settings.fontSize += 1
             try await Task.sleep(for: .milliseconds(100))
             #expect(notices == 1)
             #expect(window.surface === list)
@@ -289,6 +294,8 @@ extension AppTests {
             // Its text isn't in `text`, but the draft isn't empty: closing keeps it.
             document.close()
             #expect(FileManager.default.fileExists(atPath: url.path))
+            try? FileManager.default.removeItem(at: url)
+            try? testController.drafts.setType(nil, of: url)
         }
 
         // MARK: Go to Line
