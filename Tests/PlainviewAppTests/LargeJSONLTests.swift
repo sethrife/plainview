@@ -359,6 +359,25 @@ extension AppTests {
             try? testController.drafts.setType(nil, of: url)
         }
 
+        @Test func aLargeDraftIsNamedBeforeItsScanEnds() async throws {
+            let document = try testController.openDraft(text: Self.contents(clean: true), type: "jsonl", display: false)
+            documents.append(document)
+            let url = try #require(document.fileURL)
+            defer {
+                document.close()
+                try? FileManager.default.removeItem(at: url)
+                try? testController.drafts.setType(nil, of: url)
+            }
+            document.makeWindowControllers()
+            #expect(document.isLineMode)
+            #expect(document.lines?.isComplete == false)
+            #expect(document.displayName == DraftStore.name(for: Self.record(0)))
+            // With a change, the name reads the line as the document has it.
+            document.replaceLine(0, with: "{\"renamed\":0}")
+            #expect(document.lines?.isComplete == false)
+            #expect(document.displayName == "{\"renamed\":0}")
+        }
+
         // MARK: Go to Line
 
         @Test func goToLineSelectsTheRow() async throws {

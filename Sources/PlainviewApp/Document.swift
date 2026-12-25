@@ -136,13 +136,25 @@ public final class Document: NSDocument {
     /// In line mode, about the first 4,096 bytes of the lines, with their changes.
     private var linesPrefix: String? {
         guard let lines else { return nil }
-        // The first lines as the document has them, about 4,096 bytes' worth.
+        let file = lines.file
+        // Unchanged, the file's first bytes, which need no scan: the name is right as soon as the file opens.
+        guard !lineEdits.isEmpty else {
+            return String(decoding: file.data[file.bodyStart..<min(file.data.count, file.bodyStart + 4096)], as: UTF8.self)
+        }
+        // The first lines as the document has them, about 4,096 bytes' worth, decoding at most that much of a file
+        // line, which can be many megabytes.
         var prefix = ""
         var line = 0
         let count = lineEdits.count(in: lines)
         while line < count, prefix.utf8.count < 4096 {
             if line > 0 { prefix += "\n" }
-            prefix += lineEdits.text(ofLine: line, in: lines)
+            if let text = lineEdits.replacement(ofLine: line) {
+                prefix += text
+            } else if let (list, at) = lineEdits.place(ofLine: line, in: lines) {
+                let bytes = list.byteRange(ofLine: at)
+                prefix += String(decoding: list.file.data[bytes.lowerBound..<min(bytes.upperBound, bytes.lowerBound + 4096)],
+                                 as: UTF8.self)
+            }
             line += 1
         }
         return String(prefix.prefix(4096))

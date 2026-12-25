@@ -107,6 +107,12 @@ struct LineEditsTests {
         let left = now.left(afterWriting: written, over: old, to: new)
         #expect(texts(left, new) == ["b", "c", "D"])
         #expect(left.changedLines == [0, 2])
+        // A line the save wrote, changed again during it to other text, keeps that text.
+        var again = written
+        again.replace(line: 0, with: "Z", original: "b")
+        let changed = again.left(afterWriting: written, over: old, to: new)
+        #expect(texts(changed, new) == ["Z", "c", "d"])
+        #expect(changed.changedLines == [0])
         // Nothing changed during the save leaves nothing.
         #expect(written.left(afterWriting: written, over: old, to: new).isEmpty)
     }
@@ -118,7 +124,12 @@ struct LineEditsTests {
         var written = LineEdits()
         written.replace(line: 1, with: "x", original: "b")
         #expect(written.left(afterWriting: written, over: old, to: new).isEmpty)
-        #expect(LineEdits().left(afterWriting: LineEdits(), over: old, to: new).isEmpty)
+        // A line changed during the save is kept beside it.
+        var now = written
+        now.replace(line: 0, with: "A", original: "a")
+        let left = now.left(afterWriting: written, over: old, to: new)
+        #expect(texts(left, new) == ["A", "record"])
+        #expect(left.changedLines == [0])
     }
 
     @Test func segmentsCoverTheDocumentInOrder() throws {
@@ -131,6 +142,12 @@ struct LineEditsTests {
               case .lines(_, let last) = segments[2] else { Issue.record("Wrong segments"); return }
         #expect(first == 0..<1 && last == 2..<3)
         #expect(edits.segments(in: file, for: 1..<3).count == 2)
+        // A range after the first segment's end.
+        let after = edits.segments(in: file, for: 2..<3)
+        #expect(after.count == 1)
+        if case .lines(_, let range)? = after.first { #expect(range == 2..<3) } else { Issue.record("Wrong segment") }
+        #expect(edits.segments(in: file, for: 1..<1).isEmpty)
+        #expect(edits.segments(in: file, for: 3..<3).isEmpty)
     }
 
     @Test func rowsReadThroughEdits() throws {
