@@ -15,13 +15,43 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     public var focusView: NSView { tableView }
     /// The lines found so far. Complete once scanning ends, when `onScanned` is called.
     public private(set) var lines: LineList
-    private let grammar: Grammar?
+    let grammar: Grammar?
     private let cache = NSCache<NSNumber, ShownRow>()
     private var scanTask: Task<Void, Never>?
     /// Whether `onScanned` has been called, for this list or lines that replaced it.
     private var hasReportedScan = false
     /// Whether `close()` was called, after which nothing changes.
-    private var isClosed = false
+    private(set) var isClosed = false
+
+    // MARK: Expanded records (see RecordListView+Records.swift)
+
+    /// Expands, collapses and checks records. Nil means nothing expands.
+    public var expander: (any RecordExpander)?
+    /// Options for expanding, read each time.
+    public var options: () -> FormatOptions = { FormatOptions() }
+    /// Which lines are expanded, and the table rows they cover.
+    public internal(set) var rows = ListRows()
+    /// The expanded records, by line.
+    var records: [Int: ExpandedRecordView] = [:]
+    /// Shows a problem, such as why a line can't expand or a record can't collapse. Its range is in the line's text
+    /// or the record's.
+    public var onProblem: ((Diagnostic) -> Void)?
+    /// Shows a message, such as the limit being reached.
+    public var onNotice: ((String) -> Void)?
+    /// A collapse changed a line: the line, and its new text.
+    public var onLineChange: ((Int, String) -> Void)?
+    /// A record was expanded, collapsed, restored, or its text changed.
+    public var onRecordsChange: (() -> Void)?
+    /// Called for the user's expanding: the row's button, Return and →. The window sets it to expand as an undo step,
+    /// with `expand(line:)`. Nil expands at once.
+    public var onExpandRequest: ((Int) -> Void)?
+    /// Called for the user's collapsing: the row's button, ← and Escape in the record. The window sets it to collapse
+    /// as an undo step, with `collapse(line:)`. Nil collapses at once.
+    public var onCollapseRequest: ((Int) -> Void)?
+    /// The query of the last search, while its matches are shown. Typing in a record finds it again there.
+    var shownQuery: String?
+    /// The limit of the last search, for its count.
+    var shownLimit = 0
 
     /// Changes to `lines` not yet saved. Rows, copying and Find read changed lines from here.
     public var edits = LineEdits() {
@@ -42,7 +72,9 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
             guard font != oldValue else { return }
             cache.removeAllObjects()
             tableView.rowHeight = Self.rowHeight(for: font)
+            fontChanged()
             tableView.reloadData()
+            layoutRecords()
         }
     }
 
@@ -57,7 +89,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     /// Called once scanning has found every line.
     public var onScanned: ((LineList) -> Void)?
     private(set) lazy var findBar = makeFindBar()
-    private var matches: [LineMatch] = []
+    var matches: [LineMatch] = []
     private var searchTask: Task<[LineMatch], Never>?
     private var pendingSearch: Task<Void, Never>?
     /// The most lines Find lists. Lowered in tests.
@@ -67,7 +99,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     var searcher: Searcher = { LineSearch.lines(containing: $0, in: $1, edits: $2, limit: $3, isCancelled: $4) }
 
     /// The first selected line, zero-based, or nil when none is.
-    public var selectedLine: Int? { tableView.selectedRow >= 0 ? tableView.selectedRow : nil }
+    public var selectedLine: Int? { tableView.selectedRow >= 0 ? rows.place(ofRow: tableView.selectedRow).line : nil }
     /// A line, zero-based, to select once scanning reaches it, or ends. Nil when no line is waiting.
     public private(set) var pendingLine: Int? {
         didSet { if pendingLine != oldValue { onPendingLineChange?(pendingLine) } }
@@ -109,6 +141,11 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         tableView.dataSource = self
         tableView.delegate = self
         tableView.copiedText = { [weak self] in self?.copiedText() }
+        tableView.onKey = { [weak self] key in self?.handle(key) ?? false }
+        tableView.onFrameChange = { [weak self] widthChanged in
+            if widthChanged { self?.fitRecords() } else { self?.layoutRecords() }
+        }
+        tableView.onLayout = { [weak self] in self?.layoutRecords() }
         connectFindMenu()
         scrollView.documentView = tableView
         tableView.sizeLastColumnToFit()
@@ -124,9 +161,10 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         scanTask?.cancel()
         cancelSearch()
         pendingLine = nil
+        removeRecordViews()
     }
 
-    private static func rowHeight(for font: NSFont) -> CGFloat {
+    static func rowHeight(for font: NSFont) -> CGFloat {
         ceil(font.ascender - font.descender + font.leading) + 4
     }
 
@@ -180,12 +218,16 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         cache.removeAllObjects()
         // Set without its own updates: every row is shown again below.
         withoutUpdates { self.edits = edits }
+        // A record on a line that is gone was emptied, and saved so: it goes, without changing a line.
+        for line in records.keys where line >= count { dropRecord(ofLine: line, updatesTable: false) }
+        rebaseRecords()
         if problems.keys.contains(where: { $0 >= count }) { withoutUpdates { problems = problems.filter { $0.key < count } } }
         if let highlight, highlight.line >= count { withoutUpdates { self.highlight = nil } }
         matches.removeAll { $0.line >= count }
         tableView.noteNumberOfRowsChanged()
         updateGutter(rowCount: count)
         updateRows()
+        layoutRecords()
         if !lines.isComplete {
             startScan()
         } else if !hasReportedScan {
@@ -201,7 +243,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     /// Whether setting `edits`, `problems` or `highlight` leaves the rows to the caller.
     private var isHoldingUpdates = false
 
-    private func withoutUpdates(_ change: () -> Void) {
+    func withoutUpdates(_ change: () -> Void) {
         isHoldingUpdates = true
         defer { isHoldingUpdates = false }
         change()
@@ -267,6 +309,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     public func hideFind() {
         cancelSearch()
         matches = []
+        shownQuery = nil
         findBar.show(count: "")
         scrollView.isFindBarVisible = false
         highlight = nil
@@ -287,6 +330,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         guard !query.isEmpty else {
             searchTask = nil
             matches = []
+            shownQuery = nil
             highlight = nil
             findBar.show(count: "")
             return
@@ -312,7 +356,10 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         searchTask = nil
         let count = self.lines.count
         if let last = found.last, last.line >= count { found.removeAll { $0.line >= count } }
+        found = withRecords(found, query: query, limit: limit)
         matches = found
+        shownQuery = query
+        shownLimit = limit
         findBar.show(count: Self.countText(found.count, limit: limit, isComplete: lines.isComplete))
         guard movesSelection else {
             // The highlighted line may have changed. One past the last match of a search that stopped at its limit
@@ -328,6 +375,9 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         let anchor = selectedLine ?? highlight?.line ?? 0
         if let match = found.first(where: { $0.line >= anchor }) ?? found.first { reveal(match) } else { highlight = nil }
     }
+
+    /// Whether a search is running.
+    var isSearching: Bool { searchTask != nil }
 
     /// After lines changed: while Find shows a query, finds it again, leaving the selection.
     private func searchAgain() {
@@ -349,7 +399,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
 
     /// "Not found", "1 line", "12,345 lines", or "100,000+ lines" when the search stopped at its limit.
     /// While scanning, more lines may match: "Not found yet…" or "12,345+ lines…".
-    private static func countText(_ count: Int, limit: Int, isComplete: Bool) -> String {
+    static func countText(_ count: Int, limit: Int, isComplete: Bool) -> String {
         let number = count.formatted(.number.grouping(.automatic))
         guard isComplete else { return count == 0 ? "Not found yet…" : "\(number)+ lines…" }
         switch count {
@@ -376,25 +426,39 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     private func reveal(_ match: LineMatch) {
         highlight = match
         select(line: match.line)
+        if let record = records[match.line] { reveal(match.range, in: record) }
     }
 
     // MARK: Rows
 
-    /// The lines found so far.
-    public func numberOfRows(in tableView: NSTableView) -> Int { lines.count }
+    /// The lines found so far, and the filler rows of expanded records.
+    public func numberOfRows(in tableView: NSTableView) -> Int { rows.rowCount(lineCount: lines.count) }
 
-    /// A row showing the line's number, colored text and problem.
+    /// A row showing the line's number, colored text and problem, or nothing for a filler row.
     public func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let cell = tableView.makeView(withIdentifier: RecordRow.identifier, owner: nil) as? RecordRow ?? RecordRow()
-        show(row, in: cell)
+        cell.onToggle = { [weak self] line in self?.toggle(line: line) }
+        show(row: row, in: cell)
         return cell
     }
 
-    private func show(_ row: Int, in cell: RecordRow) {
+    /// VoiceOver skips filler rows.
+    public func tableView(_ tableView: NSTableView, didAdd rowView: NSTableRowView, forRow row: Int) {
+        rowView.setAccessibilityElement(rows.place(ofRow: row).offset == 0)
+    }
+
+    private func show(row: Int, in cell: RecordRow) {
+        let place = rows.place(ofRow: row)
+        guard place.offset == 0, place.line < lines.count else { return cell.showFiller() }
+        show(line: place.line, in: cell)
+    }
+
+    func show(line row: Int, in cell: RecordRow) {
         let shown = rowText(row)
         var text = shown.text
-        // A match that runs past the cut is marked up to it; never on the "…".
-        if let highlight, highlight.line == row {
+        let record = records[row]
+        // A match that runs past the cut is marked up to it; never on the "…". An expanded record shows its own.
+        if let highlight, highlight.line == row, record == nil {
             let range = NSIntersectionRange(highlight.range, NSRange(location: 0, length: shown.length))
             if range.length > 0 {
                 let marked = NSMutableAttributedString(attributedString: text)
@@ -404,7 +468,32 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
                 text = marked
             }
         }
-        cell.show(line: row, text: text, problem: problems[row], gutter: gutter)
+        let toggle: RecordRow.Toggle = record != nil ? .expanded
+            : expander == nil || shown.text.string.allSatisfy(\.isWhitespace) ? .none : .collapsed
+        // An expanded record's own problems, as it is now, replace the line's.
+        let problem = record != nil ? record?.problem : problems[row]
+        cell.show(line: row, text: text, problem: problem, gutter: gutter, toggle: toggle)
+    }
+
+    /// A filler row chosen chooses its record's row, or with the keyboard, going down from that row, the next line's.
+    public func tableView(_ tableView: NSTableView, selectionIndexesForProposedSelection proposed: IndexSet) -> IndexSet {
+        guard !rows.expansions.isEmpty else { return proposed }
+        let current = tableView.selectedRowIndexes
+        let isClick = NSApp.currentEvent?.type == .leftMouseDown
+        let count = numberOfRows(in: tableView)
+        var chosen = IndexSet()
+        for row in proposed {
+            let place = rows.place(ofRow: row)
+            guard place.offset > 0 else {
+                chosen.insert(row)
+                continue
+            }
+            let own = row - place.offset
+            let next = own + (rows.expansion(ofLine: place.line)?.rows ?? 1)
+            let goesDown = !isClick && !current.contains(row) && current.contains(own) && !current.contains(next)
+            chosen.insert(goesDown && next < count ? next : own)
+        }
+        return chosen
     }
 
     /// Reports the new selection, which replaces a line waiting for the scan.
@@ -442,10 +531,12 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
 
     /// Shows the problems, the highlight and the gutter again in every row the table has made,
     /// including those made ahead of scrolling.
-    private func updateRows() {
+    func updateRows() {
+        let count = numberOfRows(in: tableView)
         tableView.enumerateAvailableRowViews { rowView, row in
-            guard row < lines.count, let cell = rowView.view(atColumn: 0) as? RecordRow else { return }
-            show(row, in: cell)
+            guard row < count, let cell = rowView.view(atColumn: 0) as? RecordRow else { return }
+            show(row: row, in: cell)
+            rowView.setAccessibilityElement(rows.place(ofRow: row).offset == 0)
         }
     }
 
@@ -459,6 +550,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         guard wanted != gutter else { return }
         gutter = wanted
         updateRows()
+        fitRecords()
     }
 
     /// Selects a line, or the last row past the end, and scrolls to it. A line that scanning hasn't reached yet
@@ -471,9 +563,21 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         }
         pendingLine = nil
         guard lines.count > 0 else { return }
-        let row = min(max(0, line), lines.count - 1)
+        let row = rows.row(ofLine: min(max(0, line), lines.count - 1))
         tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         tableView.scrollRowToVisible(row)
+    }
+
+    /// The selected lines: each line once, though its record covers several rows.
+    var selectedLines: IndexSet {
+        let selected = tableView.selectedRowIndexes
+        guard !rows.expansions.isEmpty else { return selected }
+        var lines = IndexSet()
+        // A run of rows is a run of lines.
+        for run in selected.rangeView {
+            lines.insert(integersIn: rows.place(ofRow: run.lowerBound).line...rows.place(ofRow: run.upperBound - 1).line)
+        }
+        return lines
     }
 
     /// The most bytes Copy puts on the pasteboard.
@@ -484,7 +588,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     /// with `\n`, and runs apart are joined with `\n`. Nil when that is more than `limit` bytes in all.
     public func copiedText(limit: Int = copyLimit) -> String? {
         let changed = edits.changedLines
-        let runs = tableView.selectedRowIndexes.rangeView.map { run in
+        let runs = selectedLines.rangeView.map { run in
             (lines: run, isChanged: Self.contains(changed, anyOf: run))
         }
         var size = max(0, runs.count - 1)
@@ -539,13 +643,62 @@ private final class ShownRow {
     }
 }
 
-/// The table, which copies whole lines and handles the Find menu for the list.
+/// A key the list handles in its table.
+public enum ListKey: Sendable {
+    /// Return or Enter, and →: expand the selected line.
+    case `return`, right
+    /// ←: collapse the selected line.
+    case left
+    /// Tab: move into the selected line's expanded record.
+    case tab
+}
+
+/// The table, which copies whole lines and handles the Find menu and the keys for the list.
 public final class RecordTable: NSTableView, NSMenuItemValidation {
     /// The text to copy, or nil when there is too much of it.
     var copiedText: (() -> String?)?
     /// Find, Find Next and Find Previous, handled by the list.
     var onFind: ((NSTextFinder.Action) -> Void)?
+    /// Handles a key, returning false to leave it to the table.
+    var onKey: ((ListKey) -> Bool)?
+    /// The frame changed, and whether its width did.
+    var onFrameChange: ((_ widthChanged: Bool) -> Void)?
+    /// The table laid itself out.
+    var onLayout: (() -> Void)?
     static let findActions: [NSTextFinder.Action] = [.showFindInterface, .nextMatch, .previousMatch]
+
+    /// Whether the list handled the key.
+    @discardableResult
+    public func handle(key: ListKey) -> Bool { onKey?(key) ?? false }
+
+    public override func keyDown(with event: NSEvent) {
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        let key: ListKey? = switch event.keyCode {
+        case 36, 76: .return
+        case 124: .right
+        case 123: .left
+        case 48: .tab
+        default: nil
+        }
+        if modifiers.isEmpty, let key, handle(key: key) { return }
+        super.keyDown(with: event)
+    }
+
+    public override func setFrameSize(_ newSize: NSSize) {
+        let widthChanged = newSize.width != frame.width
+        super.setFrameSize(newSize)
+        onFrameChange?(widthChanged)
+    }
+
+    public override func setFrameOrigin(_ newOrigin: NSPoint) {
+        super.setFrameOrigin(newOrigin)
+        onFrameChange?(false)
+    }
+
+    public override func layout() {
+        super.layout()
+        onLayout?()
+    }
 
     @objc func copy(_ sender: Any?) {
         guard !selectedRowIndexes.isEmpty else { return }
@@ -575,12 +728,21 @@ public final class RecordTable: NSTableView, NSMenuItemValidation {
     }
 }
 
-/// One row: the problem dot, the line number and the colored line, laid out like the editor's gutter.
+/// One row: the problem dot, the line number, the button that expands or collapses the record, and the colored line,
+/// laid out like the editor's gutter. A filler row, under an expanded record, shows nothing.
 public final class RecordRow: NSTableCellView {
     static let identifier = NSUserInterfaceItemIdentifier("RecordRow")
     let number = NSTextField(labelWithString: "")
     let content = NSTextField(labelWithString: "")
     let dot = ProblemDot()
+    /// ▸ or ▾, as in the editor's gutter.
+    let toggle = NSButton()
+    /// The button's state.
+    enum Toggle { case none, collapsed, expanded }
+    /// Called with the row's line when its button is clicked.
+    var onToggle: ((Int) -> Void)?
+    private var line = 0
+    private var toggleStart: NSLayoutConstraint!
     /// The row's text with its token colors, shown unless the row is selected.
     private var coloredText = NSAttributedString()
     private var numberEdge: NSLayoutConstraint!
@@ -594,6 +756,9 @@ public final class RecordRow: NSTableCellView {
         let digits = String(repeating: "0", count: max(3, String(count).count)) as NSString
         return max(34, 10 + ceil(digits.size(withAttributes: [.font: numberFont]).width))
     }
+
+    /// Where the rows' text starts, for numbers ending at `gutter`. Expanded records start here too.
+    static func textStart(gutter: CGFloat) -> CGFloat { gutter + 22 }
 
     init() {
         super.init(frame: NSRect(x: 0, y: 0, width: 700, height: 20))
@@ -610,12 +775,27 @@ public final class RecordRow: NSTableCellView {
             view.setAccessibilityElement(false)
             addSubview(view)
         }
+        toggle.translatesAutoresizingMaskIntoConstraints = false
+        toggle.isBordered = false
+        toggle.bezelStyle = .inline
+        toggle.imagePosition = .imageOnly
+        toggle.imageScaling = .scaleProportionallyDown
+        toggle.contentTintColor = .secondaryLabelColor
+        toggle.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
+        toggle.target = self
+        toggle.action = #selector(toggled)
+        toggle.refusesFirstResponder = true
+        addSubview(toggle)
+        toggleStart = toggle.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.gutter(forRowCount: 0) + 4)
         // The same places as in the editor's gutter: dot at 4, numbers ending at 34, text from 56.
         // The numbers end further right when they have more than three digits.
         numberEdge = number.trailingAnchor.constraint(equalTo: leadingAnchor, constant: 34)
         contentStart = content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 56)
         NSLayoutConstraint.activate([
-            numberEdge, contentStart,
+            numberEdge, contentStart, toggleStart,
+            toggle.widthAnchor.constraint(equalToConstant: 14),
+            toggle.heightAnchor.constraint(equalToConstant: 14),
+            toggle.centerYAnchor.constraint(equalTo: centerYAnchor),
             dot.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
             dot.centerYAnchor.constraint(equalTo: centerYAnchor),
             dot.widthAnchor.constraint(equalToConstant: 6),
@@ -632,18 +812,41 @@ public final class RecordRow: NSTableCellView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("not supported") }
 
-    func show(line: Int, text: NSAttributedString, problem: Diagnostic?, gutter: CGFloat) {
+    func show(line: Int, text: NSAttributedString, problem: Diagnostic?, gutter: CGFloat, toggle state: Toggle = .none) {
+        self.line = line
         if numberEdge.constant != gutter {
             numberEdge.constant = gutter
-            contentStart.constant = gutter + 22
+            contentStart.constant = Self.textStart(gutter: gutter)
+            toggleStart.constant = gutter + 4
         }
         number.stringValue = "\(line + 1)"
         coloredText = text
         showText()
         dot.isHidden = problem == nil
         if let problem { dot.severity = problem.severity }
+        toggle.isHidden = state == .none
+        if state != .none {
+            let isExpanded = state == .expanded
+            let label = "\(isExpanded ? "Collapse" : "Expand") record on line \(line + 1)"
+            toggle.image = NSImage(systemSymbolName: isExpanded ? "chevron.down" : "chevron.right", accessibilityDescription: label)
+            toggle.setAccessibilityLabel(label)
+        }
+        setAccessibilityElement(true)
         setAccessibilityLabel("Line \(line + 1): \(text.string)" + (problem.map { ". \($0.message)" } ?? ""))
     }
+
+    /// Nothing, under an expanded record, and nothing for VoiceOver.
+    func showFiller() {
+        number.stringValue = ""
+        coloredText = NSAttributedString()
+        showText()
+        dot.isHidden = true
+        toggle.isHidden = true
+        setAccessibilityElement(false)
+        setAccessibilityLabel(nil)
+    }
+
+    @objc private func toggled() { onToggle?(line) }
 
     /// Emphasized in a selected row, which shows the text in one color.
     public override var backgroundStyle: NSView.BackgroundStyle {

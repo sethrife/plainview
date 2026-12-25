@@ -1,0 +1,373 @@
+import AppKit
+import PlainviewKit
+
+/// Expanded records in the list. Each is an `ExpandedRecordView` laid over its line's row and the filler rows after it
+/// (`rows`), so every row keeps one height. The views lie in the scroll view's clip view, above the table, and scroll
+/// with its rows. Expanding and collapsing follow the editor's rules (`RecordEditor`), with its messages.
+extension RecordListView {
+    public static let limitNotice = RecordEditor.limitNotice
+
+    // MARK: Expanding and collapsing
+
+    /// Expands a line into an editor for its indented record, over filler rows, and selects the line. False, with
+    /// nothing changed, for a line already expanded or blank, when ten are (with `onNotice`), or when the line isn't
+    /// valid (with `onProblem`, named "Line N: …", its range in the line).
+    @discardableResult
+    public func expand(line: Int) -> Bool {
+        guard !isClosed, let expander, line >= 0, line < lines.count, records[line] == nil else { return false }
+        let original = edits.text(ofLine: line, in: lines)
+        guard !original.allSatisfy(\.isWhitespace) else { return false }
+        guard !rows.isFull else {
+            onNotice?(Self.limitNotice)
+            return false
+        }
+        let text: String
+        do {
+            text = try expander.expand(original, options: options())
+        } catch {
+            onProblem?(named(error, line: line, in: original))
+            return false
+        }
+        add(line: line, original: original, text: text, isChanged: false)
+        return true
+    }
+
+    /// Collapses a record. An unchanged one gives back its original line; a changed one, the expander's collapsed
+    /// text, and `onLineChange` when that differs from the original. False, leaving it expanded, when the record is
+    /// invalid (with `onProblem`, named "Line N: …", its range in the record's text), or when the line isn't expanded.
+    @discardableResult
+    public func collapse(line: Int) -> Bool {
+        guard !isClosed, let record = records[line] else { return false }
+        let text: String
+        if !record.isChanged {
+            text = record.original
+        } else if let expander {
+            do {
+                text = try expander.collapse(record.text)
+            } catch {
+                onProblem?(named(error, line: line, in: record.text))
+                return false
+            }
+        } else {
+            text = ExpandedRecords.joined(record.text)
+        }
+        dropRecord(ofLine: line)
+        if text != record.original { onLineChange?(line, text) }
+        onRecordsChange?()
+        return true
+    }
+
+    /// Expands a line with exactly this text and state, without the expander, as undoing a collapse does.
+    /// False when the line is already expanded, gone, or ten are.
+    @discardableResult
+    public func restore(line: Int, original: String, text: String, isChanged: Bool) -> Bool {
+        guard !isClosed, line >= 0, line < lines.count, records[line] == nil, !rows.isFull else { return false }
+        add(line: line, original: original, text: text, isChanged: isChanged)
+        return true
+    }
+
+    public func expandedRecord(ofLine line: Int) -> ExpandedRecordView? { records[line] }
+
+    /// The expanded lines, in order.
+    public var expandedLines: [Int] { rows.expansions.map(\.line) }
+
+    /// Whether any expanded record was changed.
+    public var hasChangedRecords: Bool { records.values.contains(where: \.isChanged) }
+
+    /// The lines that changed records would be saved as, by line (`ExpandedRecords.savedLine`): collapsed, or joined
+    /// when invalid. A record whose saved line is its original, as after typing back what was there, isn't included.
+    public func expandedSavedLines() -> [Int: String] {
+        var saved: [Int: String] = [:]
+        for record in records.values where record.isChanged {
+            let line = savedLine(of: record)
+            if line != record.original { saved[record.line] = line }
+        }
+        return saved
+    }
+
+    // MARK: Helpers for expanding
+
+    private func add(line: Int, original: String, text: String, isChanged: Bool) {
+        let record = ExpandedRecordView(line: line, original: original, text: text, isChanged: isChanged,
+                                        grammar: grammar, font: font, indentWidth: options().tabWidth)
+        record.onTextChange = { [weak self, weak record] in
+            guard let self, let record else { return }
+            textChanged(in: record)
+        }
+        record.onEscape = { [weak self, weak record] in
+            guard let self, let record else { return }
+            escape(from: record)
+        }
+        record.onFocus = { [weak self, weak record] in
+            guard let self, let record, !isClosed, records[record.line] === record else { return }
+            // Without scrolling: the click was in sight.
+            let row = rows.row(ofLine: record.line)
+            if !tableView.isRowSelected(row) || tableView.numberOfSelectedRows > 1 {
+                tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            }
+        }
+        record.onFind = { [weak self] action in
+            guard let self, !isClosed else { return }
+            tableView.onFind?(action)
+        }
+        records[line] = record
+        rows.expand(line: line, rows: 1)
+        scrollView.contentView.addSubview(record)
+        // Its width, which its height depends on.
+        layoutRecords()
+        validate(record)
+        let wanted = rowCount(for: record)
+        if wanted > 1 {
+            rows.setRows(wanted, forLine: line)
+            let row = rows.row(ofLine: line)
+            tableView.insertRows(at: IndexSet(integersIn: (row + 1)..<(row + wanted)), withAnimation: [])
+        }
+        refreshRow(ofLine: line)
+        layoutRecords()
+        select(line: line)
+        scrollRecordToVisible(record)
+        onRecordsChange?()
+    }
+
+    /// Removes a record's view and filler rows, changing no line. `updatesTable` false leaves the table's rows to the
+    /// caller, such as when the line is gone and the row count is noted after.
+    func dropRecord(ofLine line: Int, updatesTable: Bool = true) {
+        guard let record = records.removeValue(forKey: line) else { return }
+        let hadFocus = record.hasFocus
+        let row = rows.row(ofLine: line)
+        let count = rows.expansion(ofLine: line)?.rows ?? 1
+        rows.collapse(line: line)
+        forget(record)
+        if updatesTable {
+            if count > 1 { tableView.removeRows(at: IndexSet(integersIn: (row + 1)..<(row + count)), withAnimation: []) }
+            refreshRow(ofLine: line)
+        }
+        layoutRecords()
+        if hadFocus { tableView.window?.makeFirstResponder(tableView) }
+    }
+
+    private func forget(_ record: ExpandedRecordView) {
+        record.onTextChange = nil
+        record.onEscape = nil
+        record.onFocus = nil
+        record.onFind = nil
+        record.removeFromSuperview()
+    }
+
+    /// On closing: the records go, and nothing they do reaches the list after.
+    func removeRecordViews() {
+        for record in records.values { forget(record) }
+        records = [:]
+    }
+
+    /// After new lines replaced the old, as after a save: each record's original is its line now, and it is changed
+    /// only if it would be saved as something else, such as after typing during the save.
+    func rebaseRecords() {
+        for record in records.values {
+            let saved = savedLine(of: record)
+            let now = edits.text(ofLine: record.line, in: lines)
+            record.original = now
+            record.isChanged = saved != now
+        }
+    }
+
+    private func savedLine(of record: ExpandedRecordView) -> String {
+        ExpandedRecords.savedLine(text: record.text, original: record.original, isChanged: record.isChanged) { text in
+            guard let expander else { return ExpandedRecords.joined(text) }
+            return try expander.collapse(text)
+        }
+    }
+
+    /// A problem from the expander, named with its line as the file's problems are ("Line 4: …").
+    private func named(_ error: any Error, line: Int, in text: String) -> Diagnostic {
+        guard let problem = error as? Diagnostic else {
+            return Diagnostic(range: NSRange(location: 0, length: (text as NSString).length),
+                              message: "Line \(line + 1): \(error.localizedDescription)")
+        }
+        return Diagnostic(range: problem.range, severity: problem.severity, message: "Line \(line + 1): \(problem.message)")
+    }
+
+    // MARK: The user's expanding and collapsing
+
+    func requestExpand(_ line: Int) {
+        if let onExpandRequest { onExpandRequest(line) } else { expand(line: line) }
+    }
+
+    func requestCollapse(_ line: Int) {
+        if let onCollapseRequest { onCollapseRequest(line) } else { collapse(line: line) }
+    }
+
+    /// The row's button.
+    func toggle(line: Int) {
+        guard !isClosed else { return }
+        if records[line] != nil { requestCollapse(line) } else { requestExpand(line) }
+    }
+
+    /// Return and → expand the selected line, ← collapses it, and Tab moves into its record.
+    func handle(_ key: ListKey) -> Bool {
+        guard !isClosed, let line = selectedLine else { return false }
+        switch key {
+        case .return, .right:
+            if records[line] == nil { requestExpand(line) }
+            return true
+        case .left:
+            if records[line] != nil { requestCollapse(line) }
+            return true
+        case .tab:
+            guard let record = records[line] else { return false }
+            tableView.window?.makeFirstResponder(record.editor.textView)
+            return true
+        }
+    }
+
+    /// Escape collapses the record and goes back to the table, or leaves an invalid record expanded, with the focus.
+    private func escape(from record: ExpandedRecordView) {
+        guard !isClosed, records[record.line] === record else { return }
+        requestCollapse(record.line)
+        guard records[record.line] == nil else { return }
+        tableView.window?.makeFirstResponder(tableView)
+        select(line: record.line)
+    }
+
+    // MARK: Typing
+
+    private func textChanged(in record: ExpandedRecordView) {
+        guard !isClosed, records[record.line] === record else { return }
+        validate(record)
+        resize(record)
+        refreshRow(ofLine: record.line)
+        findAgain(in: record)
+        onRecordsChange?()
+    }
+
+    /// The record's problems underlined in its editor, and the first, an error before a warning, on its row.
+    private func validate(_ record: ExpandedRecordView) {
+        let found = expander?.validate(record.text) ?? []
+        record.editor.controller.diagnostics = found
+        let first = found.first { $0.severity == .error } ?? found.first
+        record.problem = first.map { Diagnostic(range: $0.range, severity: $0.severity, message: "Line \(record.line + 1): \($0.message)") }
+    }
+
+    // MARK: Rows and layout
+
+    /// Rows for the record's text, at least 1, and at most about two-thirds of the window, past which it scrolls.
+    /// Tells the record whether it scrolls.
+    private func rowCount(for record: ExpandedRecordView) -> Int {
+        let height = tableView.rowHeight
+        let most = max(3, Int(scrollView.contentSize.height * 2 / 3 / height))
+        let needed = record.contentHeight
+        let count = max(1, min(Int(ceil(needed / height)), most))
+        record.scrolls = needed > CGFloat(count) * height
+        return count
+    }
+
+    /// Adds or removes filler rows at the end of the record's rows when its text needs more or fewer.
+    private func resize(_ record: ExpandedRecordView) {
+        guard let old = rows.expansion(ofLine: record.line)?.rows else { return }
+        let new = rowCount(for: record)
+        guard new != old else { return }
+        let row = rows.row(ofLine: record.line)
+        rows.setRows(new, forLine: record.line)
+        if new > old {
+            tableView.insertRows(at: IndexSet(integersIn: (row + old)..<(row + new)), withAnimation: [])
+        } else {
+            tableView.removeRows(at: IndexSet(integersIn: (row + new)..<(row + old)), withAnimation: [])
+        }
+        layoutRecords()
+    }
+
+    /// After the font changed: the records' text in it, and their rows for the new row height. The caller reloads the table.
+    func fontChanged() {
+        for record in records.values {
+            record.editor.textView.font = font
+            rows.setRows(rowCount(for: record), forLine: record.line)
+        }
+    }
+
+    /// After the width changed: each record's width, then its rows for the text wrapped to it.
+    func fitRecords() {
+        guard !records.isEmpty else { return }
+        layoutRecords()
+        for line in expandedLines { if let record = records[line] { resize(record) } }
+        layoutRecords()
+    }
+
+    /// Puts each record over its rows: from where the rows' text starts to the table's edge.
+    func layoutRecords() {
+        guard !records.isEmpty else { return }
+        let clip = scrollView.contentView
+        let start = RecordRow.textStart(gutter: gutter)
+        let count = tableView.numberOfRows
+        for (line, record) in records {
+            guard let expansion = rows.expansion(ofLine: line) else { continue }
+            let row = rows.row(ofLine: line)
+            guard row < count else { continue }
+            let frame = NSRect(x: start, y: tableView.rect(ofRow: row).minY, width: max(0, tableView.bounds.width - start),
+                               height: CGFloat(expansion.rows) * tableView.rowHeight)
+            let placed = clip.convert(frame, from: tableView)
+            if record.frame != placed { record.frame = placed }
+        }
+    }
+
+    /// Shows a line's row again, such as for its button.
+    func refreshRow(ofLine line: Int) {
+        let row = rows.row(ofLine: line)
+        guard row < tableView.numberOfRows,
+              let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) as? RecordRow else { return }
+        show(line: line, in: cell)
+    }
+
+    private func scrollRecordToVisible(_ record: ExpandedRecordView) {
+        guard let expansion = rows.expansion(ofLine: record.line) else { return }
+        let row = rows.row(ofLine: record.line)
+        tableView.scrollToVisible(tableView.rect(ofRow: row).union(tableView.rect(ofRow: row + expansion.rows - 1)))
+    }
+
+    // MARK: Find
+
+    /// The search's matches, with expanded records matched in their own text instead of their lines'.
+    /// A search that stopped at its limit only had lines up to its last match searched.
+    func withRecords(_ found: [LineMatch], query: String, limit: Int) -> [LineMatch] {
+        guard !records.isEmpty else { return found }
+        let searched = found.count >= limit ? found.last?.line ?? -1 : Int.max
+        var result = found.filter { records[$0.line] == nil }
+        for record in records.values where record.line <= searched {
+            if let match = Self.match(of: query, in: record) { result.append(match) }
+        }
+        return result.sorted { $0.line < $1.line }
+    }
+
+    private static func match(of query: String, in record: ExpandedRecordView) -> LineMatch? {
+        let text = record.text
+        guard let found = text.range(of: query, options: .caseInsensitive) else { return nil }
+        return LineMatch(line: record.line, range: NSRange(found, in: text))
+    }
+
+    /// After typing in a record: its match in the shown matches, the count, and the highlight on it.
+    private func findAgain(in record: ExpandedRecordView) {
+        guard let query = shownQuery else { return }
+        let match = Self.match(of: query, in: record)
+        let had = matches.contains { $0.line == record.line }
+        guard had || match != nil else { return }
+        matches.removeAll { $0.line == record.line }
+        if let match {
+            let index = matches.firstIndex { $0.line > record.line } ?? matches.endIndex
+            matches.insert(match, at: index)
+        }
+        if highlight?.line == record.line, highlight != match { highlight = match }
+        // A search still running shows its own count when it ends.
+        if !isSearching {
+            findBar.show(count: Self.countText(matches.count, limit: shownLimit, isComplete: lines.isComplete))
+        }
+    }
+
+    /// Selects a match in a record's text, with the record in sight.
+    func reveal(_ range: NSRange, in record: ExpandedRecordView) {
+        let textView = record.editor.textView
+        guard NSMaxRange(range) <= (textView.string as NSString).length else { return }
+        scrollRecordToVisible(record)
+        textView.setSelectedRange(range)
+        textView.scrollRangeToVisible(range)
+        if textView.window?.isVisible == true { textView.showFindIndicator(for: range) }
+    }
+}

@@ -1,0 +1,171 @@
+import AppKit
+import PlainviewKit
+
+/// One expanded record in the record list: an editor for its indented text, with its own undo for typing.
+/// The list lays it over its line's row and the filler rows after it.
+@MainActor
+public final class ExpandedRecordView: NSView, NSTextViewDelegate {
+    /// The record's file line, zero-based.
+    public let line: Int
+    /// The line as it was when the record was expanded: its text in the file, or its change. After a save, the
+    /// line as saved (`RecordListView.replaceLines(_:edits:)`).
+    public internal(set) var original: String
+    public let editor: EditorView
+    /// Whether the text was changed since the record was expanded, or since the last save that wrote it.
+    public internal(set) var isChanged: Bool
+    /// The record's first problem, named with its line ("Line 4: …"), or nil when it has none.
+    public internal(set) var problem: Diagnostic?
+    private let ownUndo = UndoManager()
+    private var focusObservation: NSKeyValueObservation?
+    /// Space between the border and the editor.
+    static let inset: CGFloat = 1
+
+    /// After every change to the text, typed or set.
+    var onTextChange: (() -> Void)?
+    /// Escape in the record.
+    var onEscape: (() -> Void)?
+    /// The record's text view became the first responder, such as from a click in it.
+    var onFocus: (() -> Void)?
+    /// Find, Find Next and Find Previous in the record, which the list's find bar handles.
+    var onFind: ((NSTextFinder.Action) -> Void)? {
+        get { (editor.textView as? RecordTextView)?.onFind }
+        set { (editor.textView as? RecordTextView)?.onFind = newValue }
+    }
+
+    init(line: Int, original: String, text: String, isChanged: Bool, grammar: Grammar?, font: NSFont, indentWidth: Int?) {
+        self.line = line
+        self.original = original
+        self.isChanged = isChanged
+        editor = EditorView(text: text, grammar: grammar, textView: RecordTextView(usingTextLayoutManager: true))
+        super.init(frame: NSRect(x: 0, y: 0, width: 400, height: 100))
+        let textView = editor.textView
+        textView.font = font
+        // The list's undo manager holds expanding and collapsing; typing is undone here, while the record has focus.
+        textView.delegate = self
+        editor.controller.indentWidth = indentWidth
+        // The gutter keeps its collapse controls and problem dots, without numbers: the list's row has the line's.
+        editor.controller.lineLabel = { _ in nil }
+        editor.gutter.ruleThickness = 28
+        editor.scrollView.borderType = .noBorder
+        editor.scrollView.frame = bounds.insetBy(dx: Self.inset, dy: Self.inset)
+        editor.scrollView.autoresizingMask = [.width, .height]
+        addSubview(editor.scrollView)
+        wantsLayer = true
+        layer?.borderWidth = 1
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
+        setAccessibilityLabel("Record on line \(line + 1)")
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("not supported") }
+
+    /// The record's text. Setting it counts as a change, as typing does.
+    public var text: String {
+        get { editor.textView.string }
+        set {
+            editor.textView.string = newValue
+            textDidChange(Notification(name: NSText.didChangeNotification, object: editor.textView))
+        }
+    }
+
+    public override var undoManager: UndoManager? { ownUndo }
+
+    public override var wantsUpdateLayer: Bool { true }
+
+    public override func updateLayer() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.borderColor = NSColor.separatorColor.cgColor
+            layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
+        }
+    }
+
+    /// The height the text needs at the record's width, in points, with the border.
+    var contentHeight: CGFloat {
+        let textView = editor.textView
+        var height = textView.intrinsicContentSize.height
+        if let layoutManager = textView.textLayoutManager {
+            layoutManager.ensureLayout(for: layoutManager.documentRange)
+            height = layoutManager.usageBoundsForTextContainer.height
+        }
+        return ceil(height + textView.textContainerInset.height * 2 + Self.inset * 2)
+    }
+
+    /// Whether the text fits the record's height, or it scrolls. A record that fits has no scroller, so scrolling
+    /// over it scrolls the list.
+    var scrolls = true {
+        didSet {
+            guard scrolls != oldValue else { return }
+            editor.scrollView.hasVerticalScroller = scrolls
+            editor.scrollView.verticalScrollElasticity = scrolls ? .automatic : .none
+        }
+    }
+
+    /// Whether the record's text view has the focus.
+    var hasFocus: Bool {
+        guard let responder = window?.firstResponder as? NSView else { return false }
+        return responder.isDescendant(of: self)
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        focusObservation = window?.observe(\.firstResponder, options: [.new]) { [weak self] window, _ in
+            MainActor.assumeIsolated {
+                guard let self, window.firstResponder === self.editor.textView else { return }
+                self.onFocus?()
+            }
+        }
+    }
+
+    // MARK: Text view delegate
+
+    public func undoManager(for view: NSTextView) -> UndoManager? { ownUndo }
+
+    public func textDidChange(_ notification: Notification) {
+        isChanged = true
+        onTextChange?()
+    }
+
+    // The editor's controller is the text view's delegate elsewhere: ask it as it would be asked.
+
+    public func textView(_ textView: NSTextView, shouldChangeTextInRanges affectedRanges: [NSValue],
+                         replacementStrings: [String]?) -> Bool {
+        editor.controller.textView(textView, shouldChangeTextInRanges: affectedRanges, replacementStrings: replacementStrings)
+    }
+
+    public func textView(_ textView: NSTextView, willChangeSelectionFromCharacterRanges oldRanges: [NSValue],
+                         toCharacterRanges newRanges: [NSValue]) -> [NSValue] {
+        editor.controller.textView(textView, willChangeSelectionFromCharacterRanges: oldRanges, toCharacterRanges: newRanges)
+    }
+
+    public func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        guard selector == #selector(NSResponder.cancelOperation(_:)) else {
+            return editor.controller.textView(textView, doCommandBy: selector)
+        }
+        onEscape?()
+        return true
+    }
+}
+
+/// An expanded record's text view. Find, Find Next and Find Previous go to the list's find bar, which also searches
+/// the records, rather than to a find bar inside the record.
+final class RecordTextView: NSTextView {
+    var onFind: ((NSTextFinder.Action) -> Void)?
+
+    private func listAction(_ item: NSValidatedUserInterfaceItem) -> NSTextFinder.Action? {
+        guard onFind != nil, item.action == #selector(performTextFinderAction(_:)),
+              let action = NSTextFinder.Action(rawValue: item.tag), RecordTable.findActions.contains(action) else { return nil }
+        return action
+    }
+
+    override func performTextFinderAction(_ sender: Any?) {
+        guard let item = sender as? NSValidatedUserInterfaceItem, let action = listAction(item) else {
+            return super.performTextFinderAction(sender)
+        }
+        onFind?(action)
+    }
+
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        listAction(item) != nil || super.validateUserInterfaceItem(item)
+    }
+}
