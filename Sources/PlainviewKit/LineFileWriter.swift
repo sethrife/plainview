@@ -13,10 +13,13 @@ public enum LineFileWriter {
         public let starts: ContiguousArray<UInt32>
         /// The new file's size in bytes. A file mapped later with another size has changed since.
         public let size: Int
+        /// The kinds of line break in the new file, as a scan would find them, if known.
+        public let endings: LineEndings?
 
-        public init(starts: ContiguousArray<UInt32>, size: Int) {
+        public init(starts: ContiguousArray<UInt32>, size: Int, endings: LineEndings? = nil) {
             self.starts = starts
             self.size = size
+            self.endings = endings
         }
     }
 
@@ -43,6 +46,7 @@ public enum LineFileWriter {
         let ending = lines.defaultEnding
         let crlf = Data("\r\n".utf8)
         var starts = ContiguousArray<UInt32>([UInt32(lines.file.bodyStart)])
+        var endings: LineEndings = []
         starts.reserveCapacity(edits.count(in: lines) + 1)
         var written = 0   // bytes written so far, buffered ones included
         var buffer = Data()
@@ -72,7 +76,9 @@ public enum LineFileWriter {
         var endingAtEnd: Data?
         /// Ends the open line with `lineEnding`, or CRLF after a carriage return, which would join an LF.
         func close(with lineEnding: Data) throws {
-            try put(openEndsInCR ? crlf : lineEnding)
+            let end = openEndsInCR ? crlf : lineEnding
+            try put(end)
+            endings.insert(LineEndings(of: end))
             starts.append(UInt32(written))
             isOpen = false
         }
@@ -96,8 +102,16 @@ public enum LineFileWriter {
                 // Before working out the starts, which past 4 GB don't fit in 4 bytes.
                 guard written + (to - from) < Int(UInt32.max) else { throw LineFile.Failure.tooLarge }
                 let delta = written - from
+                // The copied lines' endings: the byte before each line feed, which is the copied line's own, or the
+                // line feed before for an empty one, here as there.
                 list.starts.withUnsafeBufferPointer { old in
-                    for line in range where line + 1 < old.count { starts.append(UInt32(Int(old[line + 1]) + delta)) }
+                    data.withUnsafeBytes { bytes in
+                        for line in range where line + 1 < old.count {
+                            starts.append(UInt32(Int(old[line + 1]) + delta))
+                            let newline = Int(old[line + 1]) - 1
+                            endings.insert(newline > 0 && bytes[newline - 1] == 0x0D ? .crlf : .lf)
+                        }
+                    }
                 }
                 if to > from { try put(data[from..<to]) }
                 isOpen = !hasEnding
@@ -120,6 +134,6 @@ public enum LineFileWriter {
         try flush()
         isClosed = true
         try handle.close()
-        return Output(starts: starts, size: written)
+        return Output(starts: starts, size: written, endings: endings)
     }
 }

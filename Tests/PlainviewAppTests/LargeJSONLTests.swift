@@ -1789,6 +1789,16 @@ extension AppTests {
             #expect(try Data(contentsOf: url) == Data((crlf + lf).utf8))
         }
 
+        @Test func theScanAndASaveKnowTheLineEndings() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            _ = try await list(window)
+            #expect(document.lines?.endings == [.lf])
+            window.deleteLines([0])
+            endEvent()
+            await saved(document)
+            #expect(document.lines?.endings == [.lf])   // from the writer, without a scan
+        }
+
         @Test func undoingADeleteSelectsTheLinesThatCameBack() async throws {
             let (document, window) = try open(Self.contents(clean: true))
             let list = try await list(window)

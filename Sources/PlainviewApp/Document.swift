@@ -532,7 +532,7 @@ public final class Document: NSDocument {
         var saved: LineList
         if file.data.count == output.size, Int(output.starts[0]) == file.bodyStart,
            writtenDate == nil || date == nil || writtenDate == date {
-            saved = LineList(file: file, starts: output.starts)
+            saved = LineList(file: file, starts: output.starts, endings: output.endings)
         } else {
             // Changed again since it was written: scan it.
             saved = LineList(file: file)

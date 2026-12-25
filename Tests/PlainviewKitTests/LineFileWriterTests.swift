@@ -26,6 +26,7 @@ final class LineFileWriterTests {
         var scanned = LineList(file: try LineFile(data: written))
         scanned.scanAll()
         #expect(Array(scanned.starts) == Array(output.starts), "starts for \(changes)")
+        #expect(output.endings == scanned.endings, "endings for \(changes)")
         #expect(output.size == written.count, "size for \(changes)")
         return Array(written)
     }
@@ -112,6 +113,7 @@ final class LineFileWriterTests {
         var scanned = LineList(file: try LineFile(data: data))
         scanned.scanAll()
         #expect(output.starts == scanned.starts)
+        #expect(output.endings == scanned.endings)
         #expect(output.size == data.count)
         return String(decoding: data, as: UTF8.self)
     }
@@ -332,6 +334,7 @@ final class LineFileWriterTests {
                 var scanned = LineList(file: try LineFile(data: Data(written)))
                 scanned.scanAll()
                 #expect(Array(output.starts) == Array(scanned.starts), "\(context)")
+                #expect(output.endings == scanned.endings, "\(context)")
                 // Read back, the lines are the document's, but for an emptied last line without a break, which
                 // leaves nothing.
                 var texts = document.map { line in
@@ -442,5 +445,20 @@ struct SplitMix: RandomNumberGenerator {
         z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
         z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
         return z ^ (z >> 31)
+    }
+}
+
+extension LineFileWriterTests {
+    @Test func theNewFilesLineEndingsAreKnownWithoutAScan() throws {
+        // Copied lines bring theirs, only the ones copied; new and changed lines the ones written for them.
+        let mixed = try lines(Array("a\r\nb\nc\n".utf8))
+        var edits = LineEdits()
+        edits.delete(0..<1)
+        let url = folder.appending(path: "\(UUID().uuidString).jsonl")
+        let output = try LineFileWriter.write(mixed, edits: edits, to: url)
+        #expect(output.endings == [.lf])
+        let saved = LineList(file: try LineFile(cloneOf: url), starts: output.starts, endings: output.endings)
+        #expect(saved.endings == [.lf] && saved.hasOneLineEnding)
+        #expect(try write("a\r\nb", [1: "y"]) == "a\r\ny")
     }
 }

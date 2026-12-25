@@ -195,9 +195,11 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
             while offset < file.data.count {
                 let start = offset
                 let end = min(start + LineFile.chunkSize, file.data.count)
-                let breaks = await Task.detached(priority: .userInitiated) { file.lineBreaks(in: start..<end) }.value
+                let (breaks, endings) = await Task.detached(priority: .userInitiated) {
+                    file.lineBreaksAndEndings(in: start..<end)
+                }.value
                 guard let self, !Task.isCancelled else { return }
-                lines.add(breaks, through: end)
+                lines.add(breaks, endings: endings, through: end)
                 tableView.noteNumberOfRowsChanged()
                 updateGutter(rowCount: lineCount)
                 selectPendingLine()

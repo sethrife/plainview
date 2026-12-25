@@ -18,6 +18,7 @@ struct LineTransformTests {
         var scanned = LineList(file: try LineFile(data: data))
         scanned.scanAll()
         #expect(output.starts == scanned.starts && output.size == data.count)
+        #expect(output.endings == scanned.endings)
         return String(decoding: data, as: UTF8.self)
     }
 

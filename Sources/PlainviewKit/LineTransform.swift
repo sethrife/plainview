@@ -76,6 +76,7 @@ public enum LineTransform {
         let ending: Data
         let crlf = Data("\r\n".utf8)
         var starts: ContiguousArray<UInt32>
+        var endings: LineEndings = []
         /// Bytes written so far, buffered ones included.
         var written = 0
         var buffer = Data()
@@ -127,7 +128,9 @@ public enum LineTransform {
 
         /// Ends the last line written with the file's ending, or CRLF after a carriage return.
         func endLine() throws {
-            try put(lastEndsInCR ? crlf : ending)
+            let end = lastEndsInCR ? crlf : ending
+            try put(end)
+            endings.insert(LineEndings(of: end))
             starts.append(UInt32(written))
         }
 
@@ -163,7 +166,7 @@ public enum LineTransform {
             try flush()
             isClosed = true
             try handle.close()
-            return LineFileWriter.Output(starts: starts, size: written)
+            return LineFileWriter.Output(starts: starts, size: written, endings: endings)
         }
 
         func close() {
