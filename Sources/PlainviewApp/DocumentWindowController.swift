@@ -150,6 +150,10 @@ public final class DocumentWindowController: NSWindowController {
     /// Whether a large file not in line mode should become a record list: its type has records, it's in UTF-8 or ASCII
     /// with LF or CRLF line endings, and it hasn't failed to map as it is (`unmappable`). The list reads the file, so it
     /// also needs the file to hold the text: no unsaved edits and no change on disk waiting, unless `ignoringEdits`.
+    ///
+    /// Only the simplified view becomes the list, and only the list the simplified view. Unlike in stage 1, a type
+    /// change no longer turns a simplified view whose text has shrunk below the large file limit into the editor:
+    /// it stays the simplified view until the file is opened again.
     private static func wantsList(_ document: Document, unmappable: FileVersion?, ignoringEdits: Bool = false) -> Bool {
         guard !document.isLineMode, document.bundle?.recordExpander != nil, canUseList(document),
               unmappable != FileVersion(document) else { return false }
@@ -373,7 +377,8 @@ public final class DocumentWindowController: NSWindowController {
 
     private func applyType() {
         guard !isClosed else { return }
-        // A large file switches between the record list and the simplified view when its type changes.
+        // A large file switches between the record list and the simplified view when its type changes. Nothing else
+        // changes the surface here: the editor and the simplified view stay as they are (see `wantsList`).
         if wantsToLeaveList {
             leaveList()
         } else if isStuckInList {
