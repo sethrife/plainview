@@ -9,6 +9,11 @@ public enum LineFileWriter {
 
     /// Writes to `url`, replacing any file there, and returns the line starts of the new file, so it needs no scan.
     /// `lines` must be complete. Throws `LineFile.Failure.tooLarge` when the result would reach 4 GB.
+    ///
+    /// A write that fails may leave part of the file at `url`, so write to a temporary place and move it.
+    ///
+    /// A last line without a line break that is changed to "" leaves nothing behind it, so the new file has one line
+    /// fewer: "a\nb" with line 1 emptied is written as "a\n", and the starts returned say so, as a scan would.
     public static func write(_ lines: LineList, edits: LineEdits, to url: URL) throws -> ContiguousArray<UInt32> {
         precondition(lines.isComplete, "Write a list once it has been scanned.")
         let data = lines.file.data
@@ -16,7 +21,8 @@ public enum LineFileWriter {
             throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: url.path])
         }
         let handle = try FileHandle(forWritingTo: url)
-        defer { try? handle.close() }
+        var isClosed = false
+        defer { if !isClosed { try? handle.close() } }   // after an error
 
         var starts = ContiguousArray<UInt32>()
         starts.reserveCapacity(lines.starts.count)
@@ -46,6 +52,8 @@ public enum LineFileWriter {
             guard !range.isEmpty else { return }
             let from = Int(lines.starts[range.lowerBound])
             let to = range.upperBound < lines.starts.count ? Int(lines.starts[range.upperBound]) : data.count
+            // Before working out the starts, which past 4 GB don't fit in 4 bytes.
+            guard written + (to - from) < Int(UInt32.max) else { throw LineFile.Failure.tooLarge }
             let delta = written - from
             lines.starts.withUnsafeBufferPointer { old in
                 for line in range { starts.append(UInt32(Int(old[line]) + delta)) }
@@ -67,6 +75,8 @@ public enum LineFileWriter {
         // The rest, including the start of the empty line after a final line break, which the list also keeps.
         try copy(next..<lines.starts.count)
         try flush()
+        isClosed = true
+        try handle.close()
         return starts
     }
 }

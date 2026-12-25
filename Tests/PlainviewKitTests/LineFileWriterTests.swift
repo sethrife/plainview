@@ -82,4 +82,133 @@ final class LineFileWriterTests {
         #expect(starts.count == list.starts.count)
         #expect(elapsed < .seconds(5))
     }
+
+    @Test func emptyingALastLineWithoutABreakLeavesOneLineFewer() throws {
+        let list = try lines(Array("a\nb".utf8))
+        #expect(list.count == 2)
+        var edits = LineEdits()
+        edits.replace(line: 1, with: "", original: "b")
+        let url = folder.appending(path: "empty-last.jsonl")
+        let starts = try LineFileWriter.write(list, edits: edits, to: url)
+        let data = try Data(contentsOf: url)
+        #expect(Array(data) == Array("a\n".utf8))
+        #expect(Array(starts) == [0, 2])
+        let written = LineList(file: try LineFile(data: data), starts: starts)
+        #expect(written.count == 1)
+        var scanned = LineList(file: try LineFile(data: data))
+        scanned.scanAll()
+        #expect(Array(scanned.starts) == Array(starts))
+    }
+
+    /// A file just under 4 GB, mostly a hole, so it takes no room: a line that grows pushes the last line's start
+    /// past what 4 bytes hold. The writer must throw before working out that start.
+    @Test func growingAFileToFourGigabytesThrows() throws {
+        let size = Int(UInt32.max) - 2
+        let source = folder.appending(path: "huge.jsonl")
+        FileManager.default.createFile(atPath: source.path, contents: Data("a\n".utf8))
+        let handle = try FileHandle(forWritingTo: source)
+        try handle.seek(toOffset: UInt64(size - 2))
+        try handle.write(contentsOf: Data("\nb".utf8))
+        try handle.close()
+        let list = LineList(file: try LineFile(contentsOf: source), starts: [0, 2, UInt32(size - 1)])
+        #expect(list.count == 3)
+        var edits = LineEdits()
+        edits.replace(line: 0, with: "aaaaaaaa", original: "a")
+        #expect(throws: LineFile.Failure.tooLarge) {
+            try LineFileWriter.write(list, edits: edits, to: self.folder.appending(path: "out.jsonl"))
+        }
+    }
+
+    /// Small random files and edits, checked against a simple writer: split the body into lines with their endings,
+    /// put each line or its replacement back, then the ending.
+    @Test func randomFilesMatchASimpleWriter() throws {
+        for seed in [1, 2, 3, 4] as [UInt64] {
+            var random = SplitMix(state: seed)
+            for _ in 0..<50 {
+                let bytes = randomFile(&random)
+                let list = try lines(bytes)
+                var edits = LineEdits()
+                switch Int.random(in: 0..<6, using: &random) {
+                case 0: break
+                case 1:   // every line
+                    for line in 0..<list.count {
+                        edits.replace(line: line, with: randomText(&random), original: list.text(ofLine: line))
+                    }
+                case 2:   // the first line, and one past the end
+                    edits.replace(line: 0, with: randomText(&random), original: list.count > 0 ? list.text(ofLine: 0) : "?")
+                    edits.replace(line: list.count + Int.random(in: 0..<3, using: &random), with: "past", original: "?")
+                default:
+                    for _ in 0..<Int.random(in: 1...4, using: &random) {
+                        let line = Int.random(in: 0...(list.count + 2), using: &random)
+                        edits.replace(line: line, with: randomText(&random),
+                                      original: line < list.count ? list.text(ofLine: line) : "?")
+                    }
+                }
+                let url = folder.appending(path: "random.jsonl")
+                let starts = try LineFileWriter.write(list, edits: edits, to: url)
+                let written = Array(try Data(contentsOf: url))
+                let expected = referenceWrite(bytes, edits.replaced)
+                #expect(written == expected, "seed \(seed): \(bytes) with \(edits.replaced)")
+                var scanned = LineList(file: try LineFile(data: Data(expected)))
+                scanned.scanAll()
+                #expect(Array(starts) == Array(scanned.starts), "seed \(seed): \(bytes) with \(edits.replaced)")
+            }
+        }
+    }
+
+    func randomFile(_ random: inout SplitMix) -> [UInt8] {
+        switch Int.random(in: 0..<12, using: &random) {
+        case 0: return []
+        case 1: return [0xEF, 0xBB, 0xBF]
+        default: break
+        }
+        // Letters, LF, lone CR, CRLF, two-byte UTF-8, invalid bytes, a cut character, blank lines.
+        let pieces: [[UInt8]] = [[0x61], [0x62], [0x0A], [0x0D], [0x0D, 0x0A], [0xC3, 0xA9], [0xFF], [0xC3],
+                                 [0x7B, 0x7D], [0x0A, 0x0A]]
+        var bytes: [UInt8] = Int.random(in: 0..<4, using: &random) == 0 ? [0xEF, 0xBB, 0xBF] : []
+        for _ in 0..<Int.random(in: 1..<30, using: &random) { bytes += pieces.randomElement(using: &random)! }
+        if Int.random(in: 0..<5, using: &random) == 0 { bytes.append(0x0D) }   // a carriage return last
+        return bytes
+    }
+
+    /// No line feed and no carriage return last, as `LineEdits` asks; a carriage return inside is fine.
+    func randomText(_ random: inout SplitMix) -> String {
+        let pieces = ["x", "é", "\r", "{}", "", "ß", "🙂", " "]
+        var text = (0..<Int.random(in: 0..<5, using: &random)).map { _ in pieces.randomElement(using: &random)! }.joined()
+        while text.utf8.last == 0x0D { text.removeLast() }
+        return text
+    }
+
+    func referenceWrite(_ bytes: [UInt8], _ edits: [Int: String]) -> [UInt8] {
+        let bom = bytes.starts(with: [0xEF, 0xBB, 0xBF]) ? 3 : 0
+        var out = Array(bytes[0..<bom])
+        var lines: [(text: [UInt8], ending: [UInt8])] = []
+        var line: [UInt8] = []
+        for byte in bytes[bom...] {
+            if byte == 0x0A {
+                if line.last == 0x0D { line.removeLast(); lines.append((line, [0x0D, 0x0A])) } else { lines.append((line, [0x0A])) }
+                line = []
+            } else {
+                line.append(byte)
+            }
+        }
+        if !line.isEmpty { lines.append((line, [])) }
+        for (index, line) in lines.enumerated() {
+            out += edits[index].map { Array($0.utf8) } ?? line.text
+            out += line.ending
+        }
+        return out
+    }
+}
+
+/// A seeded random number generator, so a failure can be repeated.
+struct SplitMix: RandomNumberGenerator {
+    var state: UInt64
+    mutating func next() -> UInt64 {
+        state &+= 0x9E3779B97F4A7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+        return z ^ (z >> 31)
+    }
 }
