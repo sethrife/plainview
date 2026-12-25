@@ -263,6 +263,24 @@ extension AppTests {
             #expect(window.surface === list)
         }
 
+        @Test func tryingAgainAfterTheSaveToLeaveTheListFailedLeavesIt() async throws {
+            let (document, window) = try open(Self.contents(clean: true), name: "leaving.jsonl")
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { list.lines.isComplete })
+            document.replaceLine(0, with: "{}")
+            try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+            document.chooseType(Document.plainTextID)
+            #expect(await waitUntil { if case .saveFailed = document.problem { true } else { false } })
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+            #expect(window.surface === list)
+            document.retrySave()
+            #expect(await waitUntil { window.surface is LargeTextView })
+            #expect(!document.isLineMode)
+            #expect(window.surface.textView.string.hasPrefix("{}\n" + Self.record(1) + "\n"))
+            #expect(window.status.typeID == Document.plainTextID)
+        }
+
         @Test func aSaveGivesTheListTheNewFile() async throws {
             let (document, window) = try open(Self.contents(clean: true))
             let list = try #require(window.surface as? RecordListView)

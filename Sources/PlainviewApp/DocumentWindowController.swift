@@ -359,10 +359,13 @@ public final class DocumentWindowController: NSWindowController {
     /// Nothing else switches it; other Settings changes only apply the settings.
     private var isWaitingForList: Bool { wantsList(ignoringEdits: true) }
 
-    /// After the document's problem changes, including after every save that works.
+    /// After the document's problem changes, including after every save that works. The simplified view waiting for
+    /// the list becomes it once the file holds the text, and the list waiting to leave gives way once its changes are
+    /// saved, such as after Try Again or Keep Mine, unless its own save for leaving is still under way.
     private func stateChanged() {
         refreshStatus()
-        if !isClosed, wantsList() { applyType() }
+        guard !isClosed else { return }
+        if wantsList() || (wantsToLeaveList && !source.hasUnautosavedChanges && !isSavingToLeaveList) { applyType() }
     }
 
     private func applyType() {
@@ -399,9 +402,9 @@ public final class DocumentWindowController: NSWindowController {
     static let typeDidChange = Notification.Name("PlainviewTypeDidChange")
 
     /// Takes the document out of line mode for a type without records, decoding the file into the simplified view.
-    /// Unsaved changes are saved first, then the type is applied again; a save that doesn't work leaves the list.
-    /// A file that isn't text Plainview can decode stays a list too, which a notice says once: leaving isn't tried
-    /// again until another file is mapped.
+    /// Unsaved changes are saved first, then the type is applied again; a save that doesn't work leaves the list
+    /// waiting, until a later save works (see `stateChanged()`). A file that isn't text Plainview can decode stays a
+    /// list too, which a notice says once: leaving isn't tried again until another file is mapped.
     private func leaveList() {
         if source.hasUnautosavedChanges {
             guard !isSavingToLeaveList else { return }
