@@ -165,6 +165,15 @@ extension RecordListView {
         return set
     }
 
+    /// Selects lines, each by its own row, and scrolls to the first. Lines past the end are left out.
+    public func select(lines: IndexSet) {
+        let lines = lines.intersection(IndexSet(integersIn: 0..<lineCount))
+        guard let first = lines.first else { return }
+        pendingLine = nil
+        tableView.selectRowIndexes(rowsShowing(lines), byExtendingSelection: false)
+        tableView.scrollRowToVisible(rows.row(ofLine: first))
+    }
+
     /// The rows of `lines`: each line's own row, without the filler rows of its record.
     private func rowsShowing(_ lines: IndexSet) -> IndexSet {
         var result = IndexSet()

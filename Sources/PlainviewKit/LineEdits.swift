@@ -320,6 +320,113 @@ public struct LineEdits: Sendable, Equatable {
         return edits
     }
 
+    /// Lines taken out of a document, to put back later with `insert(_:at:in:)`, as undoing a delete does, which a
+    /// save can outlive. Few lines that read back as they are are kept as their text, which keeps no file mapped;
+    /// others as lines of the lists they read (as `absolute(in:)`), which stay mapped while this is kept.
+    public struct Taken: Sendable {
+        /// One line kept as text: the line of a file, by its id, it reads (`isRead`) or replaced, if any.
+        fileprivate struct Line: Sendable {
+            let text: String
+            let file: UUID?
+            let line: Int
+            let isRead: Bool
+        }
+        fileprivate enum Lines: Sendable {
+            case text([Line])
+            /// Runs as `absolute(in:)` makes them: no `.base` run, and no `.base` origin.
+            case runs([Run])
+        }
+        fileprivate let lines: Lines
+        /// The number of lines.
+        public let count: Int
+        /// Whether a file stays mapped while this is kept: the lines are kept as lines of the lists they read.
+        public var keepsFile: Bool {
+            if case .runs = lines { true } else { false }
+        }
+    }
+
+    /// The most lines, and bytes, `taken(_:in:maxTextLines:maxTextBytes:)` keeps as text.
+    public static let takenTextLines = 10_000
+    public static let takenTextBytes = 4 << 20
+
+    /// The lines in `range`, kept apart from the file mapped now, which a save may replace before they are put back.
+    /// As their text when there are at most `maxTextLines` of at most `maxTextBytes` in all, and each would be written
+    /// back as it is: valid UTF-8, no carriage return of its own, with the line ending new text gets. `lines` must be
+    /// complete.
+    public func taken(_ range: Range<Int>, in lines: LineList, maxTextLines: Int = takenTextLines,
+                      maxTextBytes: Int = takenTextBytes) -> Taken {
+        precondition(lines.isComplete, "Take lines once the file is scanned.")
+        precondition(range.lowerBound >= 0 && range.upperBound <= count(in: lines), "Take lines the document has.")
+        var copy = self
+        let start = copy.cut(at: range.lowerBound)
+        let end = copy.cut(at: range.upperBound)
+        let runs = Array(copy.runs[start..<end])
+        if range.count <= maxTextLines, let text = Self.textLines(of: runs, in: lines, maxBytes: maxTextBytes) {
+            return Taken(lines: .text(text), count: range.count)
+        }
+        let absolute = runs.map { run -> Run in
+            switch run {
+            case .base(let range): .list(lines, range)
+            case .text(let text, .base(let line)?): .text(text, origin: .list(lines, line))
+            case .text, .list: run
+            }
+        }
+        return Taken(lines: .runs(absolute), count: range.count)
+    }
+
+    /// The lines of `runs` as text, or nil when there are more than `maxBytes` or one wouldn't be written back as it is.
+    private static func textLines(of runs: [Run], in lines: LineList, maxBytes: Int) -> [Taken.Line]? {
+        var result: [Taken.Line] = []
+        var bytes = 0
+        for run in runs {
+            switch run {
+            case .base(let range), .list(_, let range):
+                let list = if case .list(let other, _) = run { other } else { lines }
+                let ending = list.defaultEnding
+                for line in range {
+                    let byteRange = list.byteRange(ofLine: line)
+                    bytes += byteRange.count
+                    guard bytes <= maxBytes, list.ending(ofLine: line) == ending else { return nil }
+                    let data = list.file.data[byteRange]
+                    let text = String(decoding: data, as: UTF8.self)
+                    guard text.utf8.last != 0x0D, text.utf8.elementsEqual(data) else { return nil }
+                    result.append(Taken.Line(text: text, file: list.file.id, line: line, isRead: true))
+                }
+            case .text(let text, let origin):
+                bytes += text.utf8.count
+                guard bytes <= maxBytes, text.utf8.last != 0x0D else { return nil }
+                let place = origin?.place(in: lines)
+                result.append(Taken.Line(text: text, file: place?.list.file.id, line: place?.line ?? 0, isRead: false))
+            }
+        }
+        return result
+    }
+
+    /// Puts lines taken back before `line`, which may be the line after the last. Lines of `lines`' own file, read or
+    /// replaced, are its lines again; lines taken as text from another file are new text. `lines` must be complete.
+    public mutating func insert(_ taken: Taken, at line: Int, in lines: LineList) {
+        precondition(lines.isComplete, "Put lines back once the file is scanned.")
+        precondition(line >= 0 && line <= count(in: lines), "Put lines back within the document.")
+        let id = lines.file.id
+        let new: [Run] = switch taken.lines {
+        case .text(let taken):
+            taken.map { line in
+                let isOwn = line.file == id
+                if line.isRead { return isOwn ? .base(line.line..<line.line + 1) : .text(line.text, origin: nil) }
+                return .text(line.text, origin: isOwn ? .base(line.line) : nil)
+            }
+        case .runs(let runs):
+            runs.map { run in
+                switch run {
+                case .list(let other, let range) where other.file.id == id: .base(range)
+                case .text(let text, .list(let other, let line)?) where other.file.id == id: .text(text, origin: .base(line))
+                default: run
+                }
+            }
+        }
+        splice(line..<line, with: new)
+    }
+
     /// The changes left once a save of `written`, the document's changes when it started, over `old` wrote the file
     /// now listed as `new`, where `self` is the document now, also over `old`. A line whose text is as it was in
     /// `written` is as the save left it, even where the save wrote other text, such as an expanded record's saved line.

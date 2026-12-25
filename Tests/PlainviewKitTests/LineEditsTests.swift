@@ -232,6 +232,104 @@ struct LineEditsTests {
         #expect(texts(edits, file) == ["y", "a"])
     }
 
+    // MARK: Lines taken and put back
+
+    @Test func linesTakenGoBackAsTheyWere() throws {
+        let file = try lines("a\nb\nc\nd\n")
+        var edits = LineEdits()
+        edits.replace(line: 2, with: "C", original: "c")
+        let before = edits
+        let taken = edits.taken(1..<3, in: file)
+        #expect(taken.count == 2 && !taken.keepsFile)
+        edits.delete(1..<3)
+        edits.replace(line: 1, with: "D", original: "d")   // a line the delete didn't take keeps its change
+        edits.insert(taken, at: 1, in: file)
+        #expect(texts(edits, file) == ["a", "b", "C", "D"])
+        #expect(edits.origin(ofLine: 2) == .base(2) && edits.baseLine(ofLine: 1) == 1)
+        edits.replace(line: 3, with: "d", original: "d")
+        #expect(edits == before)
+        // With no change, no change again.
+        var none = LineEdits()
+        let all = none.taken(0..<4, in: file)
+        none.delete(0..<4)
+        none.insert(all, at: 0, in: file)
+        #expect(none.isEmpty)
+    }
+
+    @Test func linesTakenComeBackAsTextAfterTheFileIsReplaced() throws {
+        let old = try lines("a\nb\nc\n")
+        var edits = LineEdits()
+        edits.replace(line: 1, with: "B", original: "b")
+        let taken = edits.taken(0..<2, in: old)
+        #expect(!taken.keepsFile)
+        let new = try lines("c\n")
+        var after = LineEdits()
+        after.insert(taken, at: 0, in: new)
+        #expect(texts(after, new) == ["a", "B", "c"])
+        #expect(after.origin(ofLine: 0) == nil && after.origin(ofLine: 1) == nil)
+        #expect(after.runs.allSatisfy { if case .text = $0 { true } else { false } })
+    }
+
+    @Test func manyLinesTakenKeepTheirFile() throws {
+        let old = try lines("a\nb\nc\n")
+        let edits = LineEdits()
+        let byLines = edits.taken(0..<3, in: old, maxTextLines: 2)
+        let byBytes = edits.taken(0..<3, in: old, maxTextBytes: 2)
+        #expect(byLines.keepsFile && byBytes.keepsFile)
+        let new = try lines("x\n")
+        var after = LineEdits()
+        after.insert(byLines, at: 0, in: new)
+        #expect(texts(after, new) == ["a", "b", "c", "x"])
+        #expect(after.origin(ofLine: 1) == .list(old, 1))
+        var back = LineEdits()
+        back.delete(0..<3)
+        back.insert(byBytes, at: 0, in: old)
+        #expect(back.isEmpty)
+    }
+
+    @Test func linesThatTextWouldChangeKeepTheirFile() throws {
+        let edits = LineEdits()
+        // Invalid UTF-8, an ending other than the file's, a carriage return of the line's own, no ending at all.
+        var invalid = LineList(file: try LineFile(data: Data([0x61, 0x0A, 0xFF, 0x0A])))
+        invalid.scanAll()
+        #expect(edits.taken(1..<2, in: invalid).keepsFile)
+        let mixed = try lines("a\nb\r\nc\n")
+        #expect(edits.taken(1..<2, in: mixed).keepsFile)
+        #expect(!edits.taken(0..<1, in: mixed).keepsFile)
+        let cr = try lines("a\nb\r\r\n")
+        #expect(edits.taken(1..<2, in: cr).keepsFile)
+        let open = try lines("a\nb")
+        #expect(edits.taken(1..<2, in: open).keepsFile)
+        #expect(!edits.taken(0..<1, in: open).keepsFile)
+        let crlf = try lines("a\r\nb\r\n")
+        #expect(!edits.taken(0..<2, in: crlf).keepsFile)
+    }
+
+    @Test func linesOfAnotherFileTakenComeBackAsText() throws {
+        let file = try lines("a\nb\n")
+        let other = try lines("x\ny\nz\n")
+        var edits = LineEdits.lines(of: other, replacing: file)
+        edits.replace(line: 2, with: "Z", original: "z")
+        let taken = edits.taken(1..<3, in: file)
+        #expect(!taken.keepsFile)
+        edits.delete(1..<3)
+        edits.insert(taken, at: 1, in: file)
+        #expect(texts(edits, file) == ["x", "y", "Z"])
+        #expect(edits.origin(ofLine: 1) == nil && edits.origin(ofLine: 2) == nil)
+    }
+
+    @Test func linesTakenFromTheEndComeBackAtTheEnd() throws {
+        let file = try lines("a\nb\nc\n")
+        var edits = LineEdits()
+        edits.insert(["d"], at: 3)
+        let taken = edits.taken(2..<4, in: file)
+        edits.delete(2..<4)
+        #expect(texts(edits, file) == ["a", "b"])
+        edits.insert(taken, at: 2, in: file)
+        #expect(texts(edits, file) == ["a", "b", "c", "d"])
+        #expect(edits.baseLine(ofLine: 2) == 2 && edits.origin(ofLine: 3) == nil)
+    }
+
     // MARK: Alignment
 
     @Test func replacedLinesAreAlignedAndMovedOnesAreNot() throws {

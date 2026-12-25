@@ -346,7 +346,7 @@ public final class DocumentWindowController: NSWindowController {
         list.onRecordsChange = { [weak self] in self?.recordsChanged() }
         list.onExpandRequest = { [weak self] in self?.expandRecord(line: $0) }
         list.onCollapseRequest = { [weak self] in self?.collapseRecord(line: $0) }
-        list.onDeleteRequest = { [weak self] in self?.deleteLines($0) }
+        list.onDeleteRequest = { [weak self] in if self?.deleteLines($0) == false { NSSound.beep() } }
         source.expandedLinesSource = { [weak list] in list?.expandedSavedLines() ?? [:] }
     }
 
@@ -762,10 +762,14 @@ public final class DocumentWindowController: NSWindowController {
         case #selector(expandRecord(_:)):
             // A blank line expands as an empty record.
             guard list.expander != nil, let line = list.selectedLine, list.expandedRecord(ofLine: line) == nil else { return false }
-            return lineText(line, in: list) != nil
+            return hasLine(line, in: list)
         case #selector(collapseRecord(_:)): return list.selectedLine.flatMap(list.expandedRecord(ofLine:)) != nil
-        case #selector(delete(_:)): return canChangeLines(in: list) && !list.selectedLines.isEmpty
-        case #selector(addRecordBelow(_:)): return canChangeLines(in: list) && list.expander != nil
+        case #selector(delete(_:)):
+            return canChangeLines(in: list) && !list.tableView.selectedRowIndexes.isEmpty && window?.attachedSheet == nil
+        case #selector(addRecordBelow(_:)):
+            // Not while typing in a field, such as Find's, which ⌘Return is left to.
+            return canChangeLines(in: list) && list.expander != nil && window?.attachedSheet == nil
+                && (window?.firstResponder as? NSTextView)?.isFieldEditor != true
         case #selector(goToLine(_:)): return window?.attachedSheet == nil
         default: return true
         }
@@ -786,9 +790,13 @@ public final class DocumentWindowController: NSWindowController {
     /// list has found. The list's lines map the document's file, and may have been scanned further: the document's are
     /// only complete once the list's scan ends (`linesScanned`), and until then may not reach the line at all.
     private func lineText(_ line: Int, in list: RecordListView) -> String? {
-        guard line >= 0, line < source.lineEdits.count(in: list.lines), list.lines.file.id == source.lines?.file.id
-        else { return nil }
+        guard hasLine(line, in: list) else { return nil }
         return source.lineEdits.text(ofLine: line, in: list.lines)
+    }
+
+    /// Whether the document has a line, as `lineText(_:in:)` would read it, without reading it.
+    private func hasLine(_ line: Int, in list: RecordListView) -> Bool {
+        line >= 0 && list.lines.file.id == source.lines?.file.id && line < source.lineEdits.count(in: list.lines)
     }
 
     /// Expands a record in the list, as one undo step that collapses it again.
@@ -936,8 +944,8 @@ public final class DocumentWindowController: NSWindowController {
     /// Whether the list's lines can be deleted, added or all replaced: once its scan has found every line, and while
     /// no Format or command is running on it.
     private func canChangeLines(in list: RecordListView) -> Bool {
-        list.lines.isComplete && source.lines?.isComplete == true && list.lines.file.id == source.lines?.file.id
-            && lineWork == nil
+        !isClosed && !list.isReadOnly && list.lines.isComplete && source.lines?.isComplete == true
+            && list.lines.file.id == source.lines?.file.id && lineWork == nil
     }
 
     /// An expanded record taken off a line that went, to bring back when the change is undone: as it was, or when ten
@@ -954,15 +962,21 @@ public final class DocumentWindowController: NSWindowController {
     /// Changes the list's lines as one undo step: `move` says which lines go and come, and `make` gives the new changes
     /// from the document's, or nil to change nothing. Records of removed lines go, kept in the undo step with what was
     /// typed in them; `restoring` are such records to bring back, on the lines they come back to, with their text in
-    /// their lines instead for those there is no room for. Undo puts back the document as it was, kept apart from the
-    /// mapped file, which a save may replace before then, and its records, and its redo puts back the document as it
-    /// is when undone.
+    /// their lines instead for those there is no room for. False when nothing changed.
+    ///
+    /// Undo takes out the lines that came and puts back those that went, kept apart from the mapped file, which a save
+    /// may replace before then, with their records; every other line stays as it is then, with what was typed or
+    /// collapsed into it since. Its redo does the same the other way. Undo steps run in order, so the lines are where
+    /// the step left them.
+    @discardableResult
     private func changeLines(_ move: LineMove, actionName: String, restoring: [RemovedRecord] = [],
-                             make: (LineEdits) -> LineEdits?) {
+                             make: (LineEdits) -> LineEdits?) -> Bool {
         guard let list = surface as? RecordListView, let lines = source.lines, lines.isComplete,
-              list.lines.file.id == lines.file.id else { return }
+              list.lines.file.id == lines.file.id else { return false }
         let before = source.lineEdits
-        guard var after = make(before) else { return }
+        guard var after = make(before) else { return false }
+        // What went, for undo: only the lines removed, not the whole document.
+        let taken = move.removed.map { before.taken($0, in: lines) }
         let saved = list.expandedSavedLines()
         let removed = list.expandedLines.filter { move.line(for: $0) == nil }.compactMap { line in
             list.expandedRecord(ofLine: line).map {
@@ -975,15 +989,35 @@ public final class DocumentWindowController: NSWindowController {
             if let saved = record.saved { after.set(line: record.line, to: saved) }
         }
         for record in removed { list.removeRecord(ofLine: record.line) }
+        let count = after.count(in: lines)
         apply(after, move: move, in: list)
         restore(restored, in: list, notice: restored.count < restoring.count)
-        let kept = before.absolute(in: lines)
         let undo = source.undoManager
         undo?.registerUndo(withTarget: self) { window in
-            guard let lines = window.source.lines else { return }
-            window.changeLines(move.inverse, actionName: actionName, restoring: removed) { _ in kept.relative(to: lines) }
+            let changed = window.changeLines(move.inverse, actionName: actionName, restoring: removed) { edits in
+                // The lines are as the step left them, but for lines changed in place.
+                guard let lines = window.source.lines, edits.count(in: lines) == count else { return nil }
+                var edits = edits
+                for range in move.inserted.reversed() { edits.delete(range) }
+                for (range, taken) in zip(move.removed, taken) { edits.insert(taken, at: range.lowerBound, in: lines) }
+                return edits
+            }
+            if changed, let list = window.surface as? RecordListView { window.select(after: move.inverse, in: list) }
         }
         undo?.setActionName(actionName)
+        return true
+    }
+
+    /// After lines were deleted, the line now where the first one was; after lines came back or were added, those lines.
+    /// Otherwise the selection moved with its lines.
+    private func select(after move: LineMove, in list: RecordListView) {
+        if move.inserted.isEmpty, let first = move.removed.first {
+            list.select(line: min(first.lowerBound, max(0, list.lineCount - 1)))
+        } else if move.removed.isEmpty, !move.inserted.isEmpty {
+            var lines = IndexSet()
+            for range in move.inserted { lines.insert(integersIn: range) }
+            list.select(lines: lines)
+        }
     }
 
     /// Sets the document's changes and moves the list, its problems and the checking with them.
@@ -1050,45 +1084,46 @@ public final class DocumentWindowController: NSWindowController {
         recheck(lines: near.filter { $0 >= 0 && $0 < count }.sorted())
     }
 
-    /// Deletes lines of the list as one undo step, and selects the line now where the first one was.
-    func deleteLines(_ lines: IndexSet) {
-        guard let list = surface as? RecordListView, canChangeLines(in: list), let first = lines.first,
-              let last = lines.last, last < list.lineCount else { return }
-        let ranges = Array(lines.rangeView)
-        changeLines(LineMove(removed: ranges), actionName: lines.count == 1 ? "Delete Record" : "Delete Records") { edits in
+    /// Deletes lines of the list as one undo step, and selects the line now where the first one was. False when it
+    /// can't.
+    @discardableResult
+    func deleteLines(_ lines: IndexSet) -> Bool {
+        guard let list = surface as? RecordListView, canChangeLines(in: list), let last = lines.last,
+              last < list.lineCount else { return false }
+        let move = LineMove(removed: Array(lines.rangeView))
+        let changed = changeLines(move, actionName: lines.count == 1 ? "Delete Record" : "Delete Records") { edits in
             var edits = edits
-            for range in ranges.reversed() { edits.delete(range) }
+            for range in move.removed.reversed() { edits.delete(range) }
             return edits
         }
-        list.select(line: min(first, max(0, list.lineCount - 1)))
+        if changed { select(after: move, in: list) }
+        return changed
     }
 
     /// Edit > Delete: the selected rows of the list.
     @objc func delete(_ sender: Any?) {
-        guard let list = surface as? RecordListView else { return }
-        deleteLines(list.selectedLines)
+        guard let list = surface as? RecordListView, window?.attachedSheet == nil else { return }
+        if !deleteLines(list.selectedLines) { NSSound.beep() }
     }
 
     /// Adds an empty line after the selected one (or at the end), expanded to type a record in, as one undo step.
+    /// The expanding isn't a step of its own: undo takes the line away with its record, typing and all, which redo
+    /// brings back, rather than collapsing it first, which an invalid record would refuse.
     @objc func addRecordBelow(_ sender: Any?) {
-        guard let list = surface as? RecordListView, canChangeLines(in: list), list.expander != nil else { return }
+        guard let list = surface as? RecordListView, canChangeLines(in: list), list.expander != nil,
+              window?.attachedSheet == nil else { return }
         guard !list.rows.isFull else {
             show(notice: RecordListView.limitNotice)
             return
         }
-        let count = list.lineCount
-        let line = list.selectedLine.map { $0 + 1 } ?? count
-        let undo = source.undoManager
-        undo?.beginUndoGrouping()
-        changeLines(LineMove(inserted: [line..<line + 1]), actionName: "Add Record") { edits in
+        let line = list.selectedLine.map { $0 + 1 } ?? list.lineCount
+        let added = changeLines(LineMove(inserted: [line..<line + 1]), actionName: "Add Record") { edits in
             var edits = edits
             edits.insert([""], at: line)
             return edits
         }
         // Only the line added expands, never the one that was there.
-        if list.lineCount == count + 1 { expandRecord(line: line) }
-        undo?.setActionName("Add Record")
-        undo?.endUndoGrouping()
+        guard added, changingRecords({ list.expand(line: line) }) else { return }
         list.select(line: line)
         if let record = list.expandedRecord(ofLine: line) { window?.makeFirstResponder(record.editor.textView) }
     }

@@ -1712,6 +1712,174 @@ extension AppTests {
             #expect(list.problems[1]?.severity == .warning)
         }
 
+        @Test func undoingADeleteKeepsTypingSavedSinceInARecordThatMoved() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.expandRecord(line: 5)
+            endEvent()
+            window.deleteLines([1])
+            endEvent()
+            list.expandedRecord(ofLine: 4)!.text = "{\"typed\":true}"
+            await saved(document)
+            #expect(try savedLine(document, 4) == "{\"typed\":true}")
+            document.undoManager?.undo()   // Delete Record: only line 1 comes back
+            endEvent()
+            #expect(list.expandedRecord(ofLine: 5)?.text == "{\"typed\":true}")
+            #expect(document.lineEdits.text(ofLine: 5, in: document.lines!) == "{\"typed\":true}")
+            #expect(list.rowTextForTesting(1) == Self.record(1))
+            await saved(document)
+            #expect(try savedLine(document, 1) == Self.record(1))
+            #expect(try savedLine(document, 5) == "{\"typed\":true}")
+        }
+
+        @Test func redoingADeleteKeepsTypingSavedSinceInARecordThatMoved() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.deleteLines([1])
+            endEvent()
+            document.undoManager?.undo()   // Delete Record
+            endEvent()
+            // A new undo step would drop the redo: expand it as the list does without the window.
+            list.expand(line: 5)
+            list.expandedRecord(ofLine: 5)!.text = "{\"typed\":true}"
+            await saved(document)
+            #expect(try savedLine(document, 5) == "{\"typed\":true}")
+            #expect(document.undoManager?.canRedo == true)
+            document.undoManager?.redo()   // Delete Record: only line 1 goes
+            endEvent()
+            #expect(list.expandedRecord(ofLine: 4)?.text == "{\"typed\":true}")
+            #expect(document.lineEdits.text(ofLine: 4, in: document.lines!) == "{\"typed\":true}")
+            await saved(document)
+            #expect(try savedLine(document, 1) == Self.record(2))
+            #expect(try savedLine(document, 4) == "{\"typed\":true}")
+        }
+
+        @Test func undoingADeleteKeepsWhatAnUndoneExpandLeftInALine() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.deleteLines([1])
+            endEvent()
+            window.expandRecord(line: 4)
+            endEvent()
+            list.expandedRecord(ofLine: 4)!.text = "{\"typed\":true}"
+            document.undoManager?.undo()   // Expand Record: the typing becomes the line
+            #expect(document.lineEdits.text(ofLine: 4, in: document.lines!) == "{\"typed\":true}")
+            document.undoManager?.undo()   // Delete Record
+            #expect(document.lineEdits.text(ofLine: 5, in: document.lines!) == "{\"typed\":true}")
+            #expect(document.lineEdits.text(ofLine: 1, in: document.lines!) == Self.record(1))
+            #expect(document.hasUnautosavedChanges)
+        }
+
+        @Test func undoingADeleteSelectsTheLinesThatCameBack() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.deleteLines([2, 3, 7])
+            endEvent()
+            #expect(list.selectedLines == IndexSet(integer: 2))
+            document.undoManager?.undo()
+            #expect(list.selectedLines == IndexSet([2, 3, 7]))
+            document.undoManager?.redo()
+            #expect(list.selectedLines == IndexSet(integer: 2))
+        }
+
+        @Test func aRecordBetweenTwoDeletedRangesMovesAndComesBack() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.expandRecord(line: 4)
+            endEvent()
+            list.expandedRecord(ofLine: 4)!.text = "{\"four\":4}"
+            window.deleteLines(IndexSet([1, 2, 6, 7]))
+            endEvent()
+            #expect(list.expandedLines == [2])
+            #expect(list.expandedRecord(ofLine: 2)?.text == "{\"four\":4}")
+            #expect(list.rowTextForTesting(3) == Self.record(5))
+            #expect(list.rowTextForTesting(4) == Self.record(8))
+            document.undoManager?.undo()
+            #expect(list.expandedLines == [4])
+            #expect(list.expandedRecord(ofLine: 4)?.text == "{\"four\":4}")
+            #expect((0..<9).filter { $0 != 4 }.allSatisfy { list.rowTextForTesting($0) == Self.record($0) })
+            document.undoManager?.redo()
+            #expect(list.expandedLines == [2])
+        }
+
+        @Test func undoingADeleteOfManyLinesChecksEverythingAgain() async throws {
+            let (document, window) = try open(Self.contents())
+            let list = try await list(window)
+            #expect(await waitUntil { !window.status.isChecking && window.status.totalProblems == 2 })
+            window.deleteLines(IndexSet(integersIn: 0..<2000))
+            endEvent()
+            #expect(window.status.totalProblems == 0)
+            #expect(!window.status.isChecking)
+            document.undoManager?.undo()   // 2,000 lines come back: more than are checked one by one
+            #expect(window.status.isChecking)
+            #expect(await waitUntil { !window.status.isChecking })
+            #expect(window.status.totalProblems == 2)
+            #expect(list.problems[2]?.severity == .warning)
+            #expect(list.problems[4]?.severity == .error)
+        }
+
+        @Test func undoingAnAddedInvalidRecordIsOneStepWithoutAProblem() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            list.select(line: 2)
+            window.addRecordBelow(nil)
+            endEvent()
+            list.expandedRecord(ofLine: 3)!.text = "{bad"
+            document.undoManager?.undo()   // Add Record
+            endEvent()
+            #expect(list.expandedLines.isEmpty)
+            #expect(list.rowTextForTesting(3) == Self.record(3))
+            #expect(document.problem == nil)
+            #expect(document.undoManager?.canUndo == false)
+            document.undoManager?.redo()
+            #expect(list.expandedRecord(ofLine: 3)?.text == "{bad")
+            #expect(list.expandedRecord(ofLine: 3)?.isChanged == true)
+            #expect(document.undoManager?.canRedo == false)
+        }
+
+        @Test func reloadingClearsDeleteFromUndo() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            _ = try await list(window)
+            window.deleteLines([0])
+            endEvent()
+            #expect(document.undoManager?.canUndo == true)
+            try document.read(from: try #require(document.fileURL), ofType: "public.data")
+            #expect(document.undoManager?.canUndo == false)
+        }
+
+        @Test func choosingPlainTextAfterADeleteClearsUndo() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            _ = try await list(window)
+            window.deleteLines([0])
+            endEvent()
+            document.chooseType(Document.plainTextID)
+            #expect(await waitUntil { !(window.surface is RecordListView) })
+            #expect(document.undoManager?.canUndo == false)
+            let text = try String(contentsOf: try #require(document.fileURL), encoding: .utf8)
+            #expect(text.hasPrefix(Self.record(1) + "\n"))
+        }
+
+        @Test func deleteAndAddRecordBelowAreOffBehindASheet() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.showWindow(nil)
+            defer { document.close() }
+            let parent = try #require(window.window)
+            list.select(line: 1)
+            let delete = #selector(DocumentWindowController.delete(_:))
+            let add = #selector(DocumentWindowController.addRecordBelow(_:))
+            #expect(window.isAvailable(delete) && window.isAvailable(add))
+            let sheet = GoToLineSheet()
+            sheet.begin(for: parent) { _ in }
+            #expect(parent.attachedSheet != nil)
+            #expect(!window.isAvailable(delete) && !window.isAvailable(add))
+            let count = list.lineCount
+            window.delete(nil)
+            window.addRecordBelow(nil)
+            #expect(list.lineCount == count)
+            parent.endSheet(try #require(parent.attachedSheet))
+        }
+
         @Test func expandRecordIsOnForABlankLine() async throws {
             let (_, window) = try open()   // line 3 is blank
             let list = try await list(window)
