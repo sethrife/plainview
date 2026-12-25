@@ -15,7 +15,7 @@ Date: 2026-12-25. Branch: `large-jsonl-edit`. Plan: `docs/superpowers/plans/2026
 
 ## Tests
 
-`swift test`: 569 tests, all passing (389 at the start of the stage).
+`swift test`: 574 tests, all passing (389 at the start of the stage).
 
 Measured by tests (debug builds unless noted):
 
@@ -36,21 +36,33 @@ line anyway, a large draft being deleted on close, and a large file opened throu
 
 ## Checks by hand
 
-Not done. The request for access to Plainview timed out twice before anyone answered, so nothing was checked on
-screen. These remain for a person to try with a large JSONL file (for example `build/jsonl/large.jsonl` four times
-over, about 19 MB):
+Done after 0.4.0 was published, on a build of `main` with the fix below. File: 19.5 MB, 104,002 lines
+(`build/jsonl/large.jsonl` four times), ending in a blank line and `{bad}`. Checked through accessibility with
+Plainview in the background, so the app was never active.
 
-1. ▸ on a line expands it as indented JSON over a few rows; the next line follows after them; line numbers stay right.
-2. Typing in the record; ⌘Z undoes only the typing while the record has focus.
-3. Escape collapses it to compact JSON; ⌘Z in the list brings the expanded record back.
-4. A second after an edit, only that line differs in the file (`cmp -l before.jsonl big.jsonl`).
-5. An invalid edit stays expanded with its error; the file saves it joined on one line; the row's dot is red.
-6. Ten records expanded; the 11th shows the notice.
-7. Find matches text inside an expanded record and selects it there.
-8. The title bar shows Edited after a change, and not after only expanding and collapsing.
-9. Choosing Plain Text with a record changed saves it, then shows the simplified view with the change.
-10. Scrolling over a short expanded record scrolls the list; resizing the window keeps records lined up.
-11. VoiceOver reads ▸ as "Expand record on line N". Light and dark mode.
+| # | Check | Result |
+|---|---|---|
+| 1 | ▸ on line 2 expands it as indented JSON over filler rows; line 3 follows; numbers stay right | Pass |
+| 2 | Typing in the record with focus in it (Tab from the list); Undo undoes only that typing, the record stays expanded | Pass |
+| 3 | Escape collapses a valid record to compact JSON; Undo in the list ("Undo Collapse Record") brings the expanded record back with its text | Pass |
+| 4 | A second after an edit only that line changed in the file; every other line byte for byte the same | Pass |
+| 5 | An invalid edit shows a red dot and "Line 2: …"; the file saves it joined on one line; Escape leaves it expanded with the problem selected | Pass |
+| 6 | Ten records expanded; View > Expand Record on an 11th shows "You can expand up to 10 records at a time. Collapse one first." | Pass |
+| 7 | Find counts 4 lines; Previous selects the match inside the expanded record on line 13 | Pass |
+| 8 | "Edited" after typing, not after only expanding, and gone after the save | **Failed, fixed** (below) |
+| 9 | Choosing Plain Text with a changed record | Not checked: the type pop-up and the command palette don't open with the app in the background. A test covers it. |
+| 10 | Scrolling over a short record; resizing the window | Not checked: background control can't send scroll-wheel events or resize windows. Records stayed lined up as rows above them expanded and collapsed, and under the find bar. |
+| 11 | VoiceOver labels "Expand record on line N" / "Collapse record on line N" | Pass (read from the accessibility tree, not listened to). Dark mode not checked. |
+| — | Quitting right after an edit in an expanded record saves it | Pass |
+
+**The failure (check 8):** "Edited" showed under the title after only expanding a record, and could stay after a
+save that left nothing to save. AppKit counts an edit for every undo step, and it shows the state while a save ends,
+before the save's completion counts it saved. The tests checked only the document's own count, which was right. Fixed
+in `d963c98` (released as 0.4.1): in line mode AppKit's count follows the document's, and after a save that leaves
+nothing to save AppKit is told again. Checked again by hand: no "Edited" after expanding, and it clears after the save.
+
+Also seen: undoing an expand of a record changed only by blank lines rewrites its line as compact JSON (a whitespace
+change counts as a change).
 
 ## Decisions and known limits
 
