@@ -215,6 +215,22 @@ extension AppTests {
             #expect(testController.documents.count == 1)
         }
 
+        @Test func savingACopyLeavesTheDocumentUnsaved() async throws {
+            let (document, url) = try open("a")
+            edit(document, "b")
+            let copy = folder.appending(path: "copy.txt")
+            let error: (any Error)? = await withCheckedContinuation { done in
+                document.save(to: copy, ofType: "public.data", for: .saveToOperation) { done.resume(returning: $0) }
+            }
+            #expect(error == nil)
+            #expect(contents(copy) == "b")
+            // The copy holds the change; the document's own file doesn't yet.
+            #expect(contents(url) == "a")
+            #expect(document.hasUnautosavedChanges)
+            #expect(await eventually { self.contents(url) == "b" })
+            #expect(await eventually { !document.hasUnautosavedChanges })
+        }
+
         @Test func launchWithoutDraftsOpensOneEmptyDraft() {
             testController.openDraftsAtLaunch(display: false)
             #expect(testController.documents.count == 1)

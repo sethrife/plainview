@@ -28,8 +28,13 @@ public final class LargeTextView: TextSurface {
 /// The text view settings shared by both editing areas.
 @MainActor
 func makeScrollingTextView(text: String, textKit2: Bool) -> (NSScrollView, NSTextView) {
-    let textView = NSTextView(usingTextLayoutManager: textKit2)
-    if !textKit2 { textView.layoutManager?.allowsNonContiguousLayout = true }
+    makeScrollingTextView(text: text, textView: NSTextView(usingTextLayoutManager: textKit2))
+}
+
+/// The same, with a text view made by the caller, such as a subclass.
+@MainActor
+func makeScrollingTextView(text: String, textView: NSTextView) -> (NSScrollView, NSTextView) {
+    if textView.textLayoutManager == nil { textView.layoutManager?.allowsNonContiguousLayout = true }
     textView.isRichText = false
     textView.allowsUndo = true
     textView.usesFindBar = true

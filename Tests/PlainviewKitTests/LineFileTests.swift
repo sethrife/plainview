@@ -70,9 +70,33 @@ struct LineFileTests {
         let url = FileManager.default.temporaryDirectory.appending(path: "linefile-\(UUID().uuidString).jsonl")
         try Data("{}\n[]\n".utf8).write(to: url)
         defer { try? FileManager.default.removeItem(at: url) }
-        var lines = LineList(file: try LineFile(contentsOf: url))
+        var lines = LineList(file: try LineFile(data: Data(contentsOf: url, options: .alwaysMapped)))
         lines.scanAll()
         #expect(rows(lines) == ["{}", "[]"])
+    }
+
+    /// Unlinking a mapped file leaves the mapping as it was: `LineFile(cloneOf:)` deletes its clone right after mapping it.
+    @Test func aMappedFileStillReadsOnceDeleted() throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: "linefile-\(UUID().uuidString).jsonl")
+        let bytes = Data((0..<100_000).flatMap { Array("{\"n\":\($0)}\n".utf8) })   // about 1 MB, so it is mapped
+        try bytes.write(to: url)
+        let file = try LineFile(data: Data(contentsOf: url, options: .alwaysMapped))
+        try FileManager.default.removeItem(at: url)
+        #expect(file.data == bytes)
+    }
+
+    @Test func aCloneKeepsItsBytesWhenTheFileIsRewrittenInPlace() throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: "linefile-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let bytes = Data((0..<100_000).flatMap { Array("{\"n\":\($0)}\n".utf8) })
+        try bytes.write(to: url)
+        let file = try LineFile(cloneOf: url)
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.truncate(atOffset: 0)
+        try handle.write(contentsOf: Data("short\n".utf8))
+        try handle.close()
+        #expect(file.data == bytes)
+        #expect(throws: (any Error).self) { try LineFile(cloneOf: url.appending(path: "missing")) }
     }
 
     @Test func scanningIsFast() throws {
@@ -92,6 +116,11 @@ extension LineFileTests {
         #expect(rows(try list("a\r")) == ["a\r"])
         #expect(rows(try list("a\r\n")) == ["a"])
         #expect(rows(try list("a\r\nb\r")) == ["a", "b\r"])
+    }
+
+    @Test func aCarriageReturnIsKeptBeforeACRLFEndingOrNone() throws {
+        let lines = try list("a\r\nb\nc\r\r\nd")
+        #expect((0..<4).map(lines.keepsCarriageReturn(ofLine:)) == [true, false, true, true])
     }
 
     @Test func slicesOfDataWork() throws {
@@ -131,5 +160,43 @@ extension LineFileTests {
             var lines = LineList(file: try LineFile(data: Data("a\nb\n".utf8)))
             lines.add([4, 2], through: 4)
         }
+    }
+}
+
+extension LineFileTests {
+    @Test func listFormatsAreFoundFromTheStartOfTheFile() throws {
+        #expect(try LineFile(data: Data("{}\n[]\n".utf8)).listFormat == TextFormat(encoding: .utf8, byteOrderMark: [], lineEnding: .lf))
+        #expect(try LineFile(data: Data("{}\r\n".utf8)).listFormat?.lineEnding == .crlf)
+        #expect(try LineFile(data: Data([0xEF, 0xBB, 0xBF] + Array("x\n".utf8))).listFormat?.byteOrderMark == [0xEF, 0xBB, 0xBF])
+        #expect(try LineFile(data: Data([0xFF, 0xFE, 0x41, 0x00, 0x0A, 0x00])).listFormat == nil)   // UTF-16
+        #expect(try LineFile(data: Data([0x41, 0xE9, 0x0A])).listFormat == nil)   // Latin 1
+        #expect(try LineFile(data: Data("no break".utf8)).listFormat?.lineEnding == .lf)
+        #expect(try LineFile(data: Data("a\rb\r".utf8)).listFormat == nil)   // CR only
+    }
+
+    /// The same calls as `TextFile.decode`, where both read the file.
+    @Test func listFormatsAgreeWithDecoding() throws {
+        #expect(try LineFile(data: Data()).listFormat == .standard)
+        #expect(try LineFile(data: Data([0xEF, 0xBB, 0xBF])).listFormat?.byteOrderMark == [0xEF, 0xBB, 0xBF])
+        #expect(try LineFile(data: Data("a\nb\r\n".utf8)).listFormat?.lineEnding == .mixed)
+        #expect(try LineFile(data: Data("a\u{0}b\n".utf8)).listFormat == nil)   // binary
+        #expect(try LineFile(data: Data("\t\u{1B}[0m\u{0C}\n".utf8)).listFormat == .standard)
+    }
+
+    @Test func aCharacterCutByTheSampleIsNotInvalid() throws {
+        // "é" is two bytes; put its first byte last in the first megabyte.
+        let bytes = Array(repeating: UInt8(0x61), count: (1 << 20) - 1) + Array("é\n".utf8)
+        #expect(try LineFile(data: Data(bytes)).listFormat == .standard)
+        let bad = Array(repeating: UInt8(0x61), count: (1 << 20) - 1) + [0xE9, 0x0A]
+        #expect(try LineFile(data: Data(bad)).listFormat == nil)
+    }
+
+    @Test func aCarriageReturnLastInTheSampleWithALineFeedNextIsACRLF() throws {
+        let mb = 1 << 20
+        let bytes = Array(repeating: UInt8(0x61), count: mb - 1) + Array("\r\nb\r\n".utf8)
+        #expect(bytes[mb - 1] == 0x0D && bytes[mb] == 0x0A)
+        #expect(try LineFile(data: Data(bytes)).listFormat?.lineEnding == .crlf)
+        let bom: [UInt8] = [0xEF, 0xBB, 0xBF]
+        #expect(try LineFile(data: Data(bom + bytes)).listFormat == TextFormat(encoding: .utf8, byteOrderMark: bom, lineEnding: .crlf))
     }
 }

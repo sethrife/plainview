@@ -32,8 +32,23 @@ public final class DocumentWindowController: NSWindowController {
     private var unmappableFile: FileVersion?
     /// Whether unsaved edits are being saved so the record list can show.
     private var isSavingForList = false
+    /// Whether unsaved changes in line mode are being saved so the record list can give way to the simplified view.
+    private var isSavingToLeaveList = false
+    /// The mapped file, by id, that couldn't be decoded to leave the record list, so leaving isn't tried again
+    /// until the file changes (a save or a reload maps another).
+    private var undecodableFile: UUID?
+    /// The type choice the record list was made with, put back when leaving the list fails (see `leaveList()`).
+    private var listType: String?
     /// Whether the window has closed. A save that ends afterwards, or a change of type, then changes nothing.
     private var isClosed = false
+    /// Whether the window is expanding, collapsing or restoring records in the list, rather than the user typing in one.
+    private var isChangingRecords = false
+    /// Problems the list reported while collapsing several records, of which only the first is shown.
+    private var heldProblems: [Diagnostic]?
+    /// Lines of the list checked again since they changed, which a check of the file still under way doesn't know of.
+    private var recheckedLines: Set<Int> = []
+    /// After typing in a record, whether the document matches the disk again, worked out once typing pauses.
+    private var diskComparison: Task<Void, Never>?
 
     /// The file text, when records are expanded.
     private var expandedFileText: FileText? {
@@ -46,8 +61,13 @@ public final class DocumentWindowController: NSWindowController {
         source = document
         self.settings = settings
         let text = document.text
-        (surface, unmappableFile) = Self.makeSurface(
-            Self.surfaceKind(for: document, length: text.utf16.count), for: document, text: text, font: settings.font)
+        // A large file whose type makes a list goes into line mode first, such as a draft, whose type is only known
+        // once it has been read, so it was decoded.
+        if text.utf16.count > Self.largeFileLimit, Self.wantsList(document, unmappable: nil), !document.enterLineMode() {
+            unmappableFile = FileVersion(document)
+        }
+        surface = Self.makeSurface(Self.surfaceKind(for: document, length: text.utf16.count), for: document,
+                                   text: document.isLineMode ? "" : text, font: settings.font)
         banner = NSHostingView(rootView: ProblemBanner(status: status, document: document))
         let actions = StatusActions()
         statusBar = NSHostingView(rootView: StatusBar(
@@ -128,21 +148,35 @@ public final class DocumentWindowController: NSWindowController {
         }
     }
 
-    /// Small files get the editor. Large JSONL in UTF-8 or ASCII with LF or CRLF gets the record list,
-    /// and other large files the simplified view. The list reads its rows from the file, so it also needs
-    /// the file to hold the text: no unsaved edits, no change on disk waiting, unless `ignoringEdits`,
-    /// and a file that can be mapped.
-    private static func surfaceKind(for document: Document, length: Int, unmappable: FileVersion? = nil,
-                                    ignoringEdits: Bool = false) -> SurfaceKind {
-        guard length > largeFileLimit else { return .editor }
-        guard document.bundle?.recordExpander != nil, canUseList(document) else { return .simplified }
-        let fileIsCurrent = ignoringEdits || (!document.hasUnautosavedChanges && document.problem != .changedOnDisk)
-        return fileIsCurrent && unmappable != FileVersion(document) ? .list : .simplified
+    /// A document in line mode gets the record list, which shows its lines. Otherwise small files get the editor,
+    /// and large ones the simplified view.
+    private static func surfaceKind(for document: Document, length: Int) -> SurfaceKind {
+        if document.isLineMode { return .list }
+        return length > largeFileLimit ? .simplified : .editor
     }
 
-    private func surfaceKind(ignoringEdits: Bool = false) -> SurfaceKind {
-        Self.surfaceKind(for: source, length: surface.textView.string.utf16.count, unmappable: unmappableFile,
-                         ignoringEdits: ignoringEdits)
+    /// Whether a large file not in line mode should become a record list: its type has records, it's in UTF-8 or ASCII
+    /// with LF or CRLF line endings, and it hasn't failed to map as it is (`unmappable`). The list reads the file, so it
+    /// also needs the file to hold the text: no unsaved edits and no change on disk waiting, unless `ignoringEdits`.
+    ///
+    /// Only the simplified view becomes the list, and only the list the simplified view. Unlike in stage 1, a type
+    /// change no longer turns a simplified view whose text has shrunk below the large file limit into the editor:
+    /// it stays the simplified view until the file is opened again.
+    private static func wantsList(_ document: Document, unmappable: FileVersion?, ignoringEdits: Bool = false) -> Bool {
+        guard !document.isLineMode, document.bundle?.recordExpander != nil, canUseList(document),
+              unmappable != FileVersion(document) else { return false }
+        return ignoringEdits || (!document.hasUnautosavedChanges && document.problem != .changedOnDisk)
+    }
+
+    /// Whether the simplified view should become the record list, as `wantsList(_:unmappable:ignoringEdits:)`.
+    private func wantsList(ignoringEdits: Bool = false) -> Bool {
+        currentKind == .simplified && Self.wantsList(source, unmappable: unmappableFile, ignoringEdits: ignoringEdits)
+    }
+
+    /// Whether the record list should give way to the simplified view: the type has no records any more, and the file
+    /// hasn't already failed to decode.
+    private var wantsToLeaveList: Bool {
+        currentKind == .list && source.bundle?.recordExpander == nil && source.lines?.file.id != undecodableFile
     }
 
     /// Whether the file can be read as a record list: saved, in UTF-8 or ASCII, with LF or CRLF line endings.
@@ -151,19 +185,16 @@ public final class DocumentWindowController: NSWindowController {
         return document.fileURL != nil && format.encoding == .utf8 && (format.lineEnding == .lf || format.lineEnding == .crlf)
     }
 
-    /// The surface of a kind, and the file if it couldn't be mapped for the list, which then gives the simplified view.
-    private static func makeSurface(_ kind: SurfaceKind, for document: Document, text: String,
-                                    font: NSFont) -> (any TextSurface, unmappable: FileVersion?) {
+    /// The surface of a kind. The list shows the document's lines.
+    private static func makeSurface(_ kind: SurfaceKind, for document: Document, text: String, font: NSFont) -> any TextSurface {
         switch kind {
         case .editor:
-            return (EditorView(text: text), nil)
+            return EditorView(text: text)
         case .list:
-            if let url = document.fileURL, let file = try? LineFile(contentsOf: url) {
-                return (RecordListView(file: file, text: text, grammar: document.bundle?.grammar, font: font), nil)
-            }
-            return (LargeTextView(text: text), FileVersion(document))
+            guard let lines = document.lines else { return LargeTextView(text: text) }
+            return RecordListView(lines: lines, grammar: document.bundle?.grammar, font: font)
         case .simplified:
-            return (LargeTextView(text: text), nil)
+            return LargeTextView(text: text)
         }
     }
 
@@ -171,8 +202,8 @@ public final class DocumentWindowController: NSWindowController {
         surface is EditorView ? .editor : surface is RecordListView ? .list : .simplified
     }
 
-    /// Swaps in a new editing area for `text`, such as after a reload or a change of type.
-    /// Undo is cleared, as its actions belong to the old text view.
+    /// Swaps in a new editing area for `text`, or the record list in line mode, such as after a reload or a change of
+    /// type. Undo is cleared, as its actions belong to the old text view.
     private func replaceSurface(text: String) {
         NotificationCenter.default.removeObserver(self, name: nil, object: surface.textView)
         NotificationCenter.default.removeObserver(self, name: nil, object: surface.textView.textStorage)
@@ -183,10 +214,8 @@ public final class DocumentWindowController: NSWindowController {
         // Resign the old text view first, so nothing such as Writing Tools keeps working on it once it's gone.
         window?.makeFirstResponder(nil)
         surface.scrollView.removeFromSuperview()
-        let kind = Self.surfaceKind(for: source, length: text.utf16.count, unmappable: unmappableFile)
-        let (made, unmappable) = Self.makeSurface(kind, for: source, text: text, font: settings.font)
-        surface = made
-        if let unmappable { unmappableFile = unmappable }
+        surface = Self.makeSurface(Self.surfaceKind(for: source, length: text.utf16.count), for: source, text: text,
+                                   font: settings.font)
         stack.insertArrangedSubview(surface.scrollView, at: index)
         connectSurface()
         source.undoManager?.removeAllActions()
@@ -197,7 +226,10 @@ public final class DocumentWindowController: NSWindowController {
         (surface as? RecordListView)?.close()
         validation?.cancel()
         validation = nil
+        diskComparison?.cancel()
+        diskComparison = nil
         lineProblems = []
+        recheckedLines = []
         status.isChecking = false
         status.goingToLine = nil
     }
@@ -239,35 +271,40 @@ public final class DocumentWindowController: NSWindowController {
                 }
                 go(to: problem)
             }
-            records.onNotice = { [weak self] notice in
-                guard let self else { return }
-                // A save problem matters more than a notice, so it stays.
-                switch source.problem {
-                case nil, .notice: source.show(notice: notice)
-                default: NSSound.beep()
-                }
-            }
+            records.onNotice = { [weak self] in self?.show(notice: $0) }
             recordEditor = records
         } else {
             recordEditor = nil
         }
         if let list = surface as? RecordListView {
+            connectRecords(of: list)
             list.onSelectLine = { [weak self] _ in self?.refreshPosition() }
             list.onPendingLineChange = { [weak self] line in self?.status.goingToLine = line.map { $0 + 1 } }
-            list.onScanned = { [weak self] lines in self?.checkLines(lines) }
+            list.onScanned = { [weak self] lines in
+                self?.source.linesScanned(lines)
+                self?.checkLines(lines)
+            }
             // Scanning comes first, then checking. Either way the lines aren't all checked yet.
             status.isChecking = true
+            // The document holds the lines; the list's hidden text view is empty and never changes.
+            source.textSource = nil
+            source.textPrefixSource = nil
+            source.onLinesSaved = { [weak self] in self?.linesSaved(writtenFromRecords: $0) }
+            listType = source.chosenTypeID
+        } else {
+            source.onLinesSaved = nil
+            source.expandedLinesSource = nil
+            source.textSource = { [unowned textView, weak self] in self?.recordEditor?.savedText ?? textView.string }
+            source.textPrefixSource = { [unowned textView, weak self] length in
+                self?.recordEditor?.savedPrefix(length) ?? String(textView.string.prefix(length))
+            }
+            let center = NotificationCenter.default
+            // The storage reports every change. The text view's own notification can miss undo.
+            center.addObserver(self, selector: #selector(storageChanged(_:)),
+                               name: NSTextStorage.didProcessEditingNotification, object: textView.textStorage)
+            center.addObserver(self, selector: #selector(selectionChanged),
+                               name: NSTextView.didChangeSelectionNotification, object: textView)
         }
-        source.textSource = { [unowned textView, weak self] in self?.recordEditor?.savedText ?? textView.string }
-        source.textPrefixSource = { [unowned textView, weak self] length in
-            self?.recordEditor?.savedPrefix(length) ?? String(textView.string.prefix(length))
-        }
-        let center = NotificationCenter.default
-        // The storage reports every change. The text view's own notification can miss undo.
-        center.addObserver(self, selector: #selector(storageChanged(_:)),
-                           name: NSTextStorage.didProcessEditingNotification, object: textView.textStorage)
-        center.addObserver(self, selector: #selector(selectionChanged),
-                           name: NSTextView.didChangeSelectionNotification, object: textView)
         surface.scrollView.setContentHuggingPriority(.defaultLow, for: .vertical)
         fillWidth(surface.scrollView)
         textView.setSelectedRange(NSRange(location: 0, length: 0))
@@ -276,18 +313,41 @@ public final class DocumentWindowController: NSWindowController {
         window?.makeFirstResponder(surface.focusView)
     }
 
+    /// Shows a notice from expanding records. A save problem matters more than a notice, so it stays.
+    private func show(notice: String) {
+        switch source.problem {
+        case nil, .notice: source.show(notice: notice)
+        default: NSSound.beep()
+        }
+    }
+
+    /// Expanding and collapsing in the list go through the window, as undo steps; the document saves the changed
+    /// records' lines.
+    private func connectRecords(of list: RecordListView) {
+        list.expander = typeBundle?.recordExpander
+        list.options = { [settings] in FormatOptions(tabWidth: settings.tabWidth) }
+        list.edits = source.lineEdits
+        list.onProblem = { [weak self] in self?.showRecordProblem($0) }
+        list.onNotice = { [weak self] in self?.show(notice: $0) }
+        list.onLineChange = { [weak self] line, text in self?.lineChanged(line, to: text) }
+        list.onRecordsChange = { [weak self] in self?.recordsChanged() }
+        list.onExpandRequest = { [weak self] in self?.expandRecord(line: $0) }
+        list.onCollapseRequest = { [weak self] in self?.collapseRecord(line: $0) }
+        source.expandedLinesSource = { [weak list] in list?.expandedSavedLines() ?? [:] }
+    }
+
     /// Replaces the text after the file was reloaded, keeping the caret where possible.
     private func reload() {
         isReloading = true
         defer { isReloading = false }
         let text = source.reloadedText
         let caret = min(surface.textView.selectedRange().location, text.utf16.count)
-        let kind = Self.surfaceKind(for: source, length: text.utf16.count, unmappable: unmappableFile)
-        if kind == currentKind, !(surface is RecordListView) {
+        let kind = Self.surfaceKind(for: source, length: text.utf16.count)
+        if kind == currentKind, kind != .list {
             surface.textView.string = text
             recordEditor?.reset()
         } else {
-            // The record list maps the file, so it starts again from the new file.
+            // In line mode, the record list starts again from the document's new lines.
             replaceSurface(text: text)
         }
         surface.textView.setSelectedRange(NSRange(location: caret, length: 0))
@@ -332,24 +392,29 @@ public final class DocumentWindowController: NSWindowController {
     /// changes: after any save that works (the save for the list, Try Again, Keep Mine then saved, an autosave)
     /// or Use Their Version. Choosing the type again, or turning it back on in Settings, tries the save again.
     /// Nothing else switches it; other Settings changes only apply the settings.
-    private var isWaitingForList: Bool {
-        currentKind == .simplified && surfaceKind(ignoringEdits: true) == .list
-    }
+    private var isWaitingForList: Bool { wantsList(ignoringEdits: true) }
 
-    /// After the document's problem changes, including after every save that works.
+    /// After the document's problem changes, including after every save that works. The simplified view waiting for
+    /// the list becomes it once the file holds the text, and the list waiting to leave gives way once its changes are
+    /// saved, such as after Try Again or Keep Mine, unless its own save for leaving is still under way.
     private func stateChanged() {
         refreshStatus()
-        if !isClosed, currentKind == .simplified, surfaceKind() == .list { applyType() }
+        guard !isClosed else { return }
+        if wantsList() || (wantsToLeaveList && !source.hasUnautosavedChanges && !isSavingToLeaveList) { applyType() }
     }
 
     private func applyType() {
         guard !isClosed else { return }
-        // A large file switches between the record list and the simplified view when its type changes.
-        let wanted = surfaceKind()
-        if currentKind != .editor, wanted != currentKind {
-            replaceSurface(text: surface.textView.string)
-            refreshStatus()
-        } else if currentKind == .simplified, surfaceKind(ignoringEdits: true) == .list {
+        // A large file switches between the record list and the simplified view when its type changes. Nothing else
+        // changes the surface here: the editor and the simplified view stay as they are (see `wantsList`).
+        if wantsToLeaveList {
+            leaveList()
+        } else if isStuckInList {
+            // The file was found not to decode: the list stays, and so does its type, without saying so again.
+            source.restoreType(listType)
+        } else if wantsList() {
+            enterList()
+        } else if wantsList(ignoringEdits: true) {
             saveForList()
         }
         status.typeID = typeBundle?.info.id ?? Document.plainTextID
@@ -375,6 +440,67 @@ public final class DocumentWindowController: NSWindowController {
 
     static let typeDidChange = Notification.Name("PlainviewTypeDidChange")
 
+    /// Whether the record list's type has no records but its file was found not to decode, so the list stays.
+    private var isStuckInList: Bool {
+        currentKind == .list && source.bundle?.recordExpander == nil && source.lines?.file.id == undecodableFile
+    }
+
+    /// Takes the document out of line mode for a type without records, decoding the file into the simplified view.
+    /// Unsaved changes are saved first, then the type is applied again; a save that doesn't work leaves the list
+    /// waiting, until a later save works (see `stateChanged()`). A file that isn't text Plainview can decode stays a
+    /// list too, with the type it was made with put back, so the type menu and reading the file agree with it; a notice
+    /// says so once: leaving isn't tried again until another file is mapped.
+    private func leaveList() {
+        if source.hasUnautosavedChanges || !source.lineEdits.isEmpty {
+            guard !isSavingToLeaveList else { return }
+            isSavingToLeaveList = true
+            source.saveNow { [weak self] in
+                guard let self, !isClosed else { return }
+                isSavingToLeaveList = false
+                if !source.hasUnautosavedChanges, source.lineEdits.isEmpty, wantsToLeaveList { applyType() }
+            }
+            return
+        }
+        do {
+            guard try source.leaveLineMode() else { return }
+        } catch {
+            undecodableFile = source.lines?.file.id
+            source.restoreType(listType)
+            source.show(notice: error.localizedDescription)
+            return
+        }
+        replaceSurface(text: source.reloadedText)
+        refreshStatus()
+    }
+
+    /// Puts the document in line mode and shows the record list. A file that can't be mapped as it is keeps the
+    /// simplified view, and isn't tried again until it changes.
+    private func enterList() {
+        guard source.enterLineMode() else {
+            unmappableFile = FileVersion(source)
+            return
+        }
+        replaceSurface(text: "")
+        refreshStatus()
+    }
+
+    /// After a save in line mode: the list shows the new file and the changes left. The new file may have one line
+    /// fewer, whose problems go. The lines the save wrote from expanded records (`written`), such as an invalid one's
+    /// joined line, are checked again; the other lines changed were checked when they changed.
+    private func linesSaved(writtenFromRecords written: [Int]) {
+        guard !isClosed, let list = surface as? RecordListView, let lines = source.lines else { return }
+        list.replaceLines(lines, edits: source.lineEdits)
+        let removed = lineProblems.count { $0.line >= lines.count }
+        if removed > 0 {
+            lineProblems.removeAll { $0.line >= lines.count }
+            recheckedLines = recheckedLines.filter { $0 < lines.count }
+            status.diagnostics = lineProblems.map(\.diagnostic)
+            status.totalProblems = status.totalProblems.map { max(0, $0 - removed) }
+        }
+        recheck(lines: written)
+        if source.isPlainviewDraft { synchronizeWindowTitleWithDocumentName() }
+    }
+
     /// Saves unsaved edits so the record list, which reads the file, can show them. Once only: a save that fails,
     /// or a change on disk, leaves the simplified view waiting for the file to hold the text (see `isWaitingForList`).
     private func saveForList() {
@@ -383,7 +509,7 @@ public final class DocumentWindowController: NSWindowController {
         source.saveNow { [weak self] in
             guard let self, !isClosed else { return }
             isSavingForList = false
-            if surfaceKind() == .list { applyType() }
+            if wantsList() { applyType() }
         }
     }
 
@@ -437,7 +563,22 @@ public final class DocumentWindowController: NSWindowController {
     /// The record list's checking, while it is the surface.
     var checkingForTesting: Task<Void, Never>? { surface is RecordListView ? validation : nil }
 
+    /// Shows a result of checking the record list's lines, as if it had just arrived.
+    func showForTesting(_ result: LineChecker.Result) {
+        if let list = surface as? RecordListView { show(result, in: list) }
+    }
+
+    /// Shows problems found, without those on lines the list no longer has, as after a save that left one line fewer
+    /// while the check ran.
     private func show(_ result: LineChecker.Result, in list: RecordListView) {
+        let count = list.lines.count
+        var result = result
+        if let last = result.problems.last, last.line >= count {
+            for problem in result.problems where problem.line >= count {
+                if problem.diagnostic.severity == .error { result.errors -= 1 } else { result.warnings -= 1 }
+            }
+            result.problems.removeAll { $0.line >= count }
+        }
         lineProblems = result.problems
         var byLine: [Int: Diagnostic] = [:]
         for problem in result.problems where byLine[problem.line]?.severity != .error {
@@ -446,6 +587,61 @@ public final class DocumentWindowController: NSWindowController {
         list.problems = byLine
         status.diagnostics = result.problems.map(\.diagnostic)
         status.totalProblems = result.errors + result.warnings
+        // The check reads the file: lines changed since, or saved from records after it started, are checked again.
+        recheck(lines: recheckedLines.union(source.lineEdits.changedLines).sorted())
+    }
+
+    /// Checks changed lines of the list again, as they are now, replacing their problems and adjusting the count.
+    /// A blank line gets the blank line warning when a record follows it, as in the check of the file. Only the changed
+    /// lines are checked: blank lines before one that became blank or stopped being so keep what the check found.
+    private func recheck(lines changed: [Int]) {
+        guard !changed.isEmpty, let expander = typeBundle?.recordExpander, let list = surface as? RecordListView,
+              let lines = source.lines else { return }
+        recheckedLines.formUnion(changed)
+        // Until the check has counted, its result brings these in (`show(_:in:)`).
+        guard let total = status.totalProblems else { return }
+        var problems = lineProblems
+        var count = total
+        var byLine = list.problems
+        for line in changed where line < lines.count && line < list.lines.count {
+            let text = source.lineEdits.text(ofLine: line, in: lines)
+            let diagnostics = if LineChecker.isBlank(text) {
+                expander.blankLineWarning.flatMap { warning in
+                    recordFollows(line, in: lines) ? [LineChecker.blankLineProblem(text, warning: warning)] : nil
+                } ?? []
+            } else {
+                expander.validate(text)
+            }
+            let found = diagnostics.map {
+                LineProblem(line: line, diagnostic: Diagnostic(range: $0.range, severity: $0.severity,
+                                                               message: "Line \(line + 1): \($0.message)"))
+            }
+            // The problems are in line order.
+            var start = 0, end = problems.count
+            while start < end {
+                let middle = (start + end) / 2
+                if problems[middle].line < line { start = middle + 1 } else { end = middle }
+            }
+            end = problems[start...].firstIndex { $0.line > line } ?? problems.endIndex
+            count += found.count - (end - start)
+            problems.replaceSubrange(start..<end, with: found)
+            byLine[line] = found.first { $0.diagnostic.severity == .error }?.diagnostic ?? found.first?.diagnostic
+        }
+        lineProblems = problems
+        list.problems = byLine
+        status.diagnostics = problems.map(\.diagnostic)
+        status.totalProblems = max(0, count)
+    }
+
+    /// Whether a line that isn't blank comes after `line`, as the document has them now, or the lines found so far end
+    /// before the file does.
+    private func recordFollows(_ line: Int, in lines: LineList) -> Bool {
+        var next = line + 1
+        while next < lines.count {
+            if !LineChecker.isBlank(source.lineEdits.text(ofLine: next, in: lines)) { return true }
+            next += 1
+        }
+        return !lines.isComplete
     }
 
     private func show(_ diagnostics: [Diagnostic]) {
@@ -485,6 +681,10 @@ public final class DocumentWindowController: NSWindowController {
     @objc func formatDocument(_ sender: Any?) { Task { await format() } }
 
     @objc func collapseAll(_ sender: Any?) {
+        if let list = surface as? RecordListView {
+            collapseRecords(list.expandedLines, actionName: "Collapse All Records")
+            return
+        }
         // An invalid record stays expanded with its problem shown, so collapsing code would hide it.
         guard recordEditor?.collapseAll() != false else { return }
         (surface as? EditorView)?.controller.collapseAll()
@@ -492,11 +692,21 @@ public final class DocumentWindowController: NSWindowController {
 
     @objc func expandAll(_ sender: Any?) { (surface as? EditorView)?.controller.expandAll() }
 
+    /// Expands the record at the caret, or in the list, the selected line's.
     @objc func expandRecord(_ sender: Any?) {
+        if let list = surface as? RecordListView {
+            if let line = list.selectedLine { expandRecord(line: line) }
+            return
+        }
         recordEditor?.expandRecord(at: surface.textView.selectedRange().location)
     }
 
+    /// Collapses the record at the caret, or in the list, the selected line's.
     @objc func collapseRecord(_ sender: Any?) {
+        if let list = surface as? RecordListView {
+            if let line = list.selectedLine { collapseRecord(line: line) }
+            return
+        }
         recordEditor?.collapseRecord(at: surface.textView.selectedRange().location)
     }
 
@@ -506,15 +716,197 @@ public final class DocumentWindowController: NSWindowController {
     }
 
     func isAvailable(_ action: Selector?) -> Bool {
+        if let list = surface as? RecordListView { return isAvailable(action, in: list) }
         switch action {
-        case #selector(formatDocument(_:)): bundle?.formatter != nil
-        case #selector(collapseAll(_:)): bundle?.grammar != nil || recordEditor?.records.isEmpty == false
-        case #selector(expandAll(_:)): bundle?.grammar != nil
-        case #selector(expandRecord(_:)): bundle?.recordExpander != nil && !caretIsInRecord
-        case #selector(collapseRecord(_:)): caretIsInRecord
-        case #selector(goToLine(_:)): !(surface is LargeTextView) && window?.attachedSheet == nil
-        default: true
+        case #selector(formatDocument(_:)): return bundle?.formatter != nil
+        case #selector(collapseAll(_:)): return bundle?.grammar != nil || recordEditor?.records.isEmpty == false
+        case #selector(expandAll(_:)): return bundle?.grammar != nil
+        case #selector(expandRecord(_:)): return bundle?.recordExpander != nil && !caretIsInRecord
+        case #selector(collapseRecord(_:)): return caretIsInRecord
+        case #selector(goToLine(_:)): return !(surface is LargeTextView) && window?.attachedSheet == nil
+        default: return true
         }
+    }
+
+    /// In the list, the record commands work on the selected line when they would do something. Format and Expand All
+    /// are off, as there is no `bundle`, and so are the bundle's commands (`MainMenu`).
+    private func isAvailable(_ action: Selector?, in list: RecordListView) -> Bool {
+        switch action {
+        case #selector(formatDocument(_:)), #selector(expandAll(_:)): return false
+        case #selector(collapseAll(_:)): return !list.expandedLines.isEmpty
+        case #selector(expandRecord(_:)):
+            guard list.expander != nil, let line = list.selectedLine, list.expandedRecord(ofLine: line) == nil,
+                  let text = lineText(line, in: list) else { return false }
+            return !LineChecker.isBlank(text)
+        case #selector(collapseRecord(_:)): return list.selectedLine.flatMap(list.expandedRecord(ofLine:)) != nil
+        case #selector(goToLine(_:)): return window?.attachedSheet == nil
+        default: return true
+        }
+    }
+
+    // MARK: Records in the list
+
+    /// A record collapsed in the list: its line's text before, and the record as it was, to undo the collapse.
+    private struct CollapsedRecord {
+        let line: Int
+        let lineText: String
+        let original: String
+        let text: String
+        let isChanged: Bool
+    }
+
+    /// The text of a line of the list as the document has it now, with its changes; nil past the lines the list has
+    /// found. The list's lines map the document's file, and may have been scanned further: the document's are only
+    /// complete once the list's scan ends (`linesScanned`), and until then may not reach the line at all.
+    private func lineText(_ line: Int, in list: RecordListView) -> String? {
+        guard line >= 0, line < list.lines.count, list.lines.file.id == source.lines?.file.id else { return nil }
+        return source.lineEdits.text(ofLine: line, in: list.lines)
+    }
+
+    /// Expands a record in the list, as one undo step that collapses it again.
+    ///
+    /// Undoing it collapses the record as it is then, typing included: what was typed in it becomes the line's text,
+    /// rather than going, and redo brings the record back as it was. Typing in a record has its own undo, in the record.
+    func expandRecord(line: Int) {
+        guard let list = surface as? RecordListView, changingRecords({ list.expand(line: line) }) else { return }
+        source.undoManager?.registerUndo(withTarget: self) { $0.collapseRecords([line], actionName: "Expand Record") }
+        source.undoManager?.setActionName("Expand Record")
+        source.linesMayMatchDisk()
+    }
+
+    /// Collapses a record in the list, as one undo step that restores it, and the line's text before.
+    func collapseRecord(line: Int) {
+        collapseRecords([line], actionName: "Collapse Record")
+    }
+
+    /// Collapses the records that can, as one undo step that restores them, with their lines' text before. An invalid
+    /// record stays expanded, and the first one's problem shows. Nothing collapsed makes no undo step.
+    @discardableResult
+    private func collapseRecords(_ lines: [Int], actionName: String) -> Bool {
+        guard let list = surface as? RecordListView else { return false }
+        var collapsed: [CollapsedRecord] = []
+        heldProblems = []
+        for line in lines {
+            guard let record = list.expandedRecord(ofLine: line), let lineText = lineText(line, in: list) else { continue }
+            let before = CollapsedRecord(line: line, lineText: lineText,
+                                         original: record.original, text: record.text, isChanged: record.isChanged)
+            if changingRecords({ list.collapse(line: line) }) { collapsed.append(before) }
+        }
+        let problem = heldProblems?.first
+        heldProblems = nil
+        if !collapsed.isEmpty {
+            let undo = source.undoManager
+            undo?.beginUndoGrouping()
+            undo?.registerUndo(withTarget: self) { $0.restoreRecords(collapsed, actionName: actionName) }
+            undo?.setActionName(actionName)
+            undo?.endUndoGrouping()
+            source.linesMayMatchDisk()
+        }
+        if let problem { showRecordProblem(problem) }
+        return !collapsed.isEmpty
+    }
+
+    /// Undoes collapsing records: each line gets its text from before again, set against the file mapped now, which a
+    /// save may have replaced since, and each record comes back as it was. Its undo collapses them again.
+    ///
+    /// A record that can't come back, as its line is expanded again or ten records are, leaves its line as it is too:
+    /// the line holds what the collapse made of the record, which would otherwise be lost. The limit's notice says
+    /// why, or a beep.
+    private func restoreRecords(_ collapsed: [CollapsedRecord], actionName: String) {
+        guard let list = surface as? RecordListView else { return }
+        var restored: [Int] = []
+        var changed = false
+        var refused: (atLimit: Bool, any: Bool) = (false, false)
+        for record in collapsed {
+            guard let text = lineText(record.line, in: list) else { continue }
+            guard list.canRestore(line: record.line) else {
+                refused.any = true
+                refused.atLimit = refused.atLimit || list.expandedRecord(ofLine: record.line) == nil
+                continue
+            }
+            if text != record.lineText {
+                source.replaceLine(record.line, with: record.lineText)
+                changed = true
+            }
+            if changingRecords({ list.restore(line: record.line, original: record.original, text: record.text,
+                                              isChanged: record.isChanged) }) {
+                restored.append(record.line)
+                changed = changed || record.isChanged
+            }
+        }
+        if refused.atLimit { show(notice: RecordListView.limitNotice) } else if refused.any { NSSound.beep() }
+        list.edits = source.lineEdits
+        recheck(lines: collapsed.map(\.line))
+        if !restored.isEmpty {
+            let undo = source.undoManager
+            undo?.beginUndoGrouping()
+            undo?.registerUndo(withTarget: self) { $0.collapseRecords(restored, actionName: actionName) }
+            undo?.setActionName(actionName)
+            undo?.endUndoGrouping()
+        }
+        // A restored record that was changed is a change to save, unless it would be saved as its line is.
+        if changed { source.textDidChange() }
+        source.linesMayMatchDisk()
+        if source.isPlainviewDraft { synchronizeWindowTitleWithDocumentName() }
+    }
+
+    /// Runs the window's own expanding, collapsing or restoring, which isn't typing (`recordsChanged()`).
+    private func changingRecords(_ change: () -> Bool) -> Bool {
+        isChangingRecords = true
+        defer { isChangingRecords = false }
+        return change()
+    }
+
+    /// A record was expanded, collapsed or restored, or its text changed. Only typing is an edit: expanding and
+    /// collapsing an unchanged record leave the document as it was, and a collapse that changes the line is an edit
+    /// through `lineChanged(_:to:)`. Typing that leaves every record to be saved as its line is no change to save,
+    /// which is worked out once typing pauses, as it collapses every changed record.
+    private func recordsChanged() {
+        guard !isChangingRecords else { return }
+        source.textDidChange()
+        diskComparison?.cancel()
+        diskComparison = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            self?.source.linesMayMatchDisk()
+        }
+    }
+
+    /// A collapse changed a line: the document keeps the change, and the line is checked again.
+    private func lineChanged(_ line: Int, to text: String) {
+        source.replaceLine(line, with: text)
+        (surface as? RecordListView)?.edits = source.lineEdits
+        recheck(lines: [line])
+        if source.isPlainviewDraft { synchronizeWindowTitleWithDocumentName() }
+    }
+
+    /// A problem from expanding or collapsing a record in the list: held while collapsing several, otherwise shown
+    /// on its line, or in its record when it is expanded.
+    private func showRecordProblem(_ problem: Diagnostic) {
+        if heldProblems != nil {
+            heldProblems?.append(problem)
+            return
+        }
+        NSSound.beep()
+        guard let list = surface as? RecordListView, let number = Self.lineNumber(in: problem.message) else { return }
+        list.select(line: number - 1)
+        guard let record = list.expandedRecord(ofLine: number - 1) else {
+            window?.makeFirstResponder(list.focusView)
+            return
+        }
+        let textView = record.editor.textView
+        let length = (textView.string as NSString).length
+        let start = min(problem.range.location, length)
+        let range = NSRange(location: start, length: min(problem.range.length, length - start))
+        window?.makeFirstResponder(textView)
+        textView.setSelectedRange(range)
+        textView.scrollRangeToVisible(range)
+    }
+
+    /// The one-based line a problem from the list names ("Line 4: …").
+    private static func lineNumber(in message: String) -> Int? {
+        guard message.hasPrefix("Line "), let colon = message.firstIndex(of: ":") else { return nil }
+        return Int(message[message.index(message.startIndex, offsetBy: 5)..<colon])
     }
 
     func run(_ command: BundleCommand) async {
@@ -658,7 +1050,7 @@ public final class DocumentWindowController: NSWindowController {
                 self.applySettings()
                 // Turning a type on or off can also switch a large file between the list and the simplified view.
                 if self.status.typeID != (self.typeBundle?.info.id ?? Document.plainTextID)
-                    || (self.currentKind != .editor && self.surfaceKind() != self.currentKind) {
+                    || self.wantsToLeaveList || self.wantsList() {
                     self.applyType()
                 }
                 self.observeSettings()

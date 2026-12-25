@@ -14,15 +14,81 @@ public struct LineFile: Sendable {
     public let data: Data
     /// Where the text starts, after a UTF-8 byte order mark.
     public let bodyStart: Int
+    /// Tells this mapping apart from others, even of the same file, without comparing bytes. Copies share it.
+    public let id = UUID()
 
-    public init(contentsOf url: URL) throws {
-        try self.init(data: Data(contentsOf: url, options: .alwaysMapped))
+    /// Maps a private clone of the file, so that another program writing over the file in place, rather than replacing
+    /// it, leaves these bytes as they were. A clone shares the file's blocks on APFS, so it takes no time or room until
+    /// either changes. The clone is deleted once mapped: its blocks stay until the mapping goes, and nothing is left
+    /// behind after a crash. Maps the file itself where it can't be cloned, such as on other file systems.
+    public init(cloneOf url: URL) throws {
+        try self.init(data: Self.mappedClone(of: url) ?? Data(contentsOf: url, options: .alwaysMapped))
+    }
+
+    private static func mappedClone(of url: URL) -> Data? {
+        let files = FileManager.default
+        // On the file's volume, as a clone must be.
+        guard let folder = try? files.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: url,
+                                          create: true) else { return nil }
+        defer { try? files.removeItem(at: folder) }
+        let clone = folder.appending(path: url.lastPathComponent)
+        guard clonefile(url.path, clone.path, 0) == 0 else { return nil }
+        return try? Data(contentsOf: clone, options: .alwaysMapped)
     }
 
     public init(data: Data) throws {
         guard data.count < Int(UInt32.max) else { throw Failure.tooLarge }
         self.data = data.startIndex == 0 ? data : Data(data)
         bodyStart = self.data.starts(with: [0xEF, 0xBB, 0xBF]) ? 3 : 0
+    }
+
+    /// How the file is stored, when the record list can show it: UTF-8 or ASCII, with or without a byte order mark,
+    /// with LF or CRLF line endings, judged from its first megabyte as `TextFile.decode` would judge the whole file:
+    /// both kinds of line ending give `.mixed`, and no line break gives `.lf`. Nil otherwise, such as for UTF-16,
+    /// Latin 1, CR line endings, or control characters that text files don't hold.
+    ///
+    /// Two known differences from `TextFile.decode`: a first line longer than the sample gives `.lf`, whatever line
+    /// endings come later; and in a file that starts with two byte order marks, the second is read as text, U+FEFF at
+    /// the start of the first line, where `TextFile.decode` drops it and so refuses the file.
+    public var listFormat: TextFormat? {
+        let utf16 = data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF])
+        let utf32 = data.starts(with: [0x00, 0x00, 0xFE, 0xFF])
+        guard !utf16, !utf32 else { return nil }
+        var end = min(data.count, bodyStart + (1 << 20))
+        // A character cut at the end of the sample isn't invalid: end the sample before it.
+        if end < data.count {
+            var back = 0
+            while back < 3, end > bodyStart, data[end] & 0xC0 == 0x80 { end -= 1; back += 1 }
+        }
+        let sample = data[bodyStart..<end]
+        guard String(validating: sample, as: UTF8.self) != nil else { return nil }
+        var lf = 0, crlf = 0, cr = 0
+        let isText = sample.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Bool in
+            var previousWasCR = false
+            for byte in bytes {
+                if byte < 0x20 {
+                    switch byte {
+                    case 0x0A: if previousWasCR { crlf += 1; cr -= 1 } else { lf += 1 }
+                    case 0x0D: cr += 1
+                    case 0x09, 0x0B, 0x0C, 0x1B: break
+                    default: return false   // as in `TextFile.decode`, a control character means it isn't text
+                    }
+                }
+                previousWasCR = byte == 0x0D
+            }
+            return true
+        }
+        guard isText else { return nil }
+        // A carriage return last in a sample cut short may be half of a CRLF.
+        if end < data.count, sample.last == 0x0D, data[end] == 0x0A { cr -= 1; crlf += 1 }
+        let lineEnding: TextFormat.LineEnding
+        switch (lf > 0, crlf > 0, cr > 0) {
+        case (_, false, false): lineEnding = .lf
+        case (false, true, false): lineEnding = .crlf
+        case (false, false, true): return nil   // CR line endings: the list splits lines at LF only
+        default: lineEnding = .mixed
+        }
+        return TextFormat(encoding: .utf8, byteOrderMark: bodyStart == 3 ? [0xEF, 0xBB, 0xBF] : [], lineEnding: lineEnding)
     }
 
     /// The offset just after each `\n` in `range`, which is kept within the body.
@@ -56,6 +122,15 @@ public struct LineList: Sendable {
         self.file = file
         starts = [UInt32(file.bodyStart)]
         scanned = file.bodyStart
+    }
+
+    /// A complete list from line starts already known, such as those `LineFileWriter` returns.
+    public init(file: LineFile, starts: ContiguousArray<UInt32>) {
+        precondition(starts.first.map { Int($0) == file.bodyStart } ?? false, "Line starts must begin at the body.")
+        precondition(Int(starts[starts.count - 1]) <= file.data.count, "Line starts must be within the file.")
+        self.file = file
+        self.starts = starts
+        scanned = file.data.count
     }
 
     /// Whether the whole file has been scanned, so `count` includes a last line without a break.
@@ -103,6 +178,14 @@ public struct LineList: Sendable {
         var end = Int(starts[line + 1]) - 1
         if end > start, file.data[end - 1] == 0x0D { end -= 1 }
         return start..<end
+    }
+
+    /// Whether text ending in a carriage return, written in place of a row, reads back as it is: the row's line
+    /// ending is CRLF, or it has none, being the last row. Before a bare LF the carriage return would join the ending.
+    public func keepsCarriageReturn(ofLine line: Int) -> Bool {
+        let end = line + 1 < starts.count ? Int(starts[line + 1]) : file.data.count
+        let ending = end - byteRange(ofLine: line).upperBound
+        return ending == 0 || ending == 2
     }
 
     /// The text of a row, as in `byteRange(ofLine:)`. Invalid UTF-8 becomes U+FFFD.

@@ -167,7 +167,7 @@ public struct ExpandedRecords: Sendable, Equatable {
             if let limit, output.length >= limit { return (output, pieces) }
             output.append(string.substring(with: NSRange(location: cursor, length: record.range.location - cursor)))
             let body = string.substring(with: record.range)
-            let line = record.isChanged ? ((try? collapse(body)) ?? Self.joined(body)) : record.original
+            let line = Self.savedLine(text: body, original: record.original, isChanged: record.isChanged, collapse: collapse)
             pieces.append(FileText.Piece(editor: record.range, file: NSRange(location: output.length, length: line.utf16.count)))
             output.append(line)
             cursor = NSMaxRange(record.range)
@@ -177,6 +177,14 @@ public struct ExpandedRecords: Sendable, Equatable {
         let wanted = limit.map { min(rest, max(0, $0 - output.length) + 16) } ?? rest
         output.append(string.substring(with: NSRange(location: cursor, length: wanted)))
         return (output, pieces)
+    }
+
+    /// The line an expanded record is saved as: its original line if unchanged; otherwise `collapse(text)`,
+    /// or its lines joined with single spaces if that throws, so nothing typed is lost.
+    public static func savedLine(text: String, original: String, isChanged: Bool,
+                                 collapse: (String) throws -> String) -> String {
+        guard isChanged else { return original }
+        return (try? collapse(text)) ?? joined(text)
     }
 
     /// The lines of `text`, trimmed, without empty ones, joined with single spaces.

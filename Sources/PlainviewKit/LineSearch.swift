@@ -13,17 +13,31 @@ public struct LineMatch: Sendable, Equatable {
 
 /// Finds lines of a `LineList` containing a string, ignoring case.
 public enum LineSearch {
-    /// Matching lines in order, at most `limit` of them. `isCancelled` is asked every 1,000 lines.
-    public static func lines(containing query: String, in lines: LineList, limit: Int = 100_000,
-                             isCancelled: () -> Bool = { false }) -> [LineMatch] {
+    /// Matching lines in order, at most `limit` of them, reading changed lines from `edits`.
+    /// `isCancelled` is asked every 1,000 lines.
+    public static func lines(containing query: String, in lines: LineList, edits: LineEdits = LineEdits(),
+                             limit: Int = 100_000, isCancelled: () -> Bool = { false }) -> [LineMatch] {
         guard !query.isEmpty, limit > 0 else { return [] }
         // An ASCII query can only match a line that holds its bytes, ignoring the case of A–Z,
         // or one of the few letters that fold to ASCII.
         let folded: [UInt8]? = query.utf8.allSatisfy { $0 < 0x80 } ? query.utf8.map(fold) : nil
         var found: [LineMatch] = []
+        // Changed lines in order, walked with a cursor, so unchanged lines pay one comparison.
+        let changed = edits.changedLines
+        var nextChanged = 0
+        var nextChangedLine = changed.first ?? Int.max
         lines.file.data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             for line in 0..<lines.count {
                 if line % 1000 == 0, isCancelled() { break }
+                if line == nextChangedLine {
+                    nextChanged += 1
+                    nextChangedLine = nextChanged < changed.count ? changed[nextChanged] : Int.max
+                    let text = edits.replaced[line]!
+                    guard let match = text.range(of: query, options: .caseInsensitive) else { continue }
+                    found.append(LineMatch(line: line, range: NSRange(match, in: text)))
+                    if found.count >= limit { break }
+                    continue
+                }
                 let bytes = UnsafeRawBufferPointer(rebasing: raw[lines.byteRange(ofLine: line)])
                 if let folded {
                     let start = firstIndex(of: folded, in: bytes)

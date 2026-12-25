@@ -66,7 +66,7 @@ public final class DocumentController: NSDocumentController {
         guard let draft = launchDraft, draft !== document else { return }
         launchDraft = nil
         // Closing an empty draft also deletes its file.
-        if draft.text.isEmpty { draft.close() }
+        if draft.isEmpty { draft.close() }
     }
 
     public override func newDocument(_ sender: Any?) {
