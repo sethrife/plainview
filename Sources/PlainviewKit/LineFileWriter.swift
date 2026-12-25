@@ -21,8 +21,10 @@ public enum LineFileWriter {
     ///
     /// Line endings: lines read from a file are copied with theirs, byte for byte. A changed line gets the ending of
     /// the file line it replaced. A line that ends up with none but has a line after it gets the file's ending
-    /// (`LineList.defaultEnding`), and so do added lines, the last one included. A changed last line without a break
-    /// keeps none, so emptying it leaves the file one line shorter: "a\nb" with line 1 emptied is written as "a\n".
+    /// (`LineList.defaultEnding`), and so do added lines, the last one included; CRLF where such a line ends in a
+    /// carriage return, which an LF would turn into the line's ending, so `x\r` is written as `x\r\r\n` and reads
+    /// back as `x\r`. A changed last line without a break keeps none, so emptying it leaves the file one line shorter:
+    /// "a\nb" with line 1 emptied is written as "a\n".
     public static func write(_ lines: LineList, edits: LineEdits, to url: URL) throws -> Output {
         precondition(lines.isComplete, "Write a list once it has been scanned.")
         guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
@@ -33,6 +35,7 @@ public enum LineFileWriter {
         defer { if !isClosed { try? handle.close() } }   // after an error
 
         let ending = lines.defaultEnding
+        let crlf = Data("\r\n".utf8)
         var starts = ContiguousArray<UInt32>([UInt32(lines.file.bodyStart)])
         starts.reserveCapacity(lines.starts.count)
         var written = 0   // bytes written so far, buffered ones included
@@ -56,15 +59,20 @@ public enum LineFileWriter {
                 buffer.append(contentsOf: bytes)
             }
         }
-        /// Whether the last line written has no ending yet, and the one it gets if it ends the file, if any.
+        /// Whether the last line written has no ending yet, whether it ends in a carriage return, and the ending it
+        /// gets if it ends the file, if any.
         var isOpen = false
+        var openEndsInCR = false
         var endingAtEnd: Data?
-        /// Gives the last line written the file's ending, as a line follows it.
-        func endOpenLine() throws {
-            guard isOpen else { return }
-            try put(ending)
+        /// Ends the open line with `lineEnding`, or CRLF after a carriage return, which would join an LF.
+        func close(with lineEnding: Data) throws {
+            try put(openEndsInCR ? crlf : lineEnding)
             starts.append(UInt32(written))
             isOpen = false
+        }
+        /// Gives the last line written the file's ending, as a line follows it.
+        func endOpenLine() throws {
+            if isOpen { try close(with: ending) }
         }
 
         try put(lines.file.data[0..<lines.file.bodyStart])   // the byte order mark, if any
@@ -87,6 +95,7 @@ public enum LineFileWriter {
                 }
                 if to > from { try put(data[from..<to]) }
                 isOpen = !hasEnding
+                openEndsInCR = !hasEnding && data[to - 1] == 0x0D   // a last line without a break isn't empty
                 endingAtEnd = nil
             case .text(let text, let origin):
                 try endOpenLine()
@@ -94,6 +103,7 @@ public enum LineFileWriter {
                 let own = origin.map { let (list, at) = $0.place(in: lines); return list.ending(ofLine: at) } ?? Data()
                 if own.isEmpty {
                     isOpen = true
+                    openEndsInCR = text.utf8.last == 0x0D
                     endingAtEnd = origin == nil ? ending : nil
                 } else {
                     try put(own)
@@ -101,10 +111,7 @@ public enum LineFileWriter {
                 }
             }
         }
-        if isOpen, let endingAtEnd {
-            try put(endingAtEnd)
-            starts.append(UInt32(written))
-        }
+        if isOpen, let endingAtEnd { try close(with: endingAtEnd) }
         try flush()
         isClosed = true
         try handle.close()

@@ -150,7 +150,18 @@ extension LineSearchTests {
         edits.delete(0..<1)
         edits.insert(["green apple"], at: 0)
         let found = LineSearch.lines(containing: "apple", in: list, edits: edits)
-        #expect(found.map(\.line) == [0, 2])
+        #expect(found == [LineMatch(line: 0, range: NSRange(location: 6, length: 5)),
+                          LineMatch(line: 2, range: NSRange(location: 0, length: 5))])
+    }
+
+    @Test func findsLinesAfterADeleteWhereTheyMoved() throws {
+        var list = LineList(file: try LineFile(data: Data("apple\npear\nplum pie\n".utf8)))
+        list.scanAll()
+        var edits = LineEdits()
+        edits.delete(0..<1)
+        #expect(LineSearch.lines(containing: "pie", in: list, edits: edits)
+                == [LineMatch(line: 1, range: NSRange(location: 5, length: 3))])
+        #expect(LineSearch.lines(containing: "apple", in: list, edits: edits).isEmpty)
     }
 
     @Test func searchingIsFast() throws {

@@ -228,8 +228,9 @@ public struct LineEdits: Sendable, Equatable {
 
     // MARK: Changing
 
-    /// Replaces a line, which must exist: one before `count(in:)`. Text equal to `original`, the text of the line it reads or replaced (`original(ofLine:in:)`),
-    /// puts that line back; nil when there is none, for a line added as new text.
+    /// Replaces a line, which must exist: one before `count(in:)`. Text equal to `original`, the text of the line it
+    /// reads or replaced (`original(ofLine:in:)`), puts that line back; nil when there is none, for a line added as new
+    /// text.
     /// The text can't hold a line feed. It can't end in a carriage return either, which before an LF ending would join
     /// it, unless `mayEndInCR`, for a line whose ending is CRLF or that has none (`LineList.keepsCarriageReturn(ofLine:)`),
     /// such as undo putting back `x\r` from `x\r\r\n`.

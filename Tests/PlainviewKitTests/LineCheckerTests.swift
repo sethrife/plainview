@@ -36,6 +36,16 @@ struct LineCheckerTests {
         #expect(result.problems.first?.diagnostic.message.hasPrefix("Line 1: ") == true)
     }
 
+    @Test func checksLinesAddedPastTheFilesEnd() throws {
+        var list = LineList(file: try LineFile(data: Data("{}\n{}\n".utf8)))
+        list.scanAll()
+        var edits = LineEdits()
+        edits.insert(["{}", "x"], at: 2)
+        let result = LineChecker(expander: FakeExpander()).check(LineDocument(lines: list, edits: edits))
+        #expect(result.problems.map(\.line) == [3])
+        #expect(result.problems.first?.diagnostic.message == "Line 4: Expected {.")
+    }
+
     @Test func aProblemMovesWithItsLine() {
         let problem = LineProblem(line: 4, diagnostic: Diagnostic(range: NSRange(location: 1, length: 2), message: "Line 5: Bad"))
         let moved = problem.moved(to: 9)
