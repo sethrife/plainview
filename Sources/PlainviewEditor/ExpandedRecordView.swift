@@ -17,6 +17,8 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
     public internal(set) var problem: Diagnostic?
     private let ownUndo = UndoManager()
     private var focusObservation: NSKeyValueObservation?
+    /// The check of the text waiting for a pause in typing, or running (`RecordListView`).
+    var validation: Task<Void, Never>?
     /// Space between the border and the editor.
     static let inset: CGFloat = 1
 
@@ -80,16 +82,21 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
         }
     }
 
-    /// The height the text needs at the record's width, in points, with the border.
-    var contentHeight: CGFloat {
+    /// The height the text needs at the record's width, in points, with the border. Only the text up to `limit` is
+    /// laid out, so a long record costs no more than what fits: past it, the height is somewhere over `limit`.
+    func contentHeight(upTo limit: CGFloat = .greatestFiniteMagnitude) -> CGFloat {
         let textView = editor.textView
-        var height = textView.intrinsicContentSize.height
-        if let layoutManager = textView.textLayoutManager {
-            layoutManager.ensureLayout(for: layoutManager.documentRange)
-            height = layoutManager.usageBoundsForTextContainer.height
+        let extra = textView.textContainerInset.height * 2 + Self.inset * 2
+        guard let layoutManager = textView.textLayoutManager else { return ceil(textView.intrinsicContentSize.height + extra) }
+        var bottom: CGFloat = 0
+        layoutManager.enumerateTextLayoutFragments(from: layoutManager.documentRange.location,
+                                                   options: [.ensuresLayout, .ensuresExtraLineFragment]) { fragment in
+            bottom = max(bottom, fragment.layoutFragmentFrame.maxY)
+            return bottom + extra <= limit
         }
-        return ceil(height + textView.textContainerInset.height * 2 + Self.inset * 2)
+        return ceil(bottom + extra)
     }
+
 
     /// Whether the text fits the record's height, or it scrolls. A record that fits has no scroller, so scrolling
     /// over it scrolls the list.

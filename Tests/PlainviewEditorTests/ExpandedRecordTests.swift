@@ -253,10 +253,12 @@ import PlainviewKit
         list.expand(line: 1)
         let record = list.expandedRecord(ofLine: 1)!
         record.text = "[2,"
+        await list.validation(of: record)?.value
         #expect(!(try row(list, 1).dot.isHidden))
         #expect(!record.editor.controller.diagnostics.isEmpty)
         #expect(try row(list, 1).accessibilityLabel()?.contains("Line 2:") == true)
         record.text = "[2]"
+        await list.validation(of: record)?.value
         #expect(try row(list, 1).dot.isHidden)
         #expect(record.editor.controller.diagnostics.isEmpty)
     }
@@ -591,5 +593,78 @@ import PlainviewKit
         list.expandedRecord(ofLine: 1)!.text = "[\n  2,"
         list.tableView.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
         #expect(list.copiedText() == "[ 2,")
+    }
+
+    /// A record of about 150 KB, as one line.
+    static let bigRecord = "{" + (0..<4000).map { "\"key\($0)\":[\($0),{\"x\":\"some text here\"}]" }.joined(separator: ",") + "}"
+
+    static func median(_ times: [Duration]) -> Duration { times.sorted()[times.count / 2] }
+
+    @Test func typingInABigRecordIsAboutAsQuickAsInAnEditor() async throws {
+        #expect(Self.bigRecord.utf8.count > 140_000)
+        let list = try await makeList(Self.bigRecord + "\n[1]\n")
+        #expect(list.expand(line: 0))
+        let record = try #require(list.expandedRecord(ofLine: 0))
+        let clock = ContinuousClock()
+        func keystrokes(_ textView: NSTextView) -> Duration {
+            var times: [Duration] = []
+            for i in 0..<8 {
+                let took = clock.measure { textView.insertText("x", replacementRange: NSRange(location: 5 + i, length: 0)) }
+                if i > 0 { times.append(took) }   // the first lays out what's in sight
+            }
+            return Self.median(times)
+        }
+        let inList = keystrokes(record.editor.textView)
+        // The same text in a plain editor, measured the same way.
+        let editor = EditorView(text: record.text, grammar: JSONLLanguage().grammar)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600), styleMask: [.titled],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = editor.scrollView
+        windows.append(window)
+        window.layoutIfNeeded()
+        let plain = keystrokes(editor.textView)
+        print("Keystroke in a \(Self.bigRecord.utf8.count)-byte record: \(inList) in the list, \(plain) in an editor")
+        // A few times an editor's at most, or 30 ms, whichever is more, so a loaded machine doesn't fail it.
+        #expect(inList < max(.milliseconds(30), plain * 4))
+    }
+
+    @Test func checkingWaitsForAPauseInTyping() async throws {
+        let list = try await makeList()
+        list.expand(line: 1)
+        let record = list.expandedRecord(ofLine: 1)!
+        #expect(record.text == "[\n  2\n]")
+        record.editor.textView.insertText(",", replacementRange: NSRange(location: 5, length: 0))
+        // Not checked yet while typing goes on.
+        #expect(record.problem == nil)
+        await list.validation(of: record)?.value
+        #expect(record.problem?.message.hasPrefix("Line 2:") == true)
+        #expect(!(try row(list, 1).dot.isHidden))
+        // Collapsing checks at once.
+        var problems: [Diagnostic] = []
+        list.onProblem = { problems.append($0) }
+        record.editor.textView.insertText("9", replacementRange: NSRange(location: 6, length: 0))
+        #expect(record.text == "[\n  2,9\n]")
+        #expect(list.collapse(line: 1))
+        #expect(problems.isEmpty)
+    }
+
+    @Test func liveResizingFitsTheRecordsWhenItEnds() async throws {
+        let long = String(repeating: "word ", count: 30)
+        let list = try await makeList("{\"text\":\"\(long)\"}\n[1]\n")
+        list.expand(line: 0)
+        let record = list.expandedRecord(ofLine: 0)!
+        let before = list.rows.expansion(ofLine: 0)!.rows
+        let window = try #require(list.scrollView.window)
+        list.tableView.viewWillStartLiveResize()
+        window.setContentSize(NSSize(width: 300, height: 600))
+        layOut(list)
+        #expect(list.tableView.bounds.width <= 300)
+        // While resizing, the record follows the width, keeping its rows.
+        #expect(list.rows.expansion(ofLine: 0)!.rows == before)
+        #expect(try frameInTable(record, list).maxX == list.tableView.bounds.maxX)
+        list.tableView.viewDidEndLiveResize()
+        #expect(list.rows.expansion(ofLine: 0)!.rows > before)
+        #expect(try isAligned(record, list))
     }
 }

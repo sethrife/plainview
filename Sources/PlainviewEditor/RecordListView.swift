@@ -145,8 +145,11 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         tableView.copiedText = { [weak self] in self?.copiedText() }
         tableView.onKey = { [weak self] key in self?.handle(key) ?? false }
         tableView.onFrameChange = { [weak self] widthChanged in
-            if widthChanged { self?.fitRecords() } else { self?.layoutRecords() }
+            guard let self else { return }
+            // Fitting the records' rows to their text lays it out: once, when a live resize ends.
+            if widthChanged, !tableView.isResizingLive { fitRecords() } else { layoutRecords() }
         }
+        tableView.onLiveResizeEnd = { [weak self] in self?.fitRecords() }
         tableView.onLayout = { [weak self] in self?.layoutRecords() }
         connectFindMenu()
         scrollView.documentView = tableView
@@ -674,6 +677,10 @@ public final class RecordTable: NSTableView, NSMenuItemValidation {
     var onKey: ((ListKey) -> Bool)?
     /// The frame changed, and whether its width did.
     var onFrameChange: ((_ widthChanged: Bool) -> Void)?
+    /// A live resize of the window ended.
+    var onLiveResizeEnd: (() -> Void)?
+    /// Whether the window is being resized live.
+    private(set) var isResizingLive = false
     /// The table laid itself out.
     var onLayout: (() -> Void)?
     static let findActions: [NSTextFinder.Action] = [.showFindInterface, .nextMatch, .previousMatch]
@@ -709,6 +716,17 @@ public final class RecordTable: NSTableView, NSMenuItemValidation {
     public override func layout() {
         super.layout()
         onLayout?()
+    }
+
+    public override func viewWillStartLiveResize() {
+        super.viewWillStartLiveResize()
+        isResizingLive = true
+    }
+
+    public override func viewDidEndLiveResize() {
+        super.viewDidEndLiveResize()
+        isResizingLive = false
+        onLiveResizeEnd?()
     }
 
     @objc func copy(_ sender: Any?) {

@@ -151,6 +151,8 @@ extension RecordListView {
         record.onEscape = nil
         record.onFocus = nil
         record.onFind = nil
+        record.validation?.cancel()
+        record.validation = nil
         record.removeFromSuperview()
     }
 
@@ -237,18 +239,47 @@ extension RecordListView {
 
     // MARK: Typing
 
+    /// After each change to a record's text. Only what is quick happens at once; the record is checked after a pause.
     private func textChanged(in record: ExpandedRecordView) {
         guard !isClosed, records[record.line] === record else { return }
-        validate(record)
+        validateLater(record)
         resize(record)
         refreshRow(ofLine: record.line)
         findAgain(in: record)
         onRecordsChange?()
     }
 
-    /// The record's problems underlined in its editor, and the first, an error before a warning, on its row.
+    /// How long typing in a record pauses before the record is checked.
+    static let validationDelay = Duration.milliseconds(300)
+
+    /// Checks the record now, as on expanding.
     private func validate(_ record: ExpandedRecordView) {
-        let found = expander?.validate(record.text) ?? []
+        record.validation?.cancel()
+        record.validation = nil
+        show(expander?.validate(record.text) ?? [], in: record)
+    }
+
+    /// Checks the record off the main thread once typing pauses, as the editor checks its text. Until then the old
+    /// problems stay, moving with the edits. Collapsing and saving don't wait for it: they collapse the text themselves.
+    private func validateLater(_ record: ExpandedRecordView) {
+        record.validation?.cancel()
+        guard let expander else { return }
+        record.validation = Task { [weak self, weak record] in
+            try? await Task.sleep(for: Self.validationDelay)
+            guard !Task.isCancelled, let text = record?.text else { return }
+            let found = await Task.detached(priority: .userInitiated) { expander.validate(text) }.value
+            // Typing since cancels this.
+            guard !Task.isCancelled, let self, let record, !isClosed, records[record.line] === record else { return }
+            show(found, in: record)
+            refreshRow(ofLine: record.line)
+        }
+    }
+
+    /// The record's check waiting for a pause in typing, or running.
+    func validation(of record: ExpandedRecordView) -> Task<Void, Never>? { record.validation }
+
+    /// The record's problems underlined in its editor, and the first, an error before a warning, on its row.
+    private func show(_ found: [Diagnostic], in record: ExpandedRecordView) {
         record.editor.controller.diagnostics = found
         let first = found.first { $0.severity == .error } ?? found.first
         record.problem = first.map { Diagnostic(range: $0.range, severity: $0.severity, message: "Line \(record.line + 1): \($0.message)") }
@@ -261,7 +292,8 @@ extension RecordListView {
     private func rowCount(for record: ExpandedRecordView) -> Int {
         let height = tableView.rowHeight
         let most = max(3, Int(scrollView.contentSize.height * 2 / 3 / height))
-        let needed = record.contentHeight
+        // Laid out only to just past the most rows.
+        let needed = record.contentHeight(upTo: CGFloat(most) * height + 1)
         let count = max(1, min(Int(ceil(needed / height)), most))
         record.scrolls = needed > CGFloat(count) * height
         return count
@@ -290,7 +322,8 @@ extension RecordListView {
         }
     }
 
-    /// After the width changed: each record's width, then its rows for the text wrapped to it.
+    /// After the width changed: each record's width, then its rows for the text wrapped to it. While the window is
+    /// resized live, only the widths change, and the rows are fitted when it ends (`RecordTable.onLiveResizeEnd`).
     func fitRecords() {
         guard !records.isEmpty else { return }
         layoutRecords()
