@@ -561,4 +561,20 @@ import PlainviewKit
         #expect(list.matches.map(\.line) == [1, 2])
         #expect(list.findBar.count.stringValue == "2+ lines")
     }
+
+    @Test func draggingIntoAFillerRowKeepsTheRecordsRow() async throws {
+        let list = try await makeList()
+        list.expand(line: 0)
+        let rows = list.rows.expansion(ofLine: 0)!.rows
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseDragged, .leftMouseUp] {
+            list.select(line: 0)
+            list.currentEventType = { type }
+            let chosen = list.tableView(list.tableView, selectionIndexesForProposedSelection: IndexSet([0, 1]))
+            #expect(chosen == IndexSet(integer: 0), "\(type)")
+        }
+        // With the keyboard, down from the record's row goes to the next line.
+        list.currentEventType = { .keyDown }
+        list.select(line: 0)
+        #expect(list.tableView(list.tableView, selectionIndexesForProposedSelection: IndexSet(integer: 1)) == IndexSet(integer: rows))
+    }
 }

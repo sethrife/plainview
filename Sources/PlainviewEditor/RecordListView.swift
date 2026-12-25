@@ -480,11 +480,15 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         cell.show(line: row, text: text, problem: problem, gutter: gutter, toggle: toggle)
     }
 
+    /// The type of the event being handled, if any.
+    var currentEventType: () -> NSEvent.EventType? = { NSApp?.currentEvent?.type }
+
     /// A filler row chosen chooses its record's row, or with the keyboard, going down from that row, the next line's.
     public func tableView(_ tableView: NSTableView, selectionIndexesForProposedSelection proposed: IndexSet) -> IndexSet {
         guard !rows.expansions.isEmpty else { return proposed }
         let current = tableView.selectedRowIndexes
-        let isClick = NSApp?.currentEvent?.type == .leftMouseDown
+        // A drag, and the mouse going up, choose rows as the click did.
+        let isClick = currentEventType().map { [.leftMouseDown, .leftMouseDragged, .leftMouseUp].contains($0) } ?? false
         let count = numberOfRows(in: tableView)
         var chosen = IndexSet()
         for row in proposed {
