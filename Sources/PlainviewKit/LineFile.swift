@@ -17,12 +17,6 @@ public struct LineFile: Sendable {
     /// Tells this mapping apart from others, even of the same file, without comparing bytes. Copies share it.
     public let id = UUID()
 
-    /// Maps the file itself: another program writing over it in place changes the bytes, or takes them away.
-    /// Documents use `init(cloneOf:)`.
-    public init(contentsOf url: URL) throws {
-        try self.init(data: Data(contentsOf: url, options: .alwaysMapped))
-    }
-
     /// Maps a private clone of the file, so that another program writing over the file in place, rather than replacing
     /// it, leaves these bytes as they were. A clone shares the file's blocks on APFS, so it takes no time or room until
     /// either changes. The clone is deleted once mapped: its blocks stay until the mapping goes, and nothing is left

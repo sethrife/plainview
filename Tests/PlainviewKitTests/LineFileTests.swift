@@ -70,7 +70,7 @@ struct LineFileTests {
         let url = FileManager.default.temporaryDirectory.appending(path: "linefile-\(UUID().uuidString).jsonl")
         try Data("{}\n[]\n".utf8).write(to: url)
         defer { try? FileManager.default.removeItem(at: url) }
-        var lines = LineList(file: try LineFile(contentsOf: url))
+        var lines = LineList(file: try LineFile(data: Data(contentsOf: url, options: .alwaysMapped)))
         lines.scanAll()
         #expect(rows(lines) == ["{}", "[]"])
     }
@@ -80,7 +80,7 @@ struct LineFileTests {
         let url = FileManager.default.temporaryDirectory.appending(path: "linefile-\(UUID().uuidString).jsonl")
         let bytes = Data((0..<100_000).flatMap { Array("{\"n\":\($0)}\n".utf8) })   // about 1 MB, so it is mapped
         try bytes.write(to: url)
-        let file = try LineFile(contentsOf: url)
+        let file = try LineFile(data: Data(contentsOf: url, options: .alwaysMapped))
         try FileManager.default.removeItem(at: url)
         #expect(file.data == bytes)
     }

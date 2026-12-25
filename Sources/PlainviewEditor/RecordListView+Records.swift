@@ -16,7 +16,7 @@ extension RecordListView {
     public func expand(line: Int) -> Bool {
         guard !isClosed, let expander, line >= 0, line < lines.count, records[line] == nil else { return false }
         let original = edits.text(ofLine: line, in: lines)
-        guard !original.allSatisfy(\.isWhitespace) else { return false }
+        guard !LineChecker.isBlank(original) else { return false }
         guard !rows.isFull else {
             onNotice?(Self.limitNotice)
             return false
@@ -78,9 +78,6 @@ extension RecordListView {
 
     /// The expanded lines, in order.
     public var expandedLines: [Int] { rows.expansions.map(\.line) }
-
-    /// Whether any expanded record was changed.
-    public var hasChangedRecords: Bool { records.values.contains(where: \.isChanged) }
 
     /// The lines that changed records would be saved as, by line (`ExpandedRecords.savedLine`): collapsed, or joined
     /// when invalid. A record whose saved line is its original, as after typing back what was there, isn't included.

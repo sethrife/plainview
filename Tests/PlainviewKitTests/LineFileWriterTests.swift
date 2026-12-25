@@ -114,7 +114,7 @@ final class LineFileWriterTests {
         try handle.seek(toOffset: UInt64(size - 2))
         try handle.write(contentsOf: Data("\nb".utf8))
         try handle.close()
-        let list = LineList(file: try LineFile(contentsOf: source), starts: [0, 2, UInt32(size - 1)])
+        let list = LineList(file: try LineFile(data: Data(contentsOf: source, options: .alwaysMapped)), starts: [0, 2, UInt32(size - 1)])
         #expect(list.count == 3)
         var edits = LineEdits()
         edits.replace(line: 0, with: "aaaaaaaa", original: "a")

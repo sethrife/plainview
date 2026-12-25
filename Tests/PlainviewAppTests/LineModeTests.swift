@@ -538,7 +538,7 @@ extension AppTests {
             // Only as a whole set of changes, such as undo might keep: `replaceLine` ignores it.
             var edits = LineEdits()
             edits.replace(line: last, with: "", original: original)
-            document.setLineEdits(edits)
+            document.setLineEditsForTesting(edits)
             var once = true
             // Changed back while the snapshot is taken: the line no longer exists once saved, so the change goes.
             document.expandedLinesSource = {

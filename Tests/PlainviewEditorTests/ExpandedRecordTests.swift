@@ -137,7 +137,6 @@ import PlainviewKit
         list.expand(line: 1)
         list.expandedRecord(ofLine: 1)!.text = "[2,"   // invalid: saved joined
         #expect(list.expandedSavedLines() == [1: "[2,"])
-        #expect(list.hasChangedRecords)
     }
 
     @Test func theRowGrowsWithItsTextUpToTwoThirdsOfTheWindow() async throws {

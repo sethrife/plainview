@@ -477,7 +477,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
             }
         }
         let toggle: RecordRow.Toggle = record != nil ? .expanded
-            : expander == nil || shown.text.string.allSatisfy(\.isWhitespace) ? .none : .collapsed
+            : expander == nil || LineChecker.isBlank(shown.text.string) ? .none : .collapsed
         // An expanded record's own problems, as it is now, replace the line's.
         let problem = record != nil ? record?.problem : problems[row]
         cell.show(line: row, text: text, problem: problem, gutter: gutter, toggle: toggle)

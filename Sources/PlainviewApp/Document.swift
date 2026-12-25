@@ -319,10 +319,9 @@ public final class Document: NSDocument {
         return lines
     }
 
-    /// Sets every change at once. Changes are relative to the file mapped now, which a save replaces (`onLinesSaved`):
-    /// a value kept from before a save, such as by undo, no longer means the same text. Undo should keep each line's
-    /// text instead and set it with `replaceLine(_:with:)`.
-    func setLineEdits(_ edits: LineEdits) {
+    /// Sets every change at once, for tests that need changes `replaceLine(_:with:)` won't make, such as emptying a
+    /// last line without a line break. Changes are relative to the file mapped now, which a save replaces.
+    func setLineEditsForTesting(_ edits: LineEdits) {
         lineEdits = edits
         lineEditsDidChange()
     }

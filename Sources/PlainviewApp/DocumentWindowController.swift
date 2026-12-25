@@ -737,7 +737,7 @@ public final class DocumentWindowController: NSWindowController {
         case #selector(expandRecord(_:)):
             guard list.expander != nil, let line = list.selectedLine, list.expandedRecord(ofLine: line) == nil,
                   let text = lineText(line, in: list) else { return false }
-            return !text.allSatisfy(\.isWhitespace)
+            return !LineChecker.isBlank(text)
         case #selector(collapseRecord(_:)): return list.selectedLine.flatMap(list.expandedRecord(ofLine:)) != nil
         case #selector(goToLine(_:)): return window?.attachedSheet == nil
         default: return true
