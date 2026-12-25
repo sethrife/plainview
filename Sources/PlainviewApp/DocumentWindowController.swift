@@ -37,6 +37,8 @@ public final class DocumentWindowController: NSWindowController {
     /// The mapped file, by id, that couldn't be decoded to leave the record list, so leaving isn't tried again
     /// until the file changes (a save or a reload maps another).
     private var undecodableFile: UUID?
+    /// The type choice the record list was made with, put back when leaving the list fails (see `leaveList()`).
+    private var listType: String?
     /// Whether the window has closed. A save that ends afterwards, or a change of type, then changes nothing.
     private var isClosed = false
 
@@ -280,6 +282,7 @@ public final class DocumentWindowController: NSWindowController {
             source.textSource = nil
             source.textPrefixSource = nil
             source.onLinesSaved = { [weak self] in self?.linesSaved() }
+            listType = source.chosenTypeID
         } else {
             source.onLinesSaved = nil
             source.textSource = { [unowned textView, weak self] in self?.recordEditor?.savedText ?? textView.string }
@@ -373,6 +376,9 @@ public final class DocumentWindowController: NSWindowController {
         // A large file switches between the record list and the simplified view when its type changes.
         if wantsToLeaveList {
             leaveList()
+        } else if isStuckInList {
+            // The file was found not to decode: the list stays, and so does its type, without saying so again.
+            source.restoreType(listType)
         } else if wantsList() {
             enterList()
         } else if wantsList(ignoringEdits: true) {
@@ -401,10 +407,16 @@ public final class DocumentWindowController: NSWindowController {
 
     static let typeDidChange = Notification.Name("PlainviewTypeDidChange")
 
+    /// Whether the record list's type has no records but its file was found not to decode, so the list stays.
+    private var isStuckInList: Bool {
+        currentKind == .list && source.bundle?.recordExpander == nil && source.lines?.file.id == undecodableFile
+    }
+
     /// Takes the document out of line mode for a type without records, decoding the file into the simplified view.
     /// Unsaved changes are saved first, then the type is applied again; a save that doesn't work leaves the list
     /// waiting, until a later save works (see `stateChanged()`). A file that isn't text Plainview can decode stays a
-    /// list too, which a notice says once: leaving isn't tried again until another file is mapped.
+    /// list too, with the type it was made with put back, so the type menu and reading the file agree with it; a notice
+    /// says so once: leaving isn't tried again until another file is mapped.
     private func leaveList() {
         if source.hasUnautosavedChanges {
             guard !isSavingToLeaveList else { return }
@@ -420,6 +432,7 @@ public final class DocumentWindowController: NSWindowController {
             try source.leaveLineMode()
         } catch {
             undecodableFile = source.lines?.file.id
+            source.restoreType(listType)
             source.show(notice: error.localizedDescription)
             return
         }

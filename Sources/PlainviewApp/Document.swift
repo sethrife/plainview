@@ -140,6 +140,17 @@ public final class Document: NSDocument {
         onTypeChange?()
     }
 
+    /// The type chosen, or nil when it follows the file extension.
+    var chosenTypeID: String? { chosenType }
+
+    /// Puts back an earlier choice of type without applying it, such as the record list's own type after the window
+    /// couldn't leave the list. Drafts remember it.
+    func restoreType(_ id: String?) {
+        guard id != chosenType else { return }
+        chosenType = id
+        if isPlainviewDraft, let fileURL { try? drafts.setType(id, of: fileURL) }
+    }
+
     /// AppKit sets this from a background queue while saving to a new place, so the change is handled on the main thread.
     public nonisolated override var fileURL: URL? {
         didSet {

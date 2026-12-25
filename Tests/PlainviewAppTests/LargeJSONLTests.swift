@@ -254,13 +254,28 @@ extension AppTests {
             #expect(window.surface === list)
             #expect(document.isLineMode)
             #expect(notices == 1)
+            // The list's type comes back, so the type menu and reading the file agree with the list.
+            #expect(window.status.typeID == "jsonl")
+            #expect(document.bundle?.info.id == "jsonl")
             document.dismissNotice()
             // Nothing tries again until the file changes, such as when the settings change.
             document.chooseType(Document.plainTextID)
+            #expect(window.status.typeID == "jsonl")
             settings.fontSize += 1
             try await Task.sleep(for: .milliseconds(100))
             #expect(notices == 1)
             #expect(window.surface === list)
+        }
+
+        @Test func aRevertAfterAFailedLeaveStillMapsTheFile() async throws {
+            let (document, window) = try open(Self.contents(clean: true) + "[\"\u{0}\"]\n", name: "undecodable.jsonl")
+            #expect(window.surface is RecordListView)
+            document.chooseType(Document.plainTextID)
+            #expect(document.isLineMode)
+            try document.revert(toContentsOf: try #require(document.fileURL), ofType: "public.data")
+            #expect(document.isLineMode)
+            #expect(window.surface is RecordListView)
+            #expect(window.status.typeID == "jsonl")
         }
 
         @Test func tryingAgainAfterTheSaveToLeaveTheListFailedLeavesIt() async throws {
