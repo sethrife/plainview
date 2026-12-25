@@ -92,8 +92,21 @@ public final class Document: NSDocument {
     }
 
     private var draftName: String? {
-        isPlainviewDraft ? DraftStore.name(for: textPrefixSource?(4096) ?? String(text.prefix(4096))) : nil
+        isPlainviewDraft ? DraftStore.name(for: linesPrefix ?? textPrefixSource?(4096) ?? String(text.prefix(4096))) : nil
     }
+
+    /// In line mode, about the first 4,096 bytes of the lines, with their changes.
+    private var linesPrefix: String? {
+        guard let lines else { return nil }
+        let file = lines.file
+        let prefix = String(decoding: file.data[file.bodyStart..<min(file.data.count, file.bodyStart + 4096)], as: UTF8.self)
+        guard !lineEdits.isEmpty else { return prefix }
+        return prefix.split(separator: "\n", omittingEmptySubsequences: false).enumerated()
+            .map { lineEdits.replaced[$0.offset] ?? String($0.element) }.joined(separator: "\n")
+    }
+
+    /// Whether the document has no text. Never in line mode, which is only for large files.
+    var isEmpty: Bool { !isLineMode && text.isEmpty }
 
     /// The text as last read from disk.
     var reloadedText: String { loadedText }
@@ -613,7 +626,7 @@ public final class Document: NSDocument {
         let waiting = savesAfterScan
         savesAfterScan = []
         for completion in waiting { completion?() }
-        let emptyDraft = isPlainviewDraft && text.isEmpty ? fileURL : nil
+        let emptyDraft = isPlainviewDraft && isEmpty ? fileURL : nil
         super.close()
         if let emptyDraft { try? FileManager.default.removeItem(at: emptyDraft) }
     }

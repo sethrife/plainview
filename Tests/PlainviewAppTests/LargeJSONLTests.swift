@@ -273,6 +273,24 @@ extension AppTests {
             #expect(list.selectedLine == 7)
         }
 
+        @Test func aLargeDraftOfJSONLBecomesAList() async throws {
+            let document = try testController.openDraft(text: Self.contents(clean: true), type: "jsonl", display: false)
+            documents.append(document)
+            let url = try #require(document.fileURL)
+            document.makeWindowControllers()
+            let window = try #require(document.windowControllers.first as? DocumentWindowController)
+            #expect(document.isLineMode)
+            #expect(document.text.isEmpty)
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { list.lines.isComplete })
+            #expect(list.lines.count == Self.recordCount)
+            #expect(window.status.typeID == "jsonl")
+            #expect(document.displayName == DraftStore.name(for: Self.record(0)))
+            // Its text isn't in `text`, but the draft isn't empty: closing keeps it.
+            document.close()
+            #expect(FileManager.default.fileExists(atPath: url.path))
+        }
+
         // MARK: Go to Line
 
         @Test func goToLineSelectsTheRow() async throws {
