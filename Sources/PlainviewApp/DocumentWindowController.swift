@@ -454,7 +454,7 @@ public final class DocumentWindowController: NSWindowController {
     /// After a save in line mode: the list shows the new file and the changes left. The new file may have one line
     /// fewer, whose problems go.
     private func linesSaved() {
-        guard let list = surface as? RecordListView, let lines = source.lines else { return }
+        guard !isClosed, let list = surface as? RecordListView, let lines = source.lines else { return }
         list.replaceLines(lines, edits: source.lineEdits)
         let removed = lineProblems.count { $0.line >= lines.count }
         guard removed > 0 else { return }

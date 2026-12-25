@@ -284,6 +284,22 @@ import PlainviewKit
         #expect(list.selectedLine == nil || list.selectedLine! < 2)
     }
 
+    @Test func newLinesAfterClosingChangeNothing() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        let file = list.lines.file.id
+        list.close()
+        var lines = LineList(file: try LineFile(data: Data("[1]\n".utf8)))
+        lines.scanAll()
+        var reported = false
+        list.onScanned = { _ in reported = true }
+        list.replaceLines(lines, edits: LineEdits())
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(list.lines.file.id == file)
+        #expect(list.numberOfRows(in: list.tableView) == 4)
+        #expect(!reported)
+    }
+
     @Test func newLinesDuringTheScanEndIt() async throws {
         // Too large to scan at once: the save's complete list arrives first.
         let count = 1_100_000

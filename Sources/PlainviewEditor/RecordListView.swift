@@ -20,6 +20,8 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     private var scanTask: Task<Void, Never>?
     /// Whether `onScanned` has been called, for this list or lines that replaced it.
     private var hasReportedScan = false
+    /// Whether `close()` was called, after which nothing changes.
+    private var isClosed = false
 
     /// Changes to `lines` not yet saved. Rows, copying and Find read changed lines from here.
     public var edits = LineEdits() {
@@ -118,6 +120,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
 
     /// Stops scanning and searching, such as when the window replaces this surface. Nothing changes after this.
     public func close() {
+        isClosed = true
         scanTask?.cancel()
         cancelSearch()
         pendingLine = nil
@@ -167,8 +170,9 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     /// Swaps in new lines, such as the file a save wrote, with the changes left after it. Lines keep their numbers,
     /// though the new file may have one line fewer (a last line without a line break that was emptied), so the
     /// selection, the scroll position, the highlight and the problems stay. A scan still running stops; the new lines
-    /// are reported with `onScanned` if the old ones never were.
+    /// are reported with `onScanned` if the old ones never were. Does nothing once the list is closed.
     public func replaceLines(_ lines: LineList, edits: LineEdits) {
+        guard !isClosed else { return }
         scanTask?.cancel()
         scanTask = nil
         let count = lines.count
@@ -276,6 +280,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
 
     /// Searches, then selects a match unless `movesSelection` is false, which only updates the matches and the count.
     private func find(_ query: String, movesSelection: Bool) async {
+        guard !isClosed else { return }
         searchTask?.cancel()
         guard !query.isEmpty else {
             searchTask = nil
@@ -314,7 +319,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
 
     /// After lines changed: while Find shows a query, finds it again, leaving the selection.
     private func searchAgain() {
-        guard scrollView.isFindBarVisible, !findBar.field.stringValue.isEmpty else { return }
+        guard !isClosed, scrollView.isFindBarVisible, !findBar.field.stringValue.isEmpty else { return }
         let query = findBar.field.stringValue
         cancelSearch()
         pendingSearch = Task { [weak self] in await self?.find(query, movesSelection: false) }

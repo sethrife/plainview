@@ -311,6 +311,20 @@ extension AppTests {
             #expect(list.selectedLine == 7)
         }
 
+        @Test func aSaveThatEndsAfterClosingLeavesTheListAsItWas() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { list.lines.isComplete })
+            let file = list.lines.file.id
+            document.replaceLine(7, with: "{\"id\":7}")
+            var saved = false
+            document.saveNow { saved = true }
+            window.close()
+            #expect(await waitUntil { saved })
+            #expect(document.lines?.file.id != file)
+            #expect(list.lines.file.id == file)
+        }
+
         @Test func aLargeDraftOfJSONLBecomesAList() async throws {
             let document = try testController.openDraft(text: Self.contents(clean: true), type: "jsonl", display: false)
             documents.append(document)
