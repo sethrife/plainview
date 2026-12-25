@@ -21,21 +21,24 @@ public struct LineEdits: Sendable, Equatable {
     }
 
     /// Replaces a line. Text equal to the line's `original` (its text in the file) removes the change.
-    /// The text can't hold a line feed, nor end in a carriage return, which would join the line ending written
-    /// after it; text equal to `original` may, as writing a line's own text back gives the same bytes.
-    public mutating func replace(line: Int, with text: String, original: String) {
+    /// The text can't hold a line feed. It can't end in a carriage return either, which before an LF ending would join
+    /// it, unless `mayEndInCR`, for a line whose ending is CRLF or that has none (`LineList.keepsCarriageReturn(ofLine:)`),
+    /// such as undo putting back `x\r` from `x\r\r\n`. Text equal to `original` may, as writing a line's own text back
+    /// gives the same bytes.
+    public mutating func replace(line: Int, with text: String, original: String, mayEndInCR: Bool = false) {
         precondition(line >= 0, "Lines start at 0.")
         if text == original {
             replaced[line] = nil
             return
         }
-        Self.checkLine(text, mayEndInCR: false)
+        Self.checkLine(text, mayEndInCR: mayEndInCR)
         replaced[line] = text
     }
 
     /// Records a replacement even when it equals the line's text in the file, such as the saved line of an expanded
     /// record in a save's snapshot, so it wins over the file. The text can't hold a line feed. It may end in a carriage
-    /// return, as an unchanged record's own text can (`x\r` from `x\r\r\n`); before an LF ending it would read back
+    /// return, as an unchanged record's own text can (`x\r` from `x\r\r\n`): that reads back as it is where the line's
+    /// ending is CRLF or there is none, as for a line whose own text ends so, but before an LF ending it would read back
     /// without it.
     public mutating func set(line: Int, to text: String) {
         precondition(line >= 0, "Lines start at 0.")

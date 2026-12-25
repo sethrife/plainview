@@ -118,6 +118,11 @@ extension LineFileTests {
         #expect(rows(try list("a\r\nb\r")) == ["a", "b\r"])
     }
 
+    @Test func aCarriageReturnIsKeptBeforeACRLFEndingOrNone() throws {
+        let lines = try list("a\r\nb\nc\r\r\nd")
+        #expect((0..<4).map(lines.keepsCarriageReturn(ofLine:)) == [true, false, true, true])
+    }
+
     @Test func slicesOfDataWork() throws {
         let data = Data("xxa\nb\n".utf8)[2...]
         #expect(data.startIndex == 2)

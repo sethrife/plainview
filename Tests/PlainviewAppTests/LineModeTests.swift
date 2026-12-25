@@ -563,6 +563,26 @@ extension AppTests {
             #expect(!document.hasUnautosavedChanges)
         }
 
+        @Test func aCarriageReturnAtTheEndOfALineIsKeptOnlyWhereItReadsBack() async throws {
+            // Line 0 ends in CRLF, line 1 in LF, and the last line has no line break.
+            let document = try open("{\"a\":0}\r\n" + Self.contents + "{\"z\":0}")
+            scanned(document)
+            let last = Self.recordCount + 1
+            document.replaceLine(0, with: "{\"a\":1}\r")
+            document.replaceLine(1, with: "{\"b\":1}\r\r")
+            document.replaceLine(last, with: "{\"z\":1}\r")
+            #expect(document.lineEdits.replaced[0] == "{\"a\":1}\r")
+            // Before a bare line feed it would read back as part of a CRLF ending: it goes.
+            #expect(document.lineEdits.replaced[1] == "{\"b\":1}")
+            #expect(document.lineEdits.replaced[last] == "{\"z\":1}\r")
+            await saved(document)
+            let text = try String(contentsOf: document.fileURL!, encoding: .utf8)
+            #expect(text.hasPrefix("{\"a\":1}\r\r\n{\"b\":1}\n"))
+            #expect(text.hasSuffix("\n{\"z\":1}\r"))
+            #expect(document.lines?.text(ofLine: 0) == "{\"a\":1}\r")
+            #expect(document.lines?.text(ofLine: last) == "{\"z\":1}\r")
+        }
+
         @Test func aCancelledSaveIsNotAFailure() {
             #expect(Document.problem(afterSaving: CocoaError(.userCancelled)) == nil)
             #expect(Document.problem(afterSaving: CocoaError(.fileWriteNoPermission)) != nil)

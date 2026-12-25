@@ -186,6 +186,14 @@ public struct LineList: Sendable {
         return start..<end
     }
 
+    /// Whether text ending in a carriage return, written in place of a row, reads back as it is: the row's line
+    /// ending is CRLF, or it has none, being the last row. Before a bare LF the carriage return would join the ending.
+    public func keepsCarriageReturn(ofLine line: Int) -> Bool {
+        let end = line + 1 < starts.count ? Int(starts[line + 1]) : file.data.count
+        let ending = end - byteRange(ofLine: line).upperBound
+        return ending == 0 || ending == 2
+    }
+
     /// The text of a row, as in `byteRange(ofLine:)`. Invalid UTF-8 becomes U+FFFD.
     public func text(ofLine line: Int) -> String {
         String(decoding: file.data[byteRange(ofLine: line)], as: UTF8.self)

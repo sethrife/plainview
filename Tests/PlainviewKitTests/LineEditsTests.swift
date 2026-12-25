@@ -100,6 +100,13 @@ struct LineEditsTests {
         #expect(edits.replaced == [0: "x\r"])
     }
 
+    @Test func aReplacementMayEndInACarriageReturnWhereItReadsBack() {
+        // Where the line's ending is CRLF or there is none, as `LineList.keepsCarriageReturn(ofLine:)` says.
+        var edits = LineEdits()
+        edits.replace(line: 0, with: "y\r", original: "x", mayEndInCR: true)
+        #expect(edits.replaced == [0: "y\r"])
+    }
+
     @Test func changedLinesAreSorted() {
         var edits = LineEdits()
         for line in [9, 2, 5] { edits.replace(line: line, with: "\(line)", original: "") }

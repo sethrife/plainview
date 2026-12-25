@@ -266,16 +266,29 @@ public final class Document: NSDocument {
     /// Replaces a line in line mode, as collapsing a changed record does. Going back to the file's text undoes the change.
     /// "" for a last line without a line break is ignored: saved, it would leave no line at all, the file one line
     /// shorter, and the list a row short, so typing on that line later would be lost.
+    ///
+    /// Text may end in a carriage return, such as undo putting back a line's text from a file where it ended in
+    /// `\r\r\n`. It is kept where the line's ending in the file mapped now is CRLF or there is none, which the writer
+    /// copies after it, and dropped before a bare LF, which it would turn into a CRLF ending.
     func replaceLine(_ line: Int, with text: String) {
-        guard var lines else { return }
-        if line >= lines.count {
-            // The window only changes lines it has shown; scan this far if its scan hasn't come back yet.
+        guard let lines = scannedLines(through: line), line < lines.count,
+              !(text.isEmpty && Self.isLastLineWithoutBreak(line, in: lines)) else { return }
+        var text = text
+        let keepsCR = lines.keepsCarriageReturn(ofLine: line)
+        if !keepsCR { while text.utf8.last == 0x0D { text.removeLast() } }
+        lineEdits.replace(line: line, with: text, original: lines.text(ofLine: line), mayEndInCR: keepsCR)
+        lineEditsDidChange()
+    }
+
+    /// `lines`, scanned this far on this thread if the window's scan hasn't come back yet: the window only changes
+    /// lines it has shown.
+    private func scannedLines(through line: Int) -> LineList? {
+        guard var lines else { return nil }
+        if line >= lines.count, !lines.isComplete {
             while line >= lines.count, lines.scan(next: LineFile.chunkSize) {}
             self.lines = lines
         }
-        guard line < lines.count, !(text.isEmpty && Self.isLastLineWithoutBreak(line, in: lines)) else { return }
-        lineEdits.replace(line: line, with: text, original: lines.text(ofLine: line))
-        lineEditsDidChange()
+        return lines
     }
 
     /// Sets every change at once. Changes are relative to the file mapped now, which a save replaces (`onLinesSaved`):

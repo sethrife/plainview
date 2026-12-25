@@ -1030,6 +1030,33 @@ extension AppTests {
             #expect(list.expandedRecord(ofLine: 0) != nil)   // the window hasn't closed yet
         }
 
+        @Test func undoingACollapseAfterASaveKeepsACarriageReturnAtTheEndOfALine() async throws {
+            // Line 0 ends in "\r\r\n": its text is `{"id":-1}\r`. The last line ends in "\r" with no line feed.
+            let last = Self.recordCount + 1
+            let (document, window) = try open("{\"id\":-1}\r\r\n" + Self.contents(clean: true) + "{\"id\":-2}\r")
+            let list = try await list(window)
+            for line in [0, last] {
+                window.expandRecord(line: line)
+                endEvent()
+                list.expandedRecord(ofLine: line)!.text = "{\n  \"id\": \(line)\n}"
+            }
+            window.collapseAll(nil)
+            endEvent()
+            await saved(document)
+            let written = try Data(contentsOf: try #require(document.fileURL))
+            #expect(written.starts(with: Data("{\"id\":0}\r\n".utf8)))   // its CRLF ending kept
+            document.undoManager?.undo()   // Collapse All Records
+            endEvent()
+            #expect(document.lineEdits.replaced[0] == "{\"id\":-1}\r")
+            #expect(document.lineEdits.replaced[last] == "{\"id\":-2}\r")
+            #expect(list.expandedLines == [0, last])
+            #expect(list.expandedRecord(ofLine: 0)?.original == "{\"id\":-1}\r")
+            document.undoManager?.redo()
+            endEvent()
+            #expect(list.expandedLines.isEmpty)
+            #expect(document.lineEdits.isEmpty)
+        }
+
         @Test func aDraftsTitleFollowsItsFirstLine() async throws {
             let document = try testController.openDraft(text: Self.contents(clean: true), type: "jsonl", display: false)
             documents.append(document)
