@@ -151,12 +151,13 @@ final class LineFileWriterTests {
                 let url = folder.appending(path: "random.jsonl")
                 let output = try LineFileWriter.write(list, edits: edits, to: url)
                 let written = Array(try Data(contentsOf: url))
-                let expected = referenceWrite(bytes, edits.replaced)
-                #expect(written == expected, "seed \(seed): \(bytes) with \(edits.replaced)")
-                #expect(output.size == expected.count, "seed \(seed): \(bytes) with \(edits.replaced)")
+                let replaced = Dictionary(uniqueKeysWithValues: edits.changedLines.map { ($0, edits.replacement(ofLine: $0)!) })
+                let expected = referenceWrite(bytes, replaced)
+                #expect(written == expected, "seed \(seed): \(bytes) with \(replaced)")
+                #expect(output.size == expected.count, "seed \(seed): \(bytes) with \(replaced)")
                 var scanned = LineList(file: try LineFile(data: Data(expected)))
                 scanned.scanAll()
-                #expect(Array(output.starts) == Array(scanned.starts), "seed \(seed): \(bytes) with \(edits.replaced)")
+                #expect(Array(output.starts) == Array(scanned.starts), "seed \(seed): \(bytes) with \(replaced)")
             }
         }
     }

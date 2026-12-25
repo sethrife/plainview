@@ -32,7 +32,7 @@ public enum LineSearch {
                 if line == nextChangedLine {
                     nextChanged += 1
                     nextChangedLine = nextChanged < changed.count ? changed[nextChanged] : Int.max
-                    let text = edits.replaced[line]!
+                    let text = edits.replacement(ofLine: line)!
                     guard let match = text.range(of: query, options: .caseInsensitive) else { continue }
                     found.append(LineMatch(line: line, range: NSRange(match, in: text)))
                     if found.count >= limit { break }

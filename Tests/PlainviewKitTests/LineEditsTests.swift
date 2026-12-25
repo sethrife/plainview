@@ -9,6 +9,130 @@ struct LineEditsTests {
         return lines
     }
 
+    func texts(_ edits: LineEdits, _ file: LineList) -> [String] {
+        (0..<edits.count(in: file)).map { edits.text(ofLine: $0, in: file) }
+    }
+
+    @Test func deletingLinesMovesTheRestUp() throws {
+        let file = try lines("a\nb\nc\nd\n")
+        var edits = LineEdits()
+        edits.delete(1..<3)
+        #expect(texts(edits, file) == ["a", "d"])
+        #expect(edits.baseLine(ofLine: 1) == 3)
+        #expect(edits.line(ofBaseLine: 3) == 1)
+        #expect(edits.line(ofBaseLine: 1) == nil)
+        #expect(edits.changedLines.isEmpty)
+        #expect(!edits.isEmpty)
+    }
+
+    @Test func addedLinesAreNewText() throws {
+        let file = try lines("a\nb\n")
+        var edits = LineEdits()
+        edits.insert(["x", "y"], at: 1)
+        #expect(texts(edits, file) == ["a", "x", "y", "b"])
+        #expect(edits.changedLines == [1, 2])
+        #expect(edits.baseLine(ofLine: 3) == 1)
+        #expect(edits.origin(ofLine: 1) == nil)
+        edits.insert(["z"], at: edits.count(in: file))
+        #expect(texts(edits, file) == ["a", "x", "y", "b", "z"])
+    }
+
+    @Test func deletingWhatWasAddedLeavesNoChange() throws {
+        let file = try lines("a\nb\n")
+        var edits = LineEdits()
+        edits.insert(["x"], at: 1)
+        edits.delete(1..<2)
+        #expect(edits.isEmpty)
+        #expect(texts(edits, file) == ["a", "b"])
+    }
+
+    @Test func aReplacedLineAfterADeleteGoesBackToItsOwnText() throws {
+        let file = try lines("a\nb\nc\n")
+        var edits = LineEdits()
+        edits.delete(0..<1)
+        edits.replace(line: 0, with: "B", original: "b")
+        #expect(texts(edits, file) == ["B", "c"])
+        #expect(edits.origin(ofLine: 0) == 1)
+        #expect(edits.original(ofLine: 0, in: file) == "b")
+        edits.replace(line: 0, with: "b", original: "b")
+        #expect(edits.changedLines.isEmpty)
+        #expect(texts(edits, file) == ["b", "c"])
+    }
+
+    @Test func linesBeyondTheScanFollowTheChanges() throws {
+        var file = LineList(file: try LineFile(data: Data("a\nb\nc\nd\n".utf8)))
+        file.scan(next: 4)   // "a\nb\n"
+        var edits = LineEdits()
+        edits.replace(line: 1, with: "B", original: "b")
+        #expect(edits.count(in: file) == 2)
+        file.scanAll()
+        #expect(texts(edits, file) == ["a", "B", "c", "d"])
+    }
+
+    @Test func anAbsoluteValueReadsTheSameAfterTheFileIsReplaced() throws {
+        let old = try lines("a\nb\nc\n")
+        var edits = LineEdits()
+        edits.delete(0..<1)
+        edits.replace(line: 1, with: "C", original: "c")
+        let kept = edits.absolute(in: old)
+        let new = try lines("b\nC\n")
+        #expect(texts(kept.relative(to: new), new) == ["b", "C"])
+        // Back on the same file it reads the same, line 0 from the file again.
+        let back = kept.relative(to: old)
+        #expect(texts(back, old) == ["b", "C"])
+        #expect(back.baseLine(ofLine: 0) == 1 && back.changedLines == [1])
+        // With no change, it is no change again.
+        #expect(LineEdits().absolute(in: old).relative(to: old).isEmpty)
+    }
+
+    @Test func allLinesCanComeFromAnotherFile() throws {
+        let file = try lines("a\nb\n")
+        let other = try lines("x\ny\nz\n")
+        let edits = LineEdits.lines(of: other, replacing: file)
+        #expect(texts(edits, file) == ["x", "y", "z"])
+        #expect(edits.changedLines.isEmpty)
+        #expect(edits.place(ofLine: 2, in: file)?.line == 2)
+    }
+
+    @Test func changesLeftAfterASaveLineUpWithTheNewFile() throws {
+        let old = try lines("a\nb\nc\nd\n")
+        var written = LineEdits()
+        written.delete(0..<1)
+        written.replace(line: 0, with: "B", original: "b")
+        // Changed during the save: another line, and one the save wrote, back.
+        var now = written
+        now.replace(line: 2, with: "D", original: "d")
+        now.replace(line: 0, with: "b", original: "b")
+        let new = try lines("B\nc\nd\n")
+        let left = now.left(afterWriting: written, over: old, to: new)
+        #expect(texts(left, new) == ["b", "c", "D"])
+        #expect(left.changedLines == [0, 2])
+        // Nothing changed during the save leaves nothing.
+        #expect(written.left(afterWriting: written, over: old, to: new).isEmpty)
+    }
+
+    @Test func linesUnchangedDuringASaveAreAsItWroteThem() throws {
+        // The save wrote an expanded record's line over line 1, which the document's changes hold as "x" or as the file.
+        let old = try lines("a\nb\n")
+        let new = try lines("a\nrecord\n")
+        var written = LineEdits()
+        written.replace(line: 1, with: "x", original: "b")
+        #expect(written.left(afterWriting: written, over: old, to: new).isEmpty)
+        #expect(LineEdits().left(afterWriting: LineEdits(), over: old, to: new).isEmpty)
+    }
+
+    @Test func segmentsCoverTheDocumentInOrder() throws {
+        let file = try lines("a\nb\nc\n")
+        var edits = LineEdits()
+        edits.replace(line: 1, with: "B", original: "b")
+        let segments = edits.segments(in: file)
+        #expect(segments.count == 3)
+        guard case .lines(_, let first) = segments[0], case .text("B", origin: 1?) = segments[1],
+              case .lines(_, let last) = segments[2] else { Issue.record("Wrong segments"); return }
+        #expect(first == 0..<1 && last == 2..<3)
+        #expect(edits.segments(in: file, for: 1..<3).count == 2)
+    }
+
     @Test func rowsReadThroughEdits() throws {
         let file = try lines("a\nb\nc\n")
         var edits = LineEdits()
@@ -37,56 +161,13 @@ struct LineEditsTests {
         #expect(edits.isEmpty)
     }
 
-    @Test func savedChangesAreRemovedAndLaterOnesKept() throws {
-        var saved = LineEdits()
-        saved.replace(line: 0, with: "x", original: "a")
-        saved.replace(line: 5, with: "y", original: "b")
-        var now = saved
-        now.replace(line: 5, with: "z", original: "b")   // changed again during the save
-        now.replace(line: 9, with: "w", original: "c")   // new during the save
-        let left = now.removing(saved, writtenFrom: try lines("a\n"))
-        #expect(left.changedLines == [5, 9])
-        #expect(left.replaced[5] == "z")
-    }
-
-    @Test func aLineChangedBackDuringASaveDiffersFromTheNewFile() throws {
-        let old = try lines("a\nb\n")
-        var saved = LineEdits()
-        saved.replace(line: 0, with: "x", original: "a")
-        var now = saved
-        now.replace(line: 0, with: "a", original: "a")   // back to the old file's text while "x" was written
-        #expect(now.isEmpty)
-        let left = now.removing(saved, writtenFrom: old)
-        #expect(left.replaced == [0: "a"])
-    }
-
-    @Test func savedLinesStillTheSameAreRemoved() throws {
-        let old = try lines("a\nb\nc\n")
-        var saved = LineEdits()
-        saved.replace(line: 0, with: "x", original: "a")
-        saved.replace(line: 1, with: "y", original: "b")
-        var now = saved
-        now.replace(line: 1, with: "z", original: "b")   // changed again: kept
-        now.replace(line: 2, with: "w", original: "c")   // not in the save: kept
-        let left = now.removing(saved, writtenFrom: old)
-        #expect(left.replaced == [1: "z", 2: "w"])
-    }
-
-    @Test func aSetLineEqualToTheOldFileLeavesNoChange() throws {
-        // The snapshot set line 0 to its own text; the new file holds the same text.
-        var saved = LineEdits()
-        saved.set(line: 0, to: "a")
-        let left = LineEdits().removing(saved, writtenFrom: try lines("a\n"))
-        #expect(left.isEmpty)
-    }
-
     @Test func setRecordsTextEqualToTheFile() {
         var edits = LineEdits()
         edits.set(line: 3, to: "same")
         #expect(edits.isChanged(3))
-        #expect(edits.replaced == [3: "same"])
+        #expect(edits.changedLines == [3] && edits.replacement(ofLine: 3) == "same")
         edits.set(line: 3, to: "other")
-        #expect(edits.replaced == [3: "other"])
+        #expect(edits.changedLines == [3] && edits.replacement(ofLine: 3) == "other")
     }
 
     @Test func aLinesOwnTextMayEndInACarriageReturn() {
@@ -97,14 +178,14 @@ struct LineEditsTests {
         #expect(edits.isEmpty)
         // The save snapshot sets an unchanged expanded record to its own text, which may end the same way.
         edits.set(line: 0, to: "x\r")
-        #expect(edits.replaced == [0: "x\r"])
+        #expect(edits.changedLines == [0] && edits.replacement(ofLine: 0) == "x\r")
     }
 
     @Test func aReplacementMayEndInACarriageReturnWhereItReadsBack() {
         // Where the line's ending is CRLF or there is none, as `LineList.keepsCarriageReturn(ofLine:)` says.
         var edits = LineEdits()
         edits.replace(line: 0, with: "y\r", original: "x", mayEndInCR: true)
-        #expect(edits.replaced == [0: "y\r"])
+        #expect(edits.changedLines == [0] && edits.replacement(ofLine: 0) == "y\r")
     }
 
     @Test func changedLinesAreSorted() {

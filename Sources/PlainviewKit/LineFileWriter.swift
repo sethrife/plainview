@@ -76,7 +76,7 @@ public enum LineFileWriter {
             starts.append(UInt32(written))
             let text = lines.byteRange(ofLine: line)
             let end = line + 1 < lines.starts.count ? Int(lines.starts[line + 1]) : data.count
-            try put(Data(edits.replaced[line]!.utf8))
+            try put(Data(edits.replacement(ofLine: line)!.utf8))
             if end > text.upperBound { try put(data[text.upperBound..<end]) }   // its line ending
             next = line + 1
         }

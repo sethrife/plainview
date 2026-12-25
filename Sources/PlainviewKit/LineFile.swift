@@ -193,3 +193,26 @@ public struct LineList: Sendable {
         String(decoding: file.data[byteRange(ofLine: line)], as: UTF8.self)
     }
 }
+
+extension LineList: Equatable {
+    /// The same mapped file, scanned as far.
+    public static func == (a: LineList, b: LineList) -> Bool {
+        a.file.id == b.file.id && a.starts.count == b.starts.count && a.scanned == b.scanned
+    }
+}
+
+extension LineList {
+    /// The bytes that end a row: `\n`, `\r\n`, or none for a last row without a break.
+    public func ending(ofLine line: Int) -> Data {
+        let end = line + 1 < starts.count ? Int(starts[line + 1]) : file.data.count
+        return file.data[byteRange(ofLine: line).upperBound..<end]
+    }
+
+    /// The line ending new lines get: `\r\n` when the first row ends so, otherwise `\n`.
+    public var defaultEnding: Data {
+        count > 0 && ending(ofLine: 0).count == 2 ? Data("\r\n".utf8) : Data("\n".utf8)
+    }
+
+    /// Whether the file ends with a line break, for a complete list.
+    public var endsWithBreak: Bool { starts.count > 1 && Int(starts[starts.count - 1]) == file.data.count }
+}

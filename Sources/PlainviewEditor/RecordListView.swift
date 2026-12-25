@@ -57,7 +57,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     public var edits = LineEdits() {
         didSet {
             guard edits != oldValue else { return }
-            for line in Set(oldValue.changedLines).union(edits.changedLines) where oldValue.replaced[line] != edits.replaced[line] {
+            for line in Set(oldValue.changedLines).union(edits.changedLines) where oldValue.replacement(ofLine: line) != edits.replacement(ofLine: line) {
                 cache.removeObject(forKey: line as NSNumber)
             }
             guard !isHoldingUpdates else { return }
@@ -517,7 +517,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
 
     private func rowText(_ row: Int) -> ShownRow {
         if let cached = cache.object(forKey: row as NSNumber) { return cached }
-        if let changed = edits.replaced[row] {
+        if let changed = edits.replacement(ofLine: row) {
             let made = ShownRow(text: RowText.attributed(changed, grammar: grammar, font: font),
                                 length: min(changed.utf16.count, RowText.maxLength))
             cache.setObject(made, forKey: row as NSNumber, cost: made.text.length)
@@ -611,7 +611,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
                 // Checked on every row, so a huge selection, such as Select All, is refused without measuring it all.
                 size += run.lines.count - 1
                 for line in run.lines {
-                    size += (saved[line] ?? edits.replaced[line])?.utf8.count ?? lines.byteRange(ofLine: line).count
+                    size += (saved[line] ?? edits.replacement(ofLine: line))?.utf8.count ?? lines.byteRange(ofLine: line).count
                     if size > limit { return nil }
                 }
             } else {

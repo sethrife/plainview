@@ -136,11 +136,16 @@ public final class Document: NSDocument {
     /// In line mode, about the first 4,096 bytes of the lines, with their changes.
     private var linesPrefix: String? {
         guard let lines else { return nil }
-        let file = lines.file
-        let prefix = String(decoding: file.data[file.bodyStart..<min(file.data.count, file.bodyStart + 4096)], as: UTF8.self)
-        guard !lineEdits.isEmpty else { return prefix }
-        return prefix.split(separator: "\n", omittingEmptySubsequences: false).enumerated()
-            .map { lineEdits.replaced[$0.offset] ?? String($0.element) }.joined(separator: "\n")
+        // The first lines as the document has them, about 4,096 bytes' worth.
+        var prefix = ""
+        var line = 0
+        let count = lineEdits.count(in: lines)
+        while line < count, prefix.utf8.count < 4096 {
+            if line > 0 { prefix += "\n" }
+            prefix += lineEdits.text(ofLine: line, in: lines)
+            line += 1
+        }
+        return String(prefix.prefix(4096))
     }
 
     /// Whether the document has no text. Never in line mode, which is only for large files.
@@ -331,15 +336,17 @@ public final class Document: NSDocument {
     /// shorter, and the list a row short, so typing on that line later would be lost.
     ///
     /// Text may end in a carriage return, such as undo putting back a line's text from a file where it ended in
-    /// `\r\r\n`. It is kept where the line's ending in the file mapped now is CRLF or there is none, which the writer
-    /// copies after it, and dropped before a bare LF, which it would turn into a CRLF ending.
+    /// `\r\r\n`. It is kept where the ending of the file line the line reads or replaced, in the file mapped now, is
+    /// CRLF or there is none, which the writer copies after it, and dropped before a bare LF, which it would turn into
+    /// a CRLF ending, and for a line that has no file line.
     func replaceLine(_ line: Int, with text: String) {
-        guard let lines = scannedLines(through: line), line < lines.count,
-              !(text.isEmpty && Self.isLastLineWithoutBreak(line, in: lines)) else { return }
+        guard let lines = scannedLines(through: line), line < lineEdits.count(in: lines),
+              !(text.isEmpty && isLastLineWithoutBreak(line, in: lines)) else { return }
         var text = text
-        let keepsCR = lines.keepsCarriageReturn(ofLine: line)
+        let keepsCR = lineEdits.origin(ofLine: line).map { lines.keepsCarriageReturn(ofLine: $0) } ?? false
         if !keepsCR { while text.utf8.last == 0x0D { text.removeLast() } }
-        lineEdits.replace(line: line, with: text, original: lines.text(ofLine: line), mayEndInCR: keepsCR)
+        lineEdits.replace(line: line, with: text, original: lineEdits.original(ofLine: line, in: lines) ?? "",
+                          mayEndInCR: keepsCR)
         lineEditsDidChange()
     }
 
@@ -421,15 +428,16 @@ public final class Document: NSDocument {
     private func savedEdits(for lines: LineList) -> (edits: LineEdits, expanded: [Int: String]) {
         var edits = lineEdits
         let expanded = (expandedLinesSource?() ?? [:]).filter { line, text in
-            line < lines.count && !(text.isEmpty && Self.isLastLineWithoutBreak(line, in: lines))
+            line < lines.count && !(text.isEmpty && isLastLineWithoutBreak(line, in: lines))
         }
         for (line, text) in expanded { edits.set(line: line, to: text) }
         return (edits, expanded)
     }
 
-    /// Whether `line` is the last of a complete list and has no line break after it.
-    private static func isLastLineWithoutBreak(_ line: Int, in lines: LineList) -> Bool {
-        lines.isComplete && line == lines.count - 1 && lines.count == lines.starts.count
+    /// Whether `line` is the document's last line and reads or replaced the file's last line, which has no line break.
+    private func isLastLineWithoutBreak(_ line: Int, in lines: LineList) -> Bool {
+        lines.isComplete && !lines.endsWithBreak && line == lineEdits.count(in: lines) - 1
+            && lineEdits.origin(ofLine: line) == lines.count - 1
     }
 
     /// `lines`, scanned to the end on this thread if the window's scan hasn't finished, such as when AppKit saves
@@ -520,12 +528,9 @@ public final class Document: NSDocument {
             saved = LineList(file: file)
             saved.scanAll()
         }
-        var left = lineEdits.removing(snapshot.lineEdits, writtenFrom: snapshot.lines)
-        // A change to a line's written text changes nothing, such as an expanded record's line, written from the
-        // record, or a record collapsed during the save into the line being written.
-        for (line, text) in snapshot.edits.replaced where left.replaced[line] == text { left.removeChange(line: line) }
-        // Emptying a last line without a line break leaves one line fewer: a change to it can't be kept.
-        for line in left.changedLines where line >= saved.count { left.removeChange(line: line) }
+        // Lines not changed since the snapshot are as the save wrote them, expanded records' lines included; a line
+        // changed back to the old file's text during the save becomes a change again; lines past the end are dropped.
+        let left = lineEdits.left(afterWriting: snapshot.lineEdits, over: snapshot.lines, to: saved)
         lines = saved
         lineEdits = left
         onLinesSaved?(snapshot.expanded.keys.filter { $0 < saved.count }.sorted())

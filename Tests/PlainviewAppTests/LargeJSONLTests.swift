@@ -799,7 +799,7 @@ extension AppTests {
             list.expandedRecord(ofLine: 1)!.text = "{\n  \"id\": 1\n}"
             window.collapseRecord(line: 1)
             endEvent()
-            #expect(document.lineEdits.replaced[1] == "{\"id\":1}")
+            #expect(document.lineEdits.replacement(ofLine: 1) == "{\"id\":1}")
             #expect(list.edits == document.lineEdits)
             #expect(list.expandedRecord(ofLine: 1) == nil)
             #expect(document.undoManager?.undoActionName == "Collapse Record")
@@ -811,7 +811,7 @@ extension AppTests {
             // The restored record still holds a change.
             #expect(document.hasUnautosavedChanges)
             document.undoManager?.redo()
-            #expect(document.lineEdits.replaced[1] == "{\"id\":1}")
+            #expect(document.lineEdits.replacement(ofLine: 1) == "{\"id\":1}")
             #expect(list.expandedRecord(ofLine: 1) == nil)
             #expect(document.undoManager?.undoActionName == "Collapse Record")
         }
@@ -828,7 +828,7 @@ extension AppTests {
             #expect(try savedLine(document, 1) == "{\"id\":1}")
             #expect(document.lineEdits.isEmpty)
             document.undoManager?.undo()   // Collapse Record: the line's text before it, against the new file
-            #expect(document.lineEdits.replaced[1] == Self.record(1))
+            #expect(document.lineEdits.replacement(ofLine: 1) == Self.record(1))
             #expect(list.expandedRecord(ofLine: 1)?.text == "{\n  \"id\": 1\n}")
             document.undoManager?.redo()
             // Collapsed again into what the new file holds: nothing is left to save.
@@ -866,7 +866,7 @@ extension AppTests {
             list.expandedRecord(ofLine: 2)!.text = "{\"id\":2}"
             window.collapseRecord(line: 2)
             endEvent()
-            #expect(document.lineEdits.replaced[2] == "{\"id\":2}")
+            #expect(document.lineEdits.replacement(ofLine: 2) == "{\"id\":2}")
             document.undoManager?.undo()
             #expect(list.expandedRecord(ofLine: 2)?.text == "{\"id\":2}")
             #expect(document.lineEdits.isEmpty)
@@ -1124,8 +1124,8 @@ extension AppTests {
             #expect(written.starts(with: Data("{\"id\":0}\r\n".utf8)))   // its CRLF ending kept
             document.undoManager?.undo()   // Collapse All Records
             endEvent()
-            #expect(document.lineEdits.replaced[0] == "{\"id\":-1}\r")
-            #expect(document.lineEdits.replaced[last] == "{\"id\":-2}\r")
+            #expect(document.lineEdits.replacement(ofLine: 0) == "{\"id\":-1}\r")
+            #expect(document.lineEdits.replacement(ofLine: last) == "{\"id\":-2}\r")
             #expect(list.expandedLines == [0, last])
             #expect(list.expandedRecord(ofLine: 0)?.original == "{\"id\":-1}\r")
             document.undoManager?.redo()
@@ -1144,7 +1144,7 @@ extension AppTests {
             list.expandedRecord(ofLine: 0)!.text = "{\"id\":100}"
             window.collapseRecord(line: 0)
             endEvent()
-            #expect(document.lineEdits.replaced[0] == "{\"id\":100}")
+            #expect(document.lineEdits.replacement(ofLine: 0) == "{\"id\":100}")
             window.expandRecord(line: 10)
             endEvent()
             list.expandedRecord(ofLine: 10)!.text = "{"
@@ -1154,7 +1154,7 @@ extension AppTests {
             document.undoManager?.undo()   // Collapse Record of line 0: ten are open, so it can't come back
             endEvent()
             // The line keeps the record's change, rather than losing it with the record left collapsed.
-            #expect(document.lineEdits.replaced[0] == "{\"id\":100}")
+            #expect(document.lineEdits.replacement(ofLine: 0) == "{\"id\":100}")
             #expect(list.expandedRecord(ofLine: 0) == nil)
             #expect(document.problem == .notice(RecordListView.limitNotice))
             #expect(document.hasUnautosavedChanges)
@@ -1175,12 +1175,12 @@ extension AppTests {
             endEvent()
             document.undoManager?.undo()   // Collapse Record: the line is expanded already
             endEvent()
-            #expect(document.lineEdits.replaced[2] == "{\"id\":2}")
+            #expect(document.lineEdits.replacement(ofLine: 2) == "{\"id\":2}")
             #expect(list.expandedRecord(ofLine: 2)?.original == "{\"id\":2}")
             list.expandedRecord(ofLine: 2)!.text = "{\"id\":2}"
             window.collapseRecord(line: 2)
             endEvent()
-            #expect(document.lineEdits.replaced[2] == "{\"id\":2}")
+            #expect(document.lineEdits.replacement(ofLine: 2) == "{\"id\":2}")
         }
 
         @Test func recordsCollapseAndComeBackBeforeTheScanEnds() async throws {
@@ -1202,7 +1202,7 @@ extension AppTests {
             endEvent()
             let collapsed = list.expandedRecord(ofLine: 3) == nil
             #expect(collapsed)
-            #expect(document.lineEdits.replaced[3] == "{\"id\":3}")
+            #expect(document.lineEdits.replacement(ofLine: 3) == "{\"id\":3}")
             document.undoManager?.undo()
             endEvent()
             let restored = list.expandedRecord(ofLine: 3)?.text

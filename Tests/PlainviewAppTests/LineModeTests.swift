@@ -243,7 +243,7 @@ extension AppTests {
             // The change being written isn't on disk yet: quitting now must still save.
             #expect(editedDuring)
             #expect(try line(document, 1) == "{}")
-            #expect(document.lineEdits.replaced == [1: original])
+            #expect(document.lineEdits.changedLines == [1] && document.lineEdits.replacement(ofLine: 1) == original)
             #expect(document.hasUnautosavedChanges)
             // Another save follows by itself.
             #expect(await waitUntil { !document.hasUnautosavedChanges })
@@ -532,13 +532,13 @@ extension AppTests {
             #expect(!document.hasUnautosavedChanges)
             document.replaceLine(last, with: "{\"x\":1}")
             document.replaceLine(last, with: "")
-            #expect(document.lineEdits.replaced[last] == "{\"x\":1}")
+            #expect(document.lineEdits.replacement(ofLine: last) == "{\"x\":1}")
             await saved(document)
             #expect(document.lines?.count == Self.recordCount)
             #expect(document.lines?.text(ofLine: last) == "{\"x\":1}")
             // Any other line may be emptied.
             document.replaceLine(last - 1, with: "")
-            #expect(document.lineEdits.replaced[last - 1] == "")
+            #expect(document.lineEdits.replacement(ofLine: last - 1) == "")
         }
 
         @Test func emptyingALastLineWithoutABreakLeavesOneLineFewer() async throws {
@@ -589,10 +589,10 @@ extension AppTests {
             document.replaceLine(0, with: "{\"a\":1}\r")
             document.replaceLine(1, with: "{\"b\":1}\r\r")
             document.replaceLine(last, with: "{\"z\":1}\r")
-            #expect(document.lineEdits.replaced[0] == "{\"a\":1}\r")
+            #expect(document.lineEdits.replacement(ofLine: 0) == "{\"a\":1}\r")
             // Before a bare line feed it would read back as part of a CRLF ending: it goes.
-            #expect(document.lineEdits.replaced[1] == "{\"b\":1}")
-            #expect(document.lineEdits.replaced[last] == "{\"z\":1}\r")
+            #expect(document.lineEdits.replacement(ofLine: 1) == "{\"b\":1}")
+            #expect(document.lineEdits.replacement(ofLine: last) == "{\"z\":1}\r")
             await saved(document)
             let text = try String(contentsOf: document.fileURL!, encoding: .utf8)
             #expect(text.hasPrefix("{\"a\":1}\r\r\n{\"b\":1}\n"))
