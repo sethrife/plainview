@@ -1095,4 +1095,270 @@ import Synchronization
         #expect(list.tableView.rowHeight > before)
         #expect(try row(list, 0).content.attributedStringValue.attribute(.font, at: 0, effectiveRange: nil) as? NSFont == font)
     }
+
+    // MARK: Deleted and added lines
+
+    /// A scanned list with the JSON expander, in a window.
+    func scannedList(_ text: String) async throws -> RecordListView {
+        let list = try makeList(text)
+        list.expander = JSONLLanguage().recordExpander
+        list.options = { FormatOptions(tabWidth: 2) }
+        _ = inWindow(list)
+        #expect(await scanned(list))
+        return list
+    }
+
+    /// A complete list of `text`, another file.
+    func otherList(_ text: String) throws -> LineList {
+        var lines = LineList(file: try LineFile(data: Data(text.utf8)))
+        lines.scanAll()
+        return lines
+    }
+
+    @Test func rowsFollowDeletedAndAddedLines() async throws {
+        let list = try await scannedList("{\"a\":0}\n{\"a\":1}\n{\"a\":2}\n")
+        var edits = list.edits
+        edits.delete(0..<1)
+        edits.insert(["{\"new\":1}"], at: 2)
+        list.move(LineMove(removed: [0..<1], inserted: [2..<3]), edits: edits)
+        #expect(list.lineCount == 3)
+        #expect(list.tableView.numberOfRows == 3)
+        #expect(list.rowTextForTesting(0) == "{\"a\":1}")
+        #expect(list.rowTextForTesting(2) == "{\"new\":1}")
+    }
+
+    @Test func expandedRecordsAndProblemsMoveWithTheirLines() async throws {
+        let list = try await scannedList("{\"a\":0}\n{\"a\":1}\n{bad}\n")
+        list.problems = [2: Diagnostic(range: NSRange(), message: "Line 3: Bad")]
+        #expect(list.expand(line: 1))
+        var edits = list.edits
+        edits.delete(0..<1)
+        list.move(LineMove(removed: [0..<1]), edits: edits)
+        #expect(list.expandedLines == [0])
+        #expect(list.expandedRecord(ofLine: 0)?.line == 0)
+        #expect(list.problems[1]?.message == "Line 2: Bad")
+    }
+
+    @Test func theDeleteKeyAsksTheWindow() async throws {
+        let list = try await scannedList("{}\n{}\n")
+        var asked: IndexSet?
+        list.onDeleteRequest = { asked = $0 }
+        list.tableView.selectRowIndexes([1], byExtendingSelection: false)
+        #expect(list.tableView.handle(key: .delete))
+        #expect(asked == [1])
+    }
+
+    @Test func anEmptyLineExpandsAsAnEmptyRecordAndCollapsesBlank() async throws {
+        let list = try await scannedList("{}\n\n")
+        #expect(list.expand(line: 1))
+        #expect(list.expandedRecord(ofLine: 1)?.text == "")
+        #expect(list.collapse(line: 1))
+    }
+
+    @Test func aReadOnlyListExpandsNothing() async throws {
+        let list = try await scannedList("{}\n{}\n")
+        list.isReadOnly = true
+        list.tableView.selectRowIndexes([0], byExtendingSelection: false)
+        #expect(!list.tableView.handle(key: .right) || list.expandedLines.isEmpty)
+        #expect(list.expandedLines.isEmpty)
+    }
+
+    @Test func rowsShownBeforeAMoveShowTheirNewLines() async throws {
+        let list = try await scannedList("{\"a\":0}\n{\"a\":1}\n{\"a\":2}\n")
+        // Made and cached before the move.
+        #expect(try shown(list, 0).content.stringValue == "{\"a\":0}")
+        var edits = list.edits
+        edits.delete(0..<1)
+        list.move(LineMove(removed: [0..<1]), edits: edits)
+        layOut(try #require(list.tableView.window), list)
+        #expect(try shown(list, 0).content.stringValue == "{\"a\":1}")
+        #expect(try shown(list, 0).number.stringValue == "1")
+        #expect(try shown(list, 1).content.stringValue == "{\"a\":2}")
+        #expect(list.tableView.numberOfRows == 2)
+    }
+
+    @Test func rowsReadLinesOfAnotherFile() async throws {
+        let list = try await scannedList("{\"a\":0}\n{\"a\":1}\n")
+        let other = try otherList("{\"b\":0}\n{\"b\":1}\n{\"b\":2}\n")
+        list.move(LineMove(removed: [0..<2], inserted: [0..<3]), edits: LineEdits.lines(of: other, replacing: list.lines))
+        #expect(list.lineCount == 3)
+        #expect(list.rowTextForTesting(2) == "{\"b\":2}")
+        #expect(try row(list, 2).content.stringValue == "{\"b\":2}")
+    }
+
+    @Test func copyReadsEachRunOfRowsWhereItsLinesAre() async throws {
+        let list = try await scannedList("a\r\nb\r\nc\r\nd\r\n")
+        var edits = list.edits
+        edits.delete(1..<2)
+        list.move(LineMove(removed: [1..<2]), edits: edits)
+        // a, c, d: a run of rows read from two places in the file.
+        list.tableView.selectRowIndexes(IndexSet(0..<3), byExtendingSelection: false)
+        #expect(list.copiedText() == "a\nc\r\nd")
+        #expect(list.copiedText(limit: 6) == "a\nc\r\nd")
+        #expect(list.copiedText(limit: 5) == nil)
+        // Lines of another file, after one of this one.
+        let other = try otherList("x\r\ny\r\n")
+        var mixed = LineEdits.lines(of: other, replacing: list.lines)
+        mixed.insert(["new"], at: 0)
+        list.move(LineMove(removed: [0..<3], inserted: [0..<3]), edits: mixed)
+        list.tableView.selectRowIndexes(IndexSet(1..<3), byExtendingSelection: false)
+        #expect(list.copiedText() == "x\r\ny")
+        list.tableView.selectRowIndexes(IndexSet(0..<3), byExtendingSelection: false)
+        #expect(list.copiedText() == "new\nx\ny")
+    }
+
+    @Test func aMoveKeepsTheSelectionOnItsLines() async throws {
+        let list = try await scannedList("{\"a\":0}\n{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n")
+        #expect(list.expand(line: 0))
+        list.tableView.selectRowIndexes(IndexSet([list.rows.row(ofLine: 2), list.rows.row(ofLine: 3)]), byExtendingSelection: false)
+        var edits = list.edits
+        edits.delete(1..<2)
+        edits.insert(["{}"], at: 2)
+        // 0 (expanded), 2, new, 3.
+        list.move(LineMove(removed: [1..<2], inserted: [2..<3]), edits: edits)
+        #expect(list.selectedLines == [1, 3])
+        #expect(list.tableView.selectedRowIndexes == IndexSet([list.rows.row(ofLine: 1), list.rows.row(ofLine: 3)]))
+    }
+
+    @Test func aMoveMovesTheHighlightAndMatches() async throws {
+        let list = try await scannedList("{\"a\":0}\n{\"b\":1}\n{\"b\":2}\n")
+        list.showFind()
+        list.findBar.field.stringValue = "b"
+        await list.find("b")
+        #expect(list.matches.map(\.line) == [1, 2])
+        list.select(line: 2)
+        list.findNext()
+        #expect(list.highlight?.line == 1)
+        var edits = list.edits
+        edits.delete(0..<1)
+        list.move(LineMove(removed: [0..<1]), edits: edits)
+        #expect(list.highlight?.line == 0)
+        #expect(list.matches.map(\.line) == [0, 1])
+        // Found again, on the lines as they are now.
+        try? await Task.sleep(for: .milliseconds(300))
+        #expect(list.highlight?.line == 0)
+        #expect(list.matches.map(\.line) == [0, 1])
+    }
+
+    @Test func aMovedRecordNamesItsNewLine() async throws {
+        let list = try await scannedList("{\"a\":0}\n{\"a\":1}\n{\"a\":2}\n")
+        #expect(list.expand(line: 2))
+        let record = try #require(list.expandedRecord(ofLine: 2))
+        record.text = "{"
+        record.problem = Diagnostic(range: NSRange(), message: "Line 3: Bad")
+        var edits = list.edits
+        edits.delete(0..<1)
+        list.move(LineMove(removed: [0..<1]), edits: edits)
+        #expect(list.expandedRecord(ofLine: 1) === record)
+        #expect(record.accessibilityLabel() == "Record on line 2")
+        #expect(record.problem?.message == "Line 2: Bad")
+        #expect(record.isChanged)
+        #expect(list.expandedSavedLines() == [1: "{"])
+        let row = try self.row(list, list.rows.row(ofLine: 1))
+        #expect(row.toggle.accessibilityLabel() == "Collapse record on line 2")
+        #expect(row.accessibilityLabel()?.hasPrefix("Line 2: ") == true)
+        // The button and the keys reach the record on its new line.
+        var collapsed: [Int] = []
+        list.onCollapseRequest = { collapsed.append($0) }
+        row.toggle.performClick(nil)
+        list.select(line: 1)
+        #expect(list.tableView.handle(key: .left))
+        #expect(collapsed == [1, 1])
+    }
+
+    @Test func aMoveDropsARecordOfARemovedLineLeftToIt() async throws {
+        let list = try await scannedList("{\"a\":0}\n{\"a\":1}\n")
+        #expect(list.expand(line: 0))
+        let record = try #require(list.expandedRecord(ofLine: 0))
+        var edits = list.edits
+        edits.delete(0..<1)
+        list.move(LineMove(removed: [0..<1]), edits: edits)
+        #expect(list.expandedLines.isEmpty)
+        #expect(record.superview == nil)
+        #expect(list.tableView.numberOfRows == 1)
+    }
+
+    @Test func newLinesKeepARecordOnALineAddedPastTheFilesEnd() async throws {
+        // As after a save during which lines moved: the document keeps reading the old file, and saves again.
+        let list = try await scannedList("{\"a\":0}\n")
+        var edits = list.edits
+        edits.insert(["", ""], at: 1)
+        list.move(LineMove(inserted: [1..<3]), edits: edits)
+        #expect(list.expand(line: 2))
+        list.expandedRecord(ofLine: 2)?.text = "{\"new\":1}"
+        list.problems = [1: Diagnostic(range: NSRange(), severity: .warning, message: "Line 2: Blank")]
+        list.replaceLines(list.lines, edits: edits)
+        #expect(list.expandedSavedLines() == [2: "{\"new\":1}"])
+        #expect(list.problems[1] != nil)
+        #expect(list.tableView.numberOfRows == list.rows.rowCount(lineCount: 3))
+    }
+
+    @Test func theDeleteKeysAskTheWindowOnlyWhenTheyCan() async throws {
+        let list = try await scannedList("{}\n{}\n{}\n")
+        var asked: [IndexSet] = []
+        #expect(!list.tableView.handle(key: .delete))   // nobody to ask
+        list.onDeleteRequest = { asked.append($0) }
+        #expect(!list.tableView.handle(key: .delete))   // nothing selected
+        #expect(list.expand(line: 0))
+        list.tableView.selectRowIndexes(IndexSet(0..<(list.rows.row(ofLine: 1) + 1)), byExtendingSelection: false)
+        #expect(list.tableView.handle(key: .delete))
+        // Delete and Forward Delete, without modifiers.
+        for code: UInt16 in [51, 117] {
+            let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                                      windowNumber: 0, context: nil, characters: "\u{7F}",
+                                                      charactersIgnoringModifiers: "\u{7F}", isARepeat: false, keyCode: code))
+            list.tableView.keyDown(with: event)
+        }
+        #expect(asked == [[0, 1], [0, 1], [0, 1]])
+        list.isReadOnly = true
+        #expect(!list.tableView.handle(key: .delete))
+        #expect(asked.count == 3)
+    }
+
+    @Test func anEmptiedRecordCollapsesToABlankLine() async throws {
+        let list = try await scannedList("{\"a\":0}\n{\"a\":1}\n")
+        var changed: [(Int, String)] = []
+        list.onLineChange = { changed.append(($0, $1)) }
+        #expect(list.expand(line: 0))
+        list.expandedRecord(ofLine: 0)?.text = "  \n "
+        #expect(list.expandedSavedLines() == [0: ""])
+        #expect(list.collapse(line: 0))
+        #expect(changed.map(\.0) == [0])
+        #expect(changed.first?.1 == "")
+    }
+
+    @Test func anEmptyRecordHasNoProblem() async throws {
+        let list = try await scannedList("{}\n\n")
+        #expect(list.expand(line: 1))
+        let record = try #require(list.expandedRecord(ofLine: 1))
+        #expect(record.problem == nil)
+        #expect(record.editor.controller.diagnostics.isEmpty)
+        #expect(list.expandedSavedLines().isEmpty)
+        record.text = "{"
+        record.text = ""
+        await list.validation(of: record)?.value
+        #expect(record.problem == nil)
+        #expect(list.expandedSavedLines().isEmpty)
+    }
+
+    @Test func aReadOnlyListChangesNoRecord() async throws {
+        let list = try await scannedList("{\"a\":0}\n{\"a\":1}\n")
+        #expect(list.expand(line: 0))
+        var requests = 0
+        list.onExpandRequest = { _ in requests += 1 }
+        list.onCollapseRequest = { _ in requests += 1 }
+        list.isReadOnly = true
+        #expect(list.expandedRecord(ofLine: 0)?.editor.textView.isEditable == false)
+        // A record expanded meanwhile, such as by undo, can't be typed in either.
+        #expect(list.expand(line: 1))
+        #expect(list.expandedRecord(ofLine: 1)?.editor.textView.isEditable == false)
+        list.toggle(line: 0)
+        list.select(line: 0)
+        list.tableView.handle(key: .left)
+        #expect(requests == 0)
+        #expect(list.expandedLines == [0, 1])
+        list.isReadOnly = false
+        #expect(list.expandedRecord(ofLine: 0)?.editor.textView.isEditable == true)
+        #expect(list.expandedRecord(ofLine: 1)?.editor.textView.isEditable == true)
+    }
 }

@@ -860,6 +860,72 @@ extension AppTests {
             #expect(!document.hasUnautosavedChanges)
         }
 
+        /// Adds lines to the document and the list, as Add Record Below will, without an undo step.
+        func add(_ texts: [String], at line: Int, _ document: Document, _ list: RecordListView) {
+            var edits = document.lineEdits
+            edits.insert(texts, at: line)
+            document.setLineEdits(edits)
+            list.move(LineMove(inserted: [line..<line + texts.count]), edits: document.lineEdits)
+        }
+
+        @Test func aRecordOnALineAddedPastTheFilesEndCollapsesAndUndoes() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            let line = Self.recordCount
+            add(["{\"x\":1}"], at: line, document, list)
+            list.select(line: line)
+            #expect(window.isAvailable(#selector(DocumentWindowController.expandRecord(_:))))
+            window.expandRecord(line: line)
+            endEvent()
+            list.expandedRecord(ofLine: line)?.text = "{\"x\": 2}"
+            window.collapseRecord(line: line)
+            endEvent()
+            #expect(list.expandedRecord(ofLine: line) == nil)
+            #expect(document.lineEdits.text(ofLine: line, in: document.lines!) == "{\"x\":2}")
+            document.undoManager?.undo()   // Collapse Record
+            #expect(list.expandedRecord(ofLine: line)?.text == "{\"x\": 2}")
+            #expect(document.lineEdits.text(ofLine: line, in: document.lines!) == "{\"x\":1}")
+            document.undoManager?.redo()
+            #expect(list.expandedRecord(ofLine: line) == nil)
+            #expect(document.lineEdits.text(ofLine: line, in: document.lines!) == "{\"x\":2}")
+        }
+
+        @Test func aSaveDuringWhichLinesMovedKeepsARecordAndProblemsPastTheFilesEnd() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            await window.checkingForTesting?.value
+            let end = Self.recordCount
+            add(["", "", "{bad"], at: end, document, list)
+            window.expandRecord(line: end)
+            endEvent()
+            list.expandedRecord(ofLine: end)?.text = "{\"new\":1}"
+            // Lines added at the start while the save writes, which the window's problems follow: the record and the
+            // problem end up past the end of the file the save writes, which the document's lines read after it, as
+            // well as the file before, until the next save.
+            let source = try #require(document.expandedLinesSource)
+            var first = true
+            document.expandedLinesSource = { [unowned self] in
+                if first {
+                    first = false
+                    DispatchQueue.main.async {
+                        self.add(["{\"a\":1}", "{\"b\":2}", "{\"c\":3}"], at: 0, document, list)
+                        window.showForTesting(LineChecker.Result(problems: [
+                            LineProblem(line: end + 5, diagnostic: Diagnostic(range: NSRange(), message: "Line \(end + 6): Bad")),
+                        ], errors: 1))
+                    }
+                }
+                return source()
+            }
+            await saved(document)
+            try #require(document.lines?.count == end + 3)
+            #expect(list.expandedRecord(ofLine: end + 3)?.text == "{\"new\":1}")
+            #expect(window.status.diagnostics?.map(\.message) == ["Line \(end + 6): Bad"])
+            #expect(await waitUntil { !document.hasUnautosavedChanges })
+            #expect(window.status.diagnostics?.map(\.message) == ["Line \(end + 6): Bad"])
+            let saved = try String(contentsOf: try #require(document.fileURL), encoding: .utf8)
+            #expect(saved == "{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n" + Self.contents(clean: true) + "{\"new\":1}\n\n{bad\n")
+        }
+
         @Test func undoingAnExpandCollapsesIt() async throws {
             let (document, window) = try open(Self.contents(clean: true))
             let list = try await list(window)

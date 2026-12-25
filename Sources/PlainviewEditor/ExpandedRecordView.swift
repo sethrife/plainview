@@ -5,8 +5,15 @@ import PlainviewKit
 /// The list lays it over its line's row and the filler rows after it.
 @MainActor
 public final class ExpandedRecordView: NSView, NSTextViewDelegate {
-    /// The record's file line, zero-based.
-    public let line: Int
+    /// The record's line, zero-based: the document's line, which moves when lines before it are deleted or added
+    /// (`RecordListView.move(_:edits:)`). Its VoiceOver label and its problem name it.
+    public internal(set) var line: Int {
+        didSet {
+            guard line != oldValue else { return }
+            setAccessibilityLabel("Record on line \(line + 1)")
+            problem = problem.map { LineProblem(line: oldValue, diagnostic: $0).moved(to: line).diagnostic }
+        }
+    }
     /// The line as it was when the record was expanded: its text in the file, or its change. After a save, the
     /// line as saved (`RecordListView.replaceLines(_:edits:)`).
     public internal(set) var original: String

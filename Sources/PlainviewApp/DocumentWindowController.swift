@@ -493,16 +493,18 @@ public final class DocumentWindowController: NSWindowController {
         refreshStatus()
     }
 
-    /// After a save in line mode: the list shows the new file and the changes left. The new file may have one line
-    /// fewer, whose problems go. The lines the save wrote from expanded records (`written`), such as an invalid one's
-    /// joined line, are checked again; the other lines changed were checked when they changed.
+    /// After a save in line mode: the list shows the new file and the changes left. The document may have one line
+    /// fewer, whose problems go; after a save during which lines moved, its lines may go past the new file's end. The
+    /// lines the save wrote from expanded records (`written`), such as an invalid one's joined line, are checked again;
+    /// the other lines changed were checked when they changed.
     private func linesSaved(writtenFromRecords written: [Int]) {
         guard !isClosed, let list = surface as? RecordListView, let lines = source.lines else { return }
         list.replaceLines(lines, edits: source.lineEdits)
-        let removed = lineProblems.count { $0.line >= lines.count }
+        let count = source.lineEdits.count(in: lines)
+        let removed = lineProblems.count { $0.line >= count }
         if removed > 0 {
-            lineProblems.removeAll { $0.line >= lines.count }
-            recheckedLines = recheckedLines.filter { $0 < lines.count }
+            lineProblems.removeAll { $0.line >= count }
+            recheckedLines = recheckedLines.filter { $0 < count }
             status.diagnostics = lineProblems.map(\.diagnostic)
             status.totalProblems = status.totalProblems.map { max(0, $0 - removed) }
         }
@@ -770,11 +772,12 @@ public final class DocumentWindowController: NSWindowController {
         let isChanged: Bool
     }
 
-    /// The text of a line of the list as the document has it now, with its changes; nil past the lines the list has
-    /// found. The list's lines map the document's file, and may have been scanned further: the document's are only
-    /// complete once the list's scan ends (`linesScanned`), and until then may not reach the line at all.
+    /// The text of a line of the list as the document has it now, with its changes; nil past the document's lines the
+    /// list has found. The list's lines map the document's file, and may have been scanned further: the document's are
+    /// only complete once the list's scan ends (`linesScanned`), and until then may not reach the line at all.
     private func lineText(_ line: Int, in list: RecordListView) -> String? {
-        guard line >= 0, line < list.lines.count, list.lines.file.id == source.lines?.file.id else { return nil }
+        guard line >= 0, line < source.lineEdits.count(in: list.lines), list.lines.file.id == source.lines?.file.id
+        else { return nil }
         return source.lineEdits.text(ofLine: line, in: list.lines)
     }
 

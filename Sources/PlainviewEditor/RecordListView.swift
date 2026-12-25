@@ -48,12 +48,20 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     /// Called for the user's collapsing: the row's button, ← and Escape in the record. The window sets it to collapse
     /// as an undo step, with `collapse(line:)`. Nil collapses at once.
     public var onCollapseRequest: ((Int) -> Void)?
+    /// Called for the Delete key with the selected lines. Nil does nothing.
+    public var onDeleteRequest: ((IndexSet) -> Void)?
+    /// Whether the user can't change records: the row's button and the keys expand, collapse and delete nothing, and
+    /// no record's text can be typed in, such as while Format runs. `expand(line:)` and `collapse(line:)` still work.
+    public var isReadOnly = false {
+        didSet { for record in records.values { record.editor.textView.isEditable = !isReadOnly } }
+    }
     /// The query of the last search, while its matches are shown. Typing in a record finds it again there.
     var shownQuery: String?
     /// Whether the last search stopped at its limit, for its count, which records' matches change.
     var shownAtLimit = false
 
-    /// Changes to `lines` not yet saved. Rows, copying and Find read changed lines from here.
+    /// Changes to `lines` not yet saved: the document's lines. Rows, copying and Find read through them. Setting it
+    /// shows lines replaced; lines deleted or added go through `move(_:edits:)`, which moves what hangs off them.
     public var edits = LineEdits() {
         didSet {
             guard edits != oldValue else { return }
@@ -82,6 +90,9 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     public var problems: [Int: Diagnostic] = [:] { didSet { if !isHoldingUpdates { updateRows() } } }
     /// A match from Find, highlighted in its row.
     var highlight: LineMatch? { didSet { if !isHoldingUpdates { updateRows() } } }
+    /// The document's number of lines found so far, the rows' lines: `lines` read through `edits`.
+    public var lineCount: Int { edits.count(in: lines) }
+
     /// Where the line numbers end, wide enough for the number of the last row.
     private(set) var gutter = RecordRow.gutter(forRowCount: 0)
     /// Called when the selection changes, with the first selected line, zero-based, or nil when none is.
@@ -156,7 +167,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         tableView.sizeLastColumnToFit()
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false
-        gutter = RecordRow.gutter(forRowCount: lines.count)
+        gutter = RecordRow.gutter(forRowCount: lineCount)
         startScan()
     }
 
@@ -188,7 +199,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
                 guard let self, !Task.isCancelled else { return }
                 lines.add(breaks, through: end)
                 tableView.noteNumberOfRowsChanged()
-                updateGutter(rowCount: lines.count)
+                updateGutter(rowCount: lineCount)
                 selectPendingLine()
                 offset = end
             }
@@ -200,7 +211,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     /// Once every line is known: shows them, selects a line that waited, reports them, and searches them all.
     private func scanEnded() async {
         tableView.noteNumberOfRowsChanged()
-        updateGutter(rowCount: lines.count)
+        updateGutter(rowCount: lineCount)
         selectPendingLine()
         hasReportedScan = true
         onScanned?(lines)
@@ -210,19 +221,22 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         }
     }
 
-    /// Swaps in new lines, such as the file a save wrote, with the changes left after it. Lines keep their numbers,
-    /// though the new file may have one line fewer (a last line without a line break that was emptied), so the
-    /// selection, the scroll position, the highlight and the problems stay. A scan still running stops; the new lines
-    /// are reported with `onScanned` if the old ones never were. Does nothing once the list is closed.
+    /// Swaps in new lines, such as the file a save wrote, with the changes left after it. The document's lines keep
+    /// their numbers, though there may be one fewer (a last line without a line break that was emptied), so the
+    /// selection, the scroll position, the highlight and the problems stay. After a save during which lines moved,
+    /// `edits` reads the file before, and the document's lines may go past the new file's end. A scan still running
+    /// stops; the new lines are reported with `onScanned` if the old ones never were. Does nothing once the list is
+    /// closed.
     public func replaceLines(_ lines: LineList, edits: LineEdits) {
         guard !isClosed else { return }
         scanTask?.cancel()
         scanTask = nil
-        let count = lines.count
         self.lines = lines
         cache.removeAllObjects()
         // Set without its own updates: every row is shown again below.
         withoutUpdates { self.edits = edits }
+        // The document's lines, which may go past the file's end.
+        let count = lineCount
         // A record on a line that is gone was emptied, and saved so: it goes, without changing a line.
         for line in records.keys where line >= count { dropRecord(ofLine: line, updatesTable: false) }
         rebaseRecords()
@@ -359,7 +373,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         // Cancelled by a newer search, or by closing the bar or the list.
         guard !task.isCancelled else { return }
         searchTask = nil
-        let count = self.lines.count
+        let count = lineCount
         if let last = found.last, last.line >= count { found.removeAll { $0.line >= count } }
         // Before records' matches replace their lines', which changes the count.
         let atLimit = found.count >= limit
@@ -388,7 +402,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     var isSearching: Bool { searchTask != nil }
 
     /// After lines changed: while Find shows a query, finds it again, leaving the selection.
-    private func searchAgain() {
+    func searchAgain() {
         guard !isClosed, scrollView.isFindBarVisible, !findBar.field.stringValue.isEmpty else { return }
         let query = findBar.field.stringValue
         cancelSearch()
@@ -440,7 +454,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     // MARK: Rows
 
     /// The lines found so far, and the filler rows of expanded records.
-    public func numberOfRows(in tableView: NSTableView) -> Int { rows.rowCount(lineCount: lines.count) }
+    public func numberOfRows(in tableView: NSTableView) -> Int { rows.rowCount(lineCount: lineCount) }
 
     /// A row showing the line's number, colored text and problem, or nothing for a filler row.
     public func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
@@ -457,7 +471,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
 
     private func show(row: Int, in cell: RecordRow) {
         let place = rows.place(ofRow: row)
-        guard place.offset == 0, place.line < lines.count else { return cell.showFiller() }
+        guard place.offset == 0, place.line < lineCount else { return cell.showFiller() }
         show(line: place.line, in: cell)
     }
 
@@ -523,17 +537,25 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
             cache.setObject(made, forKey: row as NSNumber, cost: made.text.length)
             return made
         }
-        let line = lines.byteRange(ofLine: row)
-        let bytes = Self.shownBytes(of: line)
+        // Read where the line comes from: this file, or another one.
+        guard let (list, line) = edits.place(ofLine: row, in: lines) else { preconditionFailure("A row is text or read from a file.") }
+        let range = list.byteRange(ofLine: line)
+        let bytes = Self.shownBytes(of: range)
         // A character split at the end of the bytes becomes U+FFFD there, which is past the cut.
-        let start = String(decoding: lines.file.data[bytes], as: UTF8.self)
+        let start = String(decoding: list.file.data[bytes], as: UTF8.self)
         let length = start.utf16.count
-        let isCut = bytes != line || length > RowText.maxLength
+        let isCut = bytes != range || length > RowText.maxLength
         let made = ShownRow(text: RowText.attributed(start, isCut: isCut, grammar: grammar, font: font),
                             length: min(length, RowText.maxLength))
         cache.setObject(made, forKey: row as NSNumber, cost: made.text.length)
         return made
     }
+
+    /// The text a row of a line shows, cut as it is cut there.
+    func rowTextForTesting(_ row: Int) -> String { rowText(row).text.string }
+
+    /// Forgets every row's text, such as after lines moved, which changes which line each row shows.
+    func clearRowCache() { cache.removeAllObjects() }
 
     /// The start of a line's bytes that a row shows: enough for `RowText.maxLength` UTF-16 units,
     /// as a character is at most 4 bytes, so a huge line is never decoded whole.
@@ -568,20 +590,21 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     /// Selects a line, or the last row past the end, and scrolls to it. A line that scanning hasn't reached yet
     /// is selected once it does, or once scanning ends.
     public func select(line: Int) {
-        guard line < lines.count || lines.isComplete else {
+        let count = lineCount
+        guard line < count || lines.isComplete else {
             pendingLine = line
             aLineWaitedForTheScan = true
             return
         }
         pendingLine = nil
-        guard lines.count > 0 else { return }
-        let row = rows.row(ofLine: min(max(0, line), lines.count - 1))
+        guard count > 0 else { return }
+        let row = rows.row(ofLine: min(max(0, line), count - 1))
         tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         tableView.scrollRowToVisible(row)
     }
 
     /// The selected lines: each line once, though its record covers several rows.
-    var selectedLines: IndexSet {
+    public var selectedLines: IndexSet {
         let selected = tableView.selectedRowIndexes
         guard !rows.expansions.isEmpty else { return selected }
         var lines = IndexSet()
@@ -595,39 +618,70 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     /// The most bytes Copy puts on the pasteboard.
     public static let copyLimit = 64 << 20
 
-    /// The selected lines, with their changes. A run of unchanged rows is copied as one slice of the file,
-    /// with the line ends between its rows, `\r\n` or `\n`; a run with a changed row is its rows' texts joined
-    /// with `\n`, and runs apart are joined with `\n`. Nil when that is more than `limit` bytes in all.
+    /// The selected lines, with their changes. A run of unchanged rows is copied as slices of the files its lines are
+    /// read from, one for each stretch of lines next to each other in a file, with the line ends between those rows,
+    /// `\r\n` or `\n`, and the slices joined with `\n`; a run with a changed row is its rows' texts joined with `\n`,
+    /// and runs apart are joined with `\n`. Nil when that is more than `limit` bytes in all.
     /// Changed expanded records count as changed lines, copied as they would be saved (`expandedSavedLines()`).
     public func copiedText(limit: Int = copyLimit) -> String? {
         let saved = records.isEmpty ? [:] : expandedSavedLines()
         let changed = saved.isEmpty ? edits.changedLines : Set(edits.changedLines).union(saved.keys).sorted()
         let runs = selectedLines.rangeView.map { run in
-            (lines: run, isChanged: Self.contains(changed, anyOf: run))
+            (lines: run, slices: Self.contains(changed, anyOf: run) ? nil : slices(of: run))
         }
         var size = max(0, runs.count - 1)
         for run in runs {
-            if run.isChanged {
+            if let slices = run.slices {
+                size += slices.reduce(max(0, slices.count - 1)) { $0 + $1.size }
+            } else {
                 // Checked on every row, so a huge selection, such as Select All, is refused without measuring it all.
                 size += run.lines.count - 1
                 for line in run.lines {
-                    size += (saved[line] ?? edits.replacement(ofLine: line))?.utf8.count ?? lines.byteRange(ofLine: line).count
+                    size += (saved[line] ?? edits.replacement(ofLine: line))?.utf8.count
+                        ?? edits.place(ofLine: line, in: lines).map { $0.list.byteRange(ofLine: $0.line).count } ?? 0
                     if size > limit { return nil }
                 }
-            } else {
-                size += bytes(of: run.lines).count
             }
             if size > limit { return nil }
         }
         return runs.map { run in
-            guard run.isChanged else { return String(decoding: lines.file.data[bytes(of: run.lines)], as: UTF8.self) }
-            return run.lines.map { saved[$0] ?? edits.text(ofLine: $0, in: lines) }.joined(separator: "\n")
+            guard let slices = run.slices else {
+                return run.lines.map { saved[$0] ?? edits.text(ofLine: $0, in: lines) }.joined(separator: "\n")
+            }
+            return slices.map(\.text).joined(separator: "\n")
         }.joined(separator: "\n")
     }
 
-    /// The bytes of a run of lines, from the start of the first to the end of the last, with the line ends between.
-    private func bytes(of run: Range<Int>) -> Range<Int> {
-        lines.byteRange(ofLine: run.lowerBound).lowerBound..<lines.byteRange(ofLine: run.upperBound - 1).upperBound
+    /// A stretch of a run of copied rows: the bytes of lines next to each other in a file, from the start of the first
+    /// to the end of the last, with the line ends between; or a line of new text.
+    private enum Slice {
+        case bytes(LineFile, Range<Int>)
+        case text(String)
+
+        var size: Int {
+            switch self {
+            case .bytes(_, let range): range.count
+            case .text(let text): text.utf8.count
+            }
+        }
+
+        var text: String {
+            switch self {
+            case .bytes(let file, let range): String(decoding: file.data[range], as: UTF8.self)
+            case .text(let text): text
+            }
+        }
+    }
+
+    /// A run of lines as stretches of the files they are read from (`Slice`).
+    private func slices(of run: Range<Int>) -> [Slice] {
+        edits.segments(in: lines, for: run).map { segment in
+            switch segment {
+            case .lines(let list, let range):
+                .bytes(list.file, list.byteRange(ofLine: range.lowerBound).lowerBound..<list.byteRange(ofLine: range.upperBound - 1).upperBound)
+            case .text(let text, _): .text(text)
+            }
+        }
     }
 
     /// Whether the sorted `lines` hold any line in `range`.
@@ -665,6 +719,8 @@ public enum ListKey: Sendable {
     case left
     /// Tab: move into the selected line's expanded record.
     case tab
+    /// Delete or Forward Delete: delete the selected rows.
+    case delete
 }
 
 /// The table, which copies whole lines and handles the Find menu and the keys for the list.
@@ -696,6 +752,7 @@ public final class RecordTable: NSTableView, NSMenuItemValidation {
         case 124: .right
         case 123: .left
         case 48: .tab
+        case 51, 117: .delete
         default: nil
         }
         if modifiers.isEmpty, let key, handle(key: key) { return }
