@@ -555,8 +555,10 @@ public final class Document: NSDocument {
                     // asked for while this one was writing.
                     if snapshot != nil, self.hasUnautosavedChanges { self.scheduleSave() }
                 }
-                // A notice stays until it is dismissed. Set even when it was already nil, so the window hears of the save.
-                if case .notice = self.problem {} else { self.problem = nil }
+                // A notice stays until it is dismissed. Set even when it was already nil, so the window hears of the save,
+                // which it also hears of with a notice showing, so a change waiting for the save, such as leaving the
+                // record list, still happens.
+                if case .notice = self.problem { self.onStateChange?() } else { self.problem = nil }
                 // The text now lives where the user chose, so the draft is no longer needed.
                 if operation == .saveAsOperation, let draft, draft != url { try? FileManager.default.removeItem(at: draft) }
             }

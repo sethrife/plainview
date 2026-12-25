@@ -375,6 +375,20 @@ extension AppTests {
             #expect(document.lineEdits.isEmpty)
         }
 
+        @Test func aSaveTellsTheWindowEvenWithANoticeShowing() async throws {
+            let document = try open()
+            scanned(document)
+            document.show(notice: "Something to say.")
+            var told = 0
+            document.onStateChange = { told += 1 }
+            document.replaceLine(2, with: "{}")
+            await saved(document)
+            // The notice stays, but the window hears of the save, so a change waiting for it, such as leaving the
+            // list, still happens.
+            #expect(document.problem == .notice("Something to say."))
+            #expect(told == 1)
+        }
+
         @Test func undoingEveryChangeClearsEdited() throws {
             let document = try open()
             scanned(document)
