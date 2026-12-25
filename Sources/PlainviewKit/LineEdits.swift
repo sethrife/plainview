@@ -1,5 +1,26 @@
 import Foundation
 
+/// The line of a file a line of new text replaced: a line of the document's file, read from whichever list of it is
+/// passed in, or a line of another file's list. Typing the line's text back puts it back.
+public enum LineOrigin: Sendable, Equatable {
+    case base(Int)
+    case list(LineList, Int)
+
+    /// The list it names, `lines` for the document's file, and the line there.
+    public func place(in lines: LineList) -> (list: LineList, line: Int) {
+        switch self {
+        case .base(let line): (lines, line)
+        case .list(let list, let line): (list, line)
+        }
+    }
+
+    /// The line's text, as in `LineList.text(ofLine:)`.
+    public func text(in lines: LineList) -> String {
+        let (list, line) = place(in: lines)
+        return list.text(ofLine: line)
+    }
+}
+
 /// Changes to a `LineList`, the document's file: lines replaced, deleted and added. Kept as the document's lines in
 /// order, in runs: lines of the file, lines of another file, and lines of new text. A value type, so undo can keep it.
 ///
@@ -12,8 +33,8 @@ public struct LineEdits: Sendable, Equatable {
         case base(Range<Int>)
         /// Lines of another file, from a complete list: the file before a save, or one Format wrote.
         case list(LineList, Range<Int>)
-        /// One line of new text, without a line ending. `origin` is the file line it replaced, if any.
-        case text(String, origin: Int?)
+        /// One line of new text, without a line ending. `origin` is the line it replaced, if any.
+        case text(String, origin: LineOrigin?)
 
         var count: Int {
             switch self {
@@ -26,7 +47,7 @@ public struct LineEdits: Sendable, Equatable {
     /// A stretch of the document as something to read: lines of a list, or one line of new text.
     public enum Segment: Sendable {
         case lines(LineList, Range<Int>)
-        case text(String, origin: Int?)
+        case text(String, origin: LineOrigin?)
     }
 
     /// The document's lines before the tail.
@@ -50,6 +71,7 @@ public struct LineEdits: Sendable, Equatable {
 
     /// The run holding `line` and how far into it, or nil for a line of the tail.
     private func run(at line: Int) -> (index: Int, offset: Int)? {
+        precondition(line >= 0, "Lines start at 0.")
         guard line < runLines else { return nil }
         var low = 0, high = runs.count - 1
         while low < high {
@@ -67,20 +89,19 @@ public struct LineEdits: Sendable, Equatable {
         return nil
     }
 
-    /// The file line a line reads or replaced, if any.
-    public func origin(ofLine line: Int) -> Int? {
-        precondition(line >= 0, "Lines start at 0.")
-        guard let (index, offset) = run(at: line) else { return tail + line - runLines }
+    /// The line a line reads or replaced, of the file or another one; nil for a line added as new text.
+    public func origin(ofLine line: Int) -> LineOrigin? {
+        guard let (index, offset) = run(at: line) else { return .base(tail + line - runLines) }
         switch runs[index] {
-        case .base(let range): return range.lowerBound + offset
+        case .base(let range): return .base(range.lowerBound + offset)
+        case .list(let other, let range): return .list(other, range.lowerBound + offset)
         case .text(_, let origin): return origin
-        case .list: return nil
         }
     }
 
-    /// The text of the file line a line reads or replaced, which typing back undoes the change; nil when there is none.
+    /// The text of the line a line reads or replaced, which typing back undoes the change; nil when there is none.
     public func original(ofLine line: Int, in lines: LineList) -> String? {
-        origin(ofLine: line).map { lines.text(ofLine: $0) }
+        origin(ofLine: line)?.text(in: lines)
     }
 
     /// Where a file line is now, or nil when it was deleted or replaced.
@@ -137,6 +158,49 @@ public struct LineEdits: Sendable, Equatable {
         return result
     }
 
+    /// About the first `maxBytes` bytes of the document, lines joined with `\n`, such as for a draft's name. With no
+    /// change, the file's own bytes, line endings and all, which need no scan. Reads no more than that of any line,
+    /// however long, and leaves out a character cut at the end.
+    public func textPrefix(in lines: LineList, maxBytes: Int = 4096) -> String {
+        let file = lines.file
+        guard !isEmpty else {
+            return Self.decodingWholeCharacters(file.data[file.bodyStart..<min(file.data.count, file.bodyStart + maxBytes)])
+        }
+        var bytes: [UInt8] = []
+        var line = 0
+        let count = count(in: lines)
+        while line < count, bytes.count < maxBytes {
+            if line > 0 { bytes.append(0x0A) }
+            let room = maxBytes - bytes.count
+            if let text = replacement(ofLine: line) {
+                bytes += text.utf8.prefix(room)
+            } else if let (list, at) = place(ofLine: line, in: lines) {
+                let range = list.byteRange(ofLine: at)
+                bytes += list.file.data[range.lowerBound..<min(range.upperBound, range.lowerBound + room)]
+            }
+            line += 1
+        }
+        return Self.decodingWholeCharacters(bytes.prefix(maxBytes))
+    }
+
+    /// UTF-8 as text, without a sequence cut at the end, which would decode as U+FFFD.
+    private static func decodingWholeCharacters<Bytes: BidirectionalCollection<UInt8>>(_ bytes: Bytes) -> String {
+        var end = bytes.endIndex
+        var lead = end
+        var continuations = 0
+        while lead > bytes.startIndex, continuations < 4 {
+            lead = bytes.index(before: lead)
+            guard bytes[lead] & 0xC0 == 0x80 else { break }
+            continuations += 1
+        }
+        if lead < end, bytes[lead] & 0xC0 == 0xC0 {
+            let byte = bytes[lead]
+            let length = byte >= 0xF0 ? 4 : byte >= 0xE0 ? 3 : 2
+            if length > continuations + 1 { end = lead }
+        }
+        return String(decoding: bytes[bytes.startIndex..<end], as: UTF8.self)
+    }
+
     /// The segments of the lines in `range` only.
     public func segments(in lines: LineList, for range: Range<Int>) -> [Segment] {
         var result: [Segment] = []
@@ -164,16 +228,16 @@ public struct LineEdits: Sendable, Equatable {
 
     // MARK: Changing
 
-    /// Replaces a line. Text equal to `original`, the text of the file line it reads or replaced
-    /// (`original(ofLine:in:)`), puts that file line back.
+    /// Replaces a line. Text equal to `original`, the text of the line it reads or replaced (`original(ofLine:in:)`),
+    /// puts that line back; nil when there is none, for a line added as new text.
     /// The text can't hold a line feed. It can't end in a carriage return either, which before an LF ending would join
     /// it, unless `mayEndInCR`, for a line whose ending is CRLF or that has none (`LineList.keepsCarriageReturn(ofLine:)`),
     /// such as undo putting back `x\r` from `x\r\r\n`.
-    public mutating func replace(line: Int, with text: String, original: String, mayEndInCR: Bool = false) {
+    public mutating func replace(line: Int, with text: String, original: String?, mayEndInCR: Bool = false) {
         precondition(line >= 0, "Lines start at 0.")
         let origin = origin(ofLine: line)
         if text == original, let origin {
-            splice(line..<line + 1, with: [.base(origin..<origin + 1)])
+            splice(line..<line + 1, with: [Self.run(of: origin)])
             return
         }
         Self.checkLine(text, mayEndInCR: mayEndInCR)
@@ -188,10 +252,10 @@ public struct LineEdits: Sendable, Equatable {
         splice(line..<line + 1, with: [.text(text, origin: origin(ofLine: line))])
     }
 
-    /// Puts back the file line a line of new text replaced. Nothing for other lines.
+    /// Puts back the line a line of new text replaced. Nothing for other lines.
     public mutating func removeChange(line: Int) {
         guard let (index, _) = run(at: line), case .text(_, let origin?) = runs[index] else { return }
-        splice(line..<line + 1, with: [.base(origin..<origin + 1)])
+        splice(line..<line + 1, with: [Self.run(of: origin)])
     }
 
     /// Deletes lines.
@@ -218,15 +282,16 @@ public struct LineEdits: Sendable, Equatable {
     // MARK: Undo and saving
 
     /// The same document with nothing read from whichever list of the file is passed in later: the file's lines,
-    /// the tail's included, become lines of `lines`, which must be complete. For undo, which a save can outlive.
+    /// the tail's included, and the file lines new text replaced, become lines of `lines`, which must be complete.
+    /// For undo, which a save can outlive.
     public func absolute(in lines: LineList) -> LineEdits {
         precondition(lines.isComplete, "Keep changes once the file is scanned.")
         var edits = LineEdits()
         edits.runs = runs.map { run in
             switch run {
             case .base(let range): .list(lines, range)
-            case .text(let text, _): .text(text, origin: nil)
-            case .list: run
+            case .text(let text, .base(let line)?): .text(text, origin: .list(lines, line))
+            case .text, .list: run
             }
         }
         if tail < lines.count { edits.runs.append(.list(lines, tail..<lines.count)) }
@@ -235,12 +300,18 @@ public struct LineEdits: Sendable, Equatable {
         return edits
     }
 
-    /// An `absolute(in:)` value as changes to `lines`: lines of `lines`' own file read from it again.
+    /// An `absolute(in:)` value as changes to `lines`, which must be complete: lines of `lines`' own file, read or
+    /// replaced, are its lines again.
     public func relative(to lines: LineList) -> LineEdits {
+        precondition(lines.isComplete, "Take changes back once the file is scanned.")
         var edits = LineEdits()
         edits.runs = runs.map { run in
-            if case .list(let other, let range) = run, other.file.id == lines.file.id { return .base(range) }
-            return run
+            switch run {
+            case .list(let other, let range) where other.file.id == lines.file.id: .base(range)
+            case .text(let text, .list(let other, let line)?) where other.file.id == lines.file.id:
+                .text(text, origin: .base(line))
+            default: run
+            }
         }
         edits.tail = lines.count
         edits.normalize()
@@ -253,7 +324,7 @@ public struct LineEdits: Sendable, Equatable {
     /// Only for a save during which no line was added or deleted: the document's lines are where the save wrote them,
     /// so line N is line N of `new`, and only lines of new text can differ from it.
     public func left(afterWriting written: LineEdits, over old: LineList, to new: LineList) -> LineEdits {
-        precondition(written.count(in: old) == count(in: old), "No line may be added or deleted during the save.")
+        precondition(pieces(over: old) == written.pieces(over: old), "No line may be added or deleted during the save.")
         var left = LineEdits()
         for line in Set(changedLines).union(written.changedLines).sorted() where line < new.count {
             let now = text(ofLine: line, in: old)
@@ -263,7 +334,59 @@ public struct LineEdits: Sendable, Equatable {
         return left
     }
 
+    /// Whether every line is the file's line of the same number, or new text replacing it: lines only replaced, none
+    /// deleted, added or read from another file. Only then is line N of the document line N of the file.
+    public var isAligned: Bool {
+        tail == runLines && runs.indices.allSatisfy { index in
+            switch runs[index] {
+            case .base(let range): range.lowerBound == starts[index]
+            case .text(_, .base(let line)?): line == starts[index]
+            default: false
+            }
+        }
+    }
+
+    /// Where each line comes from, a line of a file read or replaced, or new text, in runs: two values with the same
+    /// pieces have the same lines in the same places, whatever text replaced them.
+    private struct Piece: Equatable {
+        enum Source: Equatable { case base, list(UUID), new }
+        var source: Source
+        var start: Int
+        var count: Int
+    }
+
+    private func pieces(over lines: LineList) -> [Piece] {
+        var result: [Piece] = []
+        func add(_ source: Piece.Source, _ start: Int, _ count: Int) {
+            guard count > 0 else { return }
+            if let last = result.last, last.source == source, source == .new || last.start + last.count == start {
+                result[result.count - 1].count += count
+            } else {
+                result.append(Piece(source: source, start: source == .new ? 0 : start, count: count))
+            }
+        }
+        for run in runs {
+            switch run {
+            case .base(let range): add(.base, range.lowerBound, range.count)
+            case .list(let other, let range): add(.list(other.file.id), range.lowerBound, range.count)
+            case .text(_, .base(let line)?): add(.base, line, 1)
+            case .text(_, .list(let other, let line)?): add(.list(other.file.id), line, 1)
+            case .text(_, nil): add(.new, 0, 1)
+            }
+        }
+        add(.base, tail, lines.count - tail)
+        return result
+    }
+
     // MARK: Runs
+
+    /// The run of the one line an origin names.
+    private static func run(of origin: LineOrigin) -> Run {
+        switch origin {
+        case .base(let line): .base(line..<line + 1)
+        case .list(let other, let line): .list(other, line..<line + 1)
+        }
+    }
 
     /// Replaces `range` with `new`, taking lines of the tail into the runs first where it reaches past them.
     private mutating func splice(_ range: Range<Int>, with new: [Run]) {

@@ -376,6 +376,10 @@ extension AppTests {
             document.replaceLine(0, with: "{\"renamed\":0}")
             #expect(document.lines?.isComplete == false)
             #expect(document.displayName == "{\"renamed\":0}")
+            // A huge changed first line is read only as far as the name needs.
+            let huge = "{\"big\":\"" + String(repeating: "x", count: 5_000_000) + "\"}"
+            document.replaceLine(0, with: huge)
+            #expect(document.displayName == DraftStore.name(for: huge))
         }
 
         // MARK: Go to Line

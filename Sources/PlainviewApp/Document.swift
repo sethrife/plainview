@@ -133,31 +133,9 @@ public final class Document: NSDocument {
         isPlainviewDraft ? DraftStore.name(for: linesPrefix ?? textPrefixSource?(4096) ?? String(text.prefix(4096))) : nil
     }
 
-    /// In line mode, about the first 4,096 bytes of the lines, with their changes.
+    /// In line mode, about the first 4,096 bytes of the lines, with their changes (`LineEdits.textPrefix(in:)`).
     private var linesPrefix: String? {
-        guard let lines else { return nil }
-        let file = lines.file
-        // Unchanged, the file's first bytes, which need no scan: the name is right as soon as the file opens.
-        guard !lineEdits.isEmpty else {
-            return String(decoding: file.data[file.bodyStart..<min(file.data.count, file.bodyStart + 4096)], as: UTF8.self)
-        }
-        // The first lines as the document has them, about 4,096 bytes' worth, decoding at most that much of a file
-        // line, which can be many megabytes.
-        var prefix = ""
-        var line = 0
-        let count = lineEdits.count(in: lines)
-        while line < count, prefix.utf8.count < 4096 {
-            if line > 0 { prefix += "\n" }
-            if let text = lineEdits.replacement(ofLine: line) {
-                prefix += text
-            } else if let (list, at) = lineEdits.place(ofLine: line, in: lines) {
-                let bytes = list.byteRange(ofLine: at)
-                prefix += String(decoding: list.file.data[bytes.lowerBound..<min(bytes.upperBound, bytes.lowerBound + 4096)],
-                                 as: UTF8.self)
-            }
-            line += 1
-        }
-        return String(prefix.prefix(4096))
+        lines.map { lineEdits.textPrefix(in: $0) }
     }
 
     /// Whether the document has no text. Never in line mode, which is only for large files.
@@ -355,10 +333,12 @@ public final class Document: NSDocument {
         guard let lines = scannedLines(through: line), line < lineEdits.count(in: lines),
               !(text.isEmpty && isLastLineWithoutBreak(line, in: lines)) else { return }
         var text = text
-        let keepsCR = lineEdits.origin(ofLine: line).map { lines.keepsCarriageReturn(ofLine: $0) } ?? false
+        let keepsCR = lineEdits.origin(ofLine: line).map { origin in
+            let (list, at) = origin.place(in: lines)
+            return list.keepsCarriageReturn(ofLine: at)
+        } ?? false
         if !keepsCR { while text.utf8.last == 0x0D { text.removeLast() } }
-        lineEdits.replace(line: line, with: text, original: lineEdits.original(ofLine: line, in: lines) ?? "",
-                          mayEndInCR: keepsCR)
+        lineEdits.replace(line: line, with: text, original: lineEdits.original(ofLine: line, in: lines), mayEndInCR: keepsCR)
         lineEditsDidChange()
     }
 
@@ -446,10 +426,12 @@ public final class Document: NSDocument {
         return (edits, expanded)
     }
 
-    /// Whether `line` is the document's last line and reads or replaced the file's last line, which has no line break.
+    /// Whether `line` is the document's last line and reads or replaced the last line of a file, this one or another,
+    /// which has no line break.
     private func isLastLineWithoutBreak(_ line: Int, in lines: LineList) -> Bool {
-        lines.isComplete && !lines.endsWithBreak && line == lineEdits.count(in: lines) - 1
-            && lineEdits.origin(ofLine: line) == lines.count - 1
+        guard lines.isComplete, line == lineEdits.count(in: lines) - 1,
+              let (list, at) = lineEdits.origin(ofLine: line)?.place(in: lines) else { return false }
+        return list.isComplete && !list.endsWithBreak && at == list.count - 1
     }
 
     /// `lines`, scanned to the end on this thread if the window's scan hasn't finished, such as when AppKit saves

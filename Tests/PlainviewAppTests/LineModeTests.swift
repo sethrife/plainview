@@ -541,6 +541,25 @@ extension AppTests {
             #expect(document.lineEdits.replacement(ofLine: last - 1) == "")
         }
 
+        @Test func aLineOfAnotherFileKeepsItsEndingAndGoesBack() throws {
+            let document = try open()
+            scanned(document)
+            let lines = try #require(document.lines)
+            var other = LineList(file: try LineFile(data: Data("{\"a\":1}\r\n{\"b\":1}\n{\"z\":1}".utf8)))
+            other.scanAll()
+            let all = LineEdits.lines(of: other, replacing: lines)
+            document.setLineEditsForTesting(all)
+            // Its CRLF ending keeps a carriage return typed at the end.
+            document.replaceLine(0, with: "{\"a\":2}\r")
+            #expect(document.lineEdits.replacement(ofLine: 0) == "{\"a\":2}\r")
+            // Typed back, it is that file's line again.
+            document.replaceLine(0, with: "{\"a\":1}")
+            #expect(document.lineEdits == all)
+            // Its last line has no line break: emptying it is ignored, as for the file's own last line.
+            document.replaceLine(2, with: "")
+            #expect(document.lineEdits == all)
+        }
+
         @Test func emptyingALastLineWithoutABreakLeavesOneLineFewer() async throws {
             let document = try open(String(Self.contents.dropLast()))
             scanned(document)

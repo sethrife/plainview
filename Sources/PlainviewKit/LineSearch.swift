@@ -18,6 +18,8 @@ public enum LineSearch {
     public static func lines(containing query: String, in lines: LineList, edits: LineEdits = LineEdits(),
                              limit: Int = 100_000, isCancelled: () -> Bool = { false }) -> [LineMatch] {
         guard !query.isEmpty, limit > 0 else { return [] }
+        // Until it searches through segments, it reads line N of the document as line N of the file.
+        assert(edits.isAligned, "Search only replaced lines: none deleted, added or read from another file.")
         // An ASCII query can only match a line that holds its bytes, ignoring the case of A–Z,
         // or one of the few letters that fold to ASCII.
         let folded: [UInt8]? = query.utf8.allSatisfy { $0 < 0x80 } ? query.utf8.map(fold) : nil

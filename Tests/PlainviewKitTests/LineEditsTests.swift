@@ -52,7 +52,7 @@ struct LineEditsTests {
         edits.delete(0..<1)
         edits.replace(line: 0, with: "B", original: "b")
         #expect(texts(edits, file) == ["B", "c"])
-        #expect(edits.origin(ofLine: 0) == 1)
+        #expect(edits.origin(ofLine: 0) == .base(1))
         #expect(edits.original(ofLine: 0, in: file) == "b")
         edits.replace(line: 0, with: "b", original: "b")
         #expect(edits.changedLines.isEmpty)
@@ -138,7 +138,7 @@ struct LineEditsTests {
         edits.replace(line: 1, with: "B", original: "b")
         let segments = edits.segments(in: file)
         #expect(segments.count == 3)
-        guard case .lines(_, let first) = segments[0], case .text("B", origin: 1?) = segments[1],
+        guard case .lines(_, let first) = segments[0], case .text("B", origin: .base(1)?) = segments[1],
               case .lines(_, let last) = segments[2] else { Issue.record("Wrong segments"); return }
         #expect(first == 0..<1 && last == 2..<3)
         #expect(edits.segments(in: file, for: 1..<3).count == 2)
@@ -148,6 +148,134 @@ struct LineEditsTests {
         if case .lines(_, let range)? = after.first { #expect(range == 2..<3) } else { Issue.record("Wrong segment") }
         #expect(edits.segments(in: file, for: 1..<1).isEmpty)
         #expect(edits.segments(in: file, for: 3..<3).isEmpty)
+    }
+
+    @Test func segmentsCanStartPartwayIntoARun() throws {
+        let file = try lines("a\nb\nc\nd\ne\n")
+        var edits = LineEdits()
+        edits.replace(line: 4, with: "E", original: "e")
+        let inside = edits.segments(in: file, for: 1..<3)
+        #expect(inside.count == 1)
+        if case .lines(let list, let range)? = inside.first { #expect(list == file && range == 1..<3) } else { Issue.record("Wrong segment") }
+        let other = try lines("x\ny\nz\n")
+        let all = LineEdits.lines(of: other, replacing: file).segments(in: file, for: 1..<3)
+        #expect(all.count == 1)
+        if case .lines(let list, let range)? = all.first { #expect(list == other && range == 1..<3) } else { Issue.record("Wrong segment") }
+    }
+
+    // MARK: Origins
+
+    @Test func originsSurviveARoundTripOnTheSameFile() throws {
+        let old = try lines("a\nb\nc\n")
+        var edits = LineEdits()
+        edits.replace(line: 1, with: "B", original: "b")
+        let kept = edits.absolute(in: old)
+        #expect(kept.origin(ofLine: 1) == .list(old, 1))
+        var back = kept.relative(to: old)
+        #expect(back == edits)
+        #expect(back.origin(ofLine: 1) == .base(1))
+        back.replace(line: 1, with: "b", original: back.original(ofLine: 1, in: old))
+        #expect(back.isEmpty)
+    }
+
+    @Test func originsOnAnotherFileReadTheOldOne() throws {
+        let old = try lines("a\nb\nc\n")
+        var edits = LineEdits()
+        edits.replace(line: 1, with: "B", original: "b")
+        let new = try lines("a\nB\nc\n")
+        var moved = edits.absolute(in: old).relative(to: new)
+        #expect(moved.origin(ofLine: 1) == .list(old, 1))
+        #expect(moved.original(ofLine: 1, in: new) == "b")
+        // Put back, it is a line of the old file again, joined with the old file's lines around it.
+        moved.replace(line: 1, with: "b", original: moved.original(ofLine: 1, in: new))
+        #expect(texts(moved, new) == ["a", "b", "c"])
+        #expect(moved.changedLines.isEmpty && moved.runs.count == 1)
+    }
+
+    @Test func aLineTypedOverAnotherFilesLineGoesBack() throws {
+        let file = try lines("a\nb\n")
+        let other = try lines("x\ny\nz\n")
+        let all = LineEdits.lines(of: other, replacing: file)
+        var edits = all
+        #expect(edits.origin(ofLine: 1) == .list(other, 1))
+        #expect(edits.original(ofLine: 1, in: file) == "y")
+        edits.replace(line: 1, with: "Y", original: edits.original(ofLine: 1, in: file))
+        #expect(texts(edits, file) == ["x", "Y", "z"])
+        #expect(edits.origin(ofLine: 1) == .list(other, 1) && edits.runs.count == 3)
+        edits.replace(line: 1, with: "y", original: edits.original(ofLine: 1, in: file))
+        #expect(edits == all)
+        edits.set(line: 2, to: "z")
+        #expect(edits.isChanged(2) && edits.origin(ofLine: 2) == .list(other, 2))
+        edits.removeChange(line: 2)
+        #expect(edits == all)
+    }
+
+    @Test func anotherFilesLineKeepsItsCarriageReturnAndEnding() throws {
+        let file = try lines("a\nb\n")
+        let other = try lines("x\r\r\ny\nz")
+        let edits = LineEdits.lines(of: other, replacing: file)
+        #expect(edits.original(ofLine: 0, in: file) == "x\r")
+        let first = try #require(edits.origin(ofLine: 0)?.place(in: file))
+        #expect(first.list == other && first.list.keepsCarriageReturn(ofLine: first.line))
+        let last = try #require(edits.origin(ofLine: 2)?.place(in: file))
+        #expect(last.line == last.list.count - 1 && !last.list.endsWithBreak)
+        #expect(LineOrigin.base(1).place(in: file).list == file)
+    }
+
+    @Test func newTextHasNoOrigin() throws {
+        let file = try lines("a\n")
+        var edits = LineEdits()
+        edits.insert(["x"], at: 0)
+        #expect(edits.original(ofLine: 0, in: file) == nil)
+        // With no original, no text puts a line back.
+        edits.replace(line: 0, with: "y", original: nil)
+        #expect(texts(edits, file) == ["y", "a"])
+    }
+
+    // MARK: Alignment
+
+    @Test func replacedLinesAreAlignedAndMovedOnesAreNot() throws {
+        let file = try lines("a\nb\nc\n")
+        var edits = LineEdits()
+        #expect(edits.isAligned)
+        edits.replace(line: 1, with: "B", original: "b")
+        edits.set(line: 5, to: "past")
+        #expect(edits.isAligned)
+        var deleted = edits
+        deleted.delete(0..<1)
+        #expect(!deleted.isAligned)
+        var added = edits
+        added.insert(["x"], at: 3)
+        #expect(!added.isAligned)
+        #expect(!LineEdits.lines(of: try lines("x\ny\nz\n"), replacing: file).isAligned)
+    }
+
+    // MARK: Prefix
+
+    @Test func thePrefixIsTheFilesBytesWithNoChange() throws {
+        var file = LineList(file: try LineFile(data: Data("ab\r\ncd\n".utf8)))
+        #expect(LineEdits().textPrefix(in: file) == "ab\r\ncd\n")   // before any scan
+        file.scanAll()
+        #expect(LineEdits().textPrefix(in: file, maxBytes: 3) == "ab\r")
+    }
+
+    @Test func thePrefixReadsThroughChangesAndIsBounded() throws {
+        let file = try lines(String(repeating: "b", count: 5000) + "\nc\n")
+        var edits = LineEdits()
+        edits.replace(line: 1, with: "C", original: "c")
+        #expect(edits.textPrefix(in: file) == String(repeating: "b", count: 4096))
+        #expect(edits.textPrefix(in: file, maxBytes: 5003) == String(repeating: "b", count: 5000) + "\nC")
+        edits.replace(line: 0, with: String(repeating: "x", count: 5_000_000), original: file.text(ofLine: 0))
+        #expect(edits.textPrefix(in: file) == String(repeating: "x", count: 4096))
+    }
+
+    @Test func thePrefixDoesntCutACharacter() throws {
+        let file = try lines("a\nb\n")
+        var edits = LineEdits()
+        edits.replace(line: 0, with: String(repeating: "a", count: 4095) + "é", original: "a")
+        #expect(edits.textPrefix(in: file) == String(repeating: "a", count: 4095))
+        let cut = try lines(String(repeating: "a", count: 4094) + "\u{1F600}\n")
+        #expect(LineEdits().textPrefix(in: cut) == String(repeating: "a", count: 4094))
     }
 
     @Test func rowsReadThroughEdits() throws {
@@ -256,6 +384,31 @@ extension LineEditsTests {
         await #expect(processExitsWith: .failure) {
             var edits = LineEdits()
             edits.set(line: 0, to: "a\r\n")
+        }
+    }
+
+    @Test func readingANegativeLineFails() async {
+        await #expect(processExitsWith: .failure) {
+            _ = LineEdits().replacement(ofLine: -1)
+        }
+    }
+
+    @Test func relativeNeedsACompleteList() async {
+        await #expect(processExitsWith: .failure) {
+            _ = LineEdits().relative(to: LineList(file: try LineFile(data: Data("a\nb\n".utf8))))
+        }
+    }
+
+    @Test func leftNeedsLinesWhereTheSaveWroteThem() async {
+        await #expect(processExitsWith: .failure) {
+            var old = LineList(file: try LineFile(data: Data("a\nb\nc\n".utf8)))
+            old.scanAll()
+            var written = LineEdits()
+            written.replace(line: 0, with: "A", original: "a")
+            var now = written
+            now.delete(1..<2)
+            now.insert(["x"], at: 2)   // as many lines, but not where the save wrote them
+            _ = now.left(afterWriting: written, over: old, to: old)
         }
     }
 

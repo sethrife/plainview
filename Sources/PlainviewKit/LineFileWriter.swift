@@ -24,6 +24,8 @@ public enum LineFileWriter {
     /// fewer: "a\nb" with line 1 emptied is written as "a\n", and the starts returned say so, as a scan would.
     public static func write(_ lines: LineList, edits: LineEdits, to url: URL) throws -> Output {
         precondition(lines.isComplete, "Write a list once it has been scanned.")
+        // Until it writes through segments, it writes line N of the document as line N of the file.
+        assert(edits.isAligned, "Write only replaced lines: none deleted, added or read from another file.")
         let data = lines.file.data
         guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
             throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: url.path])
