@@ -161,14 +161,20 @@ extension RecordListView {
     }
 
     /// After new lines replaced the old, as after a save: each record's original is its line now, and it is changed
-    /// only if it would be saved as something else, such as after typing during the save.
+    /// only if it would be saved as something else, such as after typing during the save, or if it is invalid, so
+    /// collapsing it still reports its problem rather than giving back the joined line that was saved.
     func rebaseRecords() {
         for record in records.values {
             let saved = savedLine(of: record)
             let now = edits.text(ofLine: record.line, in: lines)
             record.original = now
-            record.isChanged = saved != now
+            record.isChanged = saved != now || !collapses(record.text)
         }
+    }
+
+    private func collapses(_ text: String) -> Bool {
+        guard let expander else { return true }
+        return (try? expander.collapse(text)) != nil
     }
 
     private func savedLine(of record: ExpandedRecordView) -> String {

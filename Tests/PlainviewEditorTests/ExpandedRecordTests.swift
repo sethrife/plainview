@@ -517,4 +517,31 @@ import PlainviewKit
         #expect(!list.collapse(line: 1))
         #expect(reports == 1)
     }
+
+    // MARK: Review fixes
+
+    @Test func anInvalidRecordStaysExpandedAfterASave() async throws {
+        let list = try await makeList()
+        var problems: [Diagnostic] = []
+        var changed: [(Int, String)] = []
+        list.onProblem = { problems.append($0) }
+        list.onLineChange = { changed.append(($0, $1)) }
+        list.expand(line: 1)
+        list.expandedRecord(ofLine: 1)!.text = "[\n  2,"
+        let saved = try #require(list.expandedSavedLines()[1])
+        #expect(saved == "[ 2,")
+        // As after a save that wrote the record joined.
+        var lines = LineList(file: try LineFile(data: Data(sample.replacingOccurrences(of: "[2]", with: saved).utf8)))
+        lines.scanAll()
+        list.replaceLines(lines, edits: LineEdits())
+        let record = try #require(list.expandedRecord(ofLine: 1))
+        #expect(record.original == saved)
+        #expect(record.isChanged)
+        // Saved as it is: nothing more to save.
+        #expect(list.expandedSavedLines().isEmpty)
+        #expect(!list.collapse(line: 1))
+        #expect(list.expandedRecord(ofLine: 1) != nil)
+        #expect(problems.first?.message.hasPrefix("Line 2:") == true)
+        #expect(changed.isEmpty)
+    }
 }
