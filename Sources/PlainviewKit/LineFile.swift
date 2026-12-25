@@ -25,6 +25,51 @@ public struct LineFile: Sendable {
         bodyStart = self.data.starts(with: [0xEF, 0xBB, 0xBF]) ? 3 : 0
     }
 
+    /// How the file is stored, when the record list can show it: UTF-8 or ASCII, with or without a byte order mark,
+    /// with LF or CRLF line endings, judged from its first megabyte as `TextFile.decode` would judge the whole file:
+    /// both kinds of line ending give `.mixed`, and no line break gives `.lf`. Nil otherwise, such as for UTF-16,
+    /// Latin 1, CR line endings, or control characters that text files don't hold.
+    public var listFormat: TextFormat? {
+        let utf16 = data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF])
+        let utf32 = data.starts(with: [0x00, 0x00, 0xFE, 0xFF])
+        guard !utf16, !utf32 else { return nil }
+        var end = min(data.count, bodyStart + (1 << 20))
+        // A character cut at the end of the sample isn't invalid: end the sample before it.
+        if end < data.count {
+            var back = 0
+            while back < 3, end > bodyStart, data[end] & 0xC0 == 0x80 { end -= 1; back += 1 }
+        }
+        let sample = data[bodyStart..<end]
+        guard String(validating: sample, as: UTF8.self) != nil else { return nil }
+        var lf = 0, crlf = 0, cr = 0
+        let isText = sample.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Bool in
+            var previousWasCR = false
+            for byte in bytes {
+                if byte < 0x20 {
+                    switch byte {
+                    case 0x0A: if previousWasCR { crlf += 1; cr -= 1 } else { lf += 1 }
+                    case 0x0D: cr += 1
+                    case 0x09, 0x0B, 0x0C, 0x1B: break
+                    default: return false   // as in `TextFile.decode`, a control character means it isn't text
+                    }
+                }
+                previousWasCR = byte == 0x0D
+            }
+            return true
+        }
+        guard isText else { return nil }
+        // A carriage return last in a sample cut short may be half of a CRLF.
+        if end < data.count, sample.last == 0x0D, data[end] == 0x0A { cr -= 1; crlf += 1 }
+        let lineEnding: TextFormat.LineEnding
+        switch (lf > 0, crlf > 0, cr > 0) {
+        case (_, false, false): lineEnding = .lf
+        case (false, true, false): lineEnding = .crlf
+        case (false, false, true): return nil   // CR line endings: the list splits lines at LF only
+        default: lineEnding = .mixed
+        }
+        return TextFormat(encoding: .utf8, byteOrderMark: bodyStart == 3 ? [0xEF, 0xBB, 0xBF] : [], lineEnding: lineEnding)
+    }
+
     /// The offset just after each `\n` in `range`, which is kept within the body.
     public func lineBreaks(in range: Range<Int>) -> [UInt32] {
         let lower = max(range.lowerBound, bodyStart)

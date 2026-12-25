@@ -126,6 +126,23 @@ extension LineSearchTests {
         #expect(elapsed < .seconds(8))   // 1.5 s alone in a debug build: String's search, as NSString's differs
     }
 
+    @Test func searchingReadsChangedLines() throws {
+        let list = try lines("{\"n\":\"Ada\"}\n{\"n\":\"Bo\"}\n")
+        var edits = LineEdits()
+        edits.replace(line: 0, with: "{\"n\":\"Cy\"}", original: list.text(ofLine: 0))
+        edits.replace(line: 1, with: "{\"n\":\"ada\"}", original: list.text(ofLine: 1))
+        #expect(LineSearch.lines(containing: "ada", in: list, edits: edits) == [LineMatch(line: 1, range: NSRange(location: 6, length: 3))])
+    }
+
+    @Test func changedLinesCountTowardTheLimit() throws {
+        let list = try lines("a\nb\na\nb\n")
+        var edits = LineEdits()
+        edits.replace(line: 1, with: "xa", original: "b")
+        edits.replace(line: 3, with: "a", original: "b")
+        #expect(LineSearch.lines(containing: "a", in: list, edits: edits, limit: 3).map(\.line) == [0, 1, 2])
+        #expect(LineSearch.lines(containing: "A", in: list, edits: edits).map(\.range.location) == [0, 1, 0, 0])
+    }
+
     @Test func searchingIsFast() throws {
         let line = Array(#"{"id":12345,"name":"Ada Lovelace","tags":["x","y"],"note":"nothing to see here"}"#.utf8) + [0x0A]
         let data = Data((0..<500_000).flatMap { _ in line })   // 42 MB

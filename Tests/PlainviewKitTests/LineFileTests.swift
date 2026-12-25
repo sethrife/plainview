@@ -133,3 +133,32 @@ extension LineFileTests {
         }
     }
 }
+
+extension LineFileTests {
+    @Test func listFormatsAreFoundFromTheStartOfTheFile() throws {
+        #expect(try LineFile(data: Data("{}\n[]\n".utf8)).listFormat == TextFormat(encoding: .utf8, byteOrderMark: [], lineEnding: .lf))
+        #expect(try LineFile(data: Data("{}\r\n".utf8)).listFormat?.lineEnding == .crlf)
+        #expect(try LineFile(data: Data([0xEF, 0xBB, 0xBF] + Array("x\n".utf8))).listFormat?.byteOrderMark == [0xEF, 0xBB, 0xBF])
+        #expect(try LineFile(data: Data([0xFF, 0xFE, 0x41, 0x00, 0x0A, 0x00])).listFormat == nil)   // UTF-16
+        #expect(try LineFile(data: Data([0x41, 0xE9, 0x0A])).listFormat == nil)   // Latin 1
+        #expect(try LineFile(data: Data("no break".utf8)).listFormat?.lineEnding == .lf)
+        #expect(try LineFile(data: Data("a\rb\r".utf8)).listFormat == nil)   // CR only
+    }
+
+    /// The same calls as `TextFile.decode`, where both read the file.
+    @Test func listFormatsAgreeWithDecoding() throws {
+        #expect(try LineFile(data: Data()).listFormat == .standard)
+        #expect(try LineFile(data: Data([0xEF, 0xBB, 0xBF])).listFormat?.byteOrderMark == [0xEF, 0xBB, 0xBF])
+        #expect(try LineFile(data: Data("a\nb\r\n".utf8)).listFormat?.lineEnding == .mixed)
+        #expect(try LineFile(data: Data("a\u{0}b\n".utf8)).listFormat == nil)   // binary
+        #expect(try LineFile(data: Data("\t\u{1B}[0m\u{0C}\n".utf8)).listFormat == .standard)
+    }
+
+    @Test func aCharacterCutByTheSampleIsNotInvalid() throws {
+        // "é" is two bytes; put its first byte last in the first megabyte.
+        let bytes = Array(repeating: UInt8(0x61), count: (1 << 20) - 1) + Array("é\n".utf8)
+        #expect(try LineFile(data: Data(bytes)).listFormat == .standard)
+        let bad = Array(repeating: UInt8(0x61), count: (1 << 20) - 1) + [0xE9, 0x0A]
+        #expect(try LineFile(data: Data(bad)).listFormat == nil)
+    }
+}
