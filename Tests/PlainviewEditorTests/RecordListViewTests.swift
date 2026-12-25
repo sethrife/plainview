@@ -300,6 +300,23 @@ import PlainviewKit
         #expect(!reported)
     }
 
+    @Test func aSearchDropsMatchesOnLinesThatAreGone() async throws {
+        let list = try makeList("[1]\n[2]\n[\"bad\"]")
+        #expect(await scanned(list))
+        list.searcher = Self.slowSearch
+        list.showFind()
+        let search = Task { await list.find("bad") }
+        try await Task.sleep(for: .milliseconds(50))
+        // As after a save that left the file a line shorter, while the search was running.
+        var lines = LineList(file: try LineFile(data: Data("[1]\n[2]\n".utf8)))
+        lines.scanAll()
+        list.replaceLines(lines, edits: LineEdits())
+        await search.value
+        #expect(list.findBar.count.stringValue == "Not found")
+        #expect(list.highlight == nil)
+        #expect(list.selectedLine == nil)
+    }
+
     @Test func newLinesDuringTheScanEndIt() async throws {
         // Too large to scan at once: the save's complete list arrives first.
         let count = 1_100_000

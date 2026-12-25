@@ -22,6 +22,12 @@ public struct LineChecker: Sendable {
         /// Every error and warning found, including those not kept.
         public var errors = 0
         public var warnings = 0
+
+        public init(problems: [LineProblem] = [], errors: Int = 0, warnings: Int = 0) {
+            self.problems = problems
+            self.errors = errors
+            self.warnings = warnings
+        }
     }
 
     public let expander: any RecordExpander

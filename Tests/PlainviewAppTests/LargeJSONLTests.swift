@@ -325,6 +325,20 @@ extension AppTests {
             #expect(list.lines.file.id == file)
         }
 
+        @Test func lateProblemsOnALineThatIsGoneAreDropped() async throws {
+            let (_, window) = try open(Self.contents(clean: true))
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { list.lines.isComplete })
+            #expect(await waitUntil { !window.status.isChecking })
+            let problem = { (line: Int) in
+                LineProblem(line: line, diagnostic: Diagnostic(range: NSRange(location: 0, length: 1), message: "Odd."))
+            }
+            window.showForTesting(LineChecker.Result(problems: [problem(1), problem(Self.recordCount)], errors: 2))
+            #expect(list.problems.keys.sorted() == [1])
+            #expect(window.status.diagnostics?.count == 1)
+            #expect(window.status.totalProblems == 1)
+        }
+
         @Test func aLargeDraftOfJSONLBecomesAList() async throws {
             let document = try testController.openDraft(text: Self.contents(clean: true), type: "jsonl", display: false)
             documents.append(document)

@@ -525,7 +525,22 @@ public final class DocumentWindowController: NSWindowController {
     /// The record list's checking, while it is the surface.
     var checkingForTesting: Task<Void, Never>? { surface is RecordListView ? validation : nil }
 
+    /// Shows a result of checking the record list's lines, as if it had just arrived.
+    func showForTesting(_ result: LineChecker.Result) {
+        if let list = surface as? RecordListView { show(result, in: list) }
+    }
+
+    /// Shows problems found, without those on lines the list no longer has, as after a save that left one line fewer
+    /// while the check ran.
     private func show(_ result: LineChecker.Result, in list: RecordListView) {
+        let count = list.lines.count
+        var result = result
+        if let last = result.problems.last, last.line >= count {
+            for problem in result.problems where problem.line >= count {
+                if problem.diagnostic.severity == .error { result.errors -= 1 } else { result.warnings -= 1 }
+            }
+            result.problems.removeAll { $0.line >= count }
+        }
         lineProblems = result.problems
         var byLine: [Int: Diagnostic] = [:]
         for problem in result.problems where byLine[problem.line]?.severity != .error {
