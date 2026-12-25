@@ -423,6 +423,102 @@ extension AppTests {
             #expect(window.surface === simplified)
         }
 
+        /// Opens a large text file with an edit, and chooses JSONL while its folder can't be written, so the save fails.
+        func failSavingForTheList() async throws -> (Document, DocumentWindowController) {
+            let (document, window) = try open(Self.contents(clean: true), name: "readonly.txt")
+            window.surface.textView.insertText("[0]\n", replacementRange: NSRange(location: 0, length: 0))
+            try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+            document.chooseType("jsonl")
+            #expect(await waitUntil { if case .saveFailed = document.problem { true } else { false } })
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+            // Waiting for the file to hold the text, the type menu shows the type chosen.
+            #expect(window.surface is LargeTextView)
+            #expect(window.status.typeID == "jsonl")
+            #expect(window.status.canChooseType)
+            return (document, window)
+        }
+
+        @Test func tryingAgainAfterTheSaveForTheListFailedShowsTheList() async throws {
+            let (document, window) = try await failSavingForTheList()
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+            document.retrySave()
+            #expect(await waitUntil { window.surface is RecordListView })
+            #expect(window.status.typeID == "jsonl")
+            #expect(document.problem == nil)
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { list.lines.isComplete })
+            #expect(list.lines.text(ofLine: 0) == "[0]")
+        }
+
+        @Test func aLaterAutosaveAfterTheSaveForTheListFailedShowsTheList() async throws {
+            let (document, window) = try await failSavingForTheList()
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+            window.surface.textView.insertText("[1]\n", replacementRange: NSRange(location: 0, length: 0))
+            #expect(window.surface is LargeTextView)
+            #expect(window.status.typeID == "jsonl")
+            #expect(await waitUntil { window.surface is RecordListView })
+            #expect(window.status.typeID == "jsonl")
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { list.lines.isComplete })
+            #expect(list.lines.text(ofLine: 0) == "[1]")
+            #expect(list.lines.text(ofLine: 1) == "[0]")
+        }
+
+        /// Opens a large text file with an edit, changes the file on disk, and chooses JSONL, which then waits.
+        func chooseJSONLOverAChangeOnDisk(settings: AppSettings? = nil) async throws -> (Document, DocumentWindowController) {
+            let document = try write(Data(Self.contents(clean: true).utf8), name: "changed.txt")
+            let window = if let settings { DocumentWindowController(document: document, settings: settings) } else {
+                DocumentWindowController(document: document)
+            }
+            document.addWindowController(window)
+            window.surface.textView.insertText("[0]\n", replacementRange: NSRange(location: 0, length: 0))
+            try await Task.sleep(for: .milliseconds(50))
+            try Data(Self.contents().utf8).write(to: try #require(document.fileURL))
+            document.checkDisk()
+            #expect(document.problem == .changedOnDisk)
+            document.chooseType("jsonl")
+            #expect(window.surface is LargeTextView)
+            #expect(window.status.typeID == "jsonl")
+            return (document, window)
+        }
+
+        @Test func usingTheirVersionAfterChoosingJSONLShowsTheList() async throws {
+            let (document, window) = try await chooseJSONLOverAChangeOnDisk()
+            document.useDiskVersion()
+            #expect(document.problem == nil)
+            let list = try #require(window.surface as? RecordListView)
+            #expect(window.status.typeID == "jsonl")
+            #expect(await waitUntil { list.lines.isComplete })
+            #expect(list.lines.text(ofLine: 0) == Self.record(0))
+            #expect(list.lines.text(ofLine: 4) == "{bad}")
+        }
+
+        @Test func keepingMineAfterChoosingJSONLShowsTheListOnceSaved() async throws {
+            let (document, window) = try await chooseJSONLOverAChangeOnDisk()
+            document.keepMine()
+            #expect(await waitUntil { window.surface is RecordListView })
+            #expect(window.status.typeID == "jsonl")
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { list.lines.isComplete })
+            #expect(list.lines.text(ofLine: 0) == "[0]")
+        }
+
+        @Test func aSettingsChangeWhileWaitingForTheListChangesOnlyTheSettings() async throws {
+            let name = "plainview-tests-\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: name))
+            defer { defaults.removePersistentDomain(forName: name) }
+            let settings = AppSettings(defaults: defaults)
+            let (document, window) = try await chooseJSONLOverAChangeOnDisk(settings: settings)
+            let simplified = try #require(window.surface as? LargeTextView)
+            settings.fontSize = 20
+            #expect(await waitUntil { simplified.textView.font?.pointSize == 20 })
+            try await Task.sleep(for: .milliseconds(200))
+            #expect(window.surface === simplified)
+            #expect(window.status.typeID == "jsonl")
+            #expect(document.problem == .changedOnDisk)
+            #expect(simplified.textView.string.hasPrefix("[0]\n"))
+        }
+
         @Test func choosingJSONLOverAChangeOnDiskKeepsTheSimplifiedView() async throws {
             let (document, window) = try open(Self.contents(clean: true), name: "changed.txt")
             window.surface.textView.insertText("[0]\n", replacementRange: NSRange(location: 0, length: 0))

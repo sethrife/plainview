@@ -82,7 +82,7 @@ public final class DocumentWindowController: NSWindowController {
 
         actions.showFirstProblem = { [weak self] in self?.showFirstProblem() }
         document.onTypeChange = { [weak self] in self?.applyType() }
-        document.onStateChange = { [weak self] in self?.refreshStatus() }
+        document.onStateChange = { [weak self] in self?.stateChanged() }
         document.onReload = { [weak self] in self?.reload() }
         connectSurface()
         observeSettings()
@@ -321,8 +321,26 @@ public final class DocumentWindowController: NSWindowController {
     /// The bundle whose language features are in use. Large files have none, including in the record list.
     var bundle: (any LanguageBundle)? { surface is EditorView ? source.bundle : nil }
 
-    /// The file type shown, including for the record list, which has none of the language features yet.
-    var typeBundle: (any LanguageBundle)? { surface is LargeTextView ? nil : source.bundle }
+    /// The file type shown, including for the record list, which has none of the language features yet,
+    /// and for the simplified view while it waits to become the list.
+    var typeBundle: (any LanguageBundle)? { surface is LargeTextView && !isWaitingForList ? nil : source.bundle }
+
+    /// Whether the simplified view shows only until the file holds the text: the type chosen makes a record list,
+    /// but unsaved edits or a change on disk keep it from reading the file.
+    ///
+    /// While it waits, the view becomes the list as soon as the file holds the text, when the document's state
+    /// changes: after any save that works (the save for the list, Try Again, Keep Mine then saved, an autosave)
+    /// or Use Their Version. Choosing the type again, or turning it back on in Settings, tries the save again.
+    /// Nothing else switches it; other Settings changes only apply the settings.
+    private var isWaitingForList: Bool {
+        currentKind == .simplified && surfaceKind(ignoringEdits: true) == .list
+    }
+
+    /// After the document's problem changes, including after every save that works.
+    private func stateChanged() {
+        refreshStatus()
+        if !isClosed, currentKind == .simplified, surfaceKind() == .list { applyType() }
+    }
 
     private func applyType() {
         guard !isClosed else { return }
@@ -358,7 +376,7 @@ public final class DocumentWindowController: NSWindowController {
     static let typeDidChange = Notification.Name("PlainviewTypeDidChange")
 
     /// Saves unsaved edits so the record list, which reads the file, can show them. Once only: a save that fails,
-    /// or a change on disk, leaves the simplified view.
+    /// or a change on disk, leaves the simplified view waiting for the file to hold the text (see `isWaitingForList`).
     private func saveForList() {
         guard !isSavingForList, source.hasUnautosavedChanges, source.problem != .changedOnDisk else { return }
         isSavingForList = true
