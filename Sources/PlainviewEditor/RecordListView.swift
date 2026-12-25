@@ -53,7 +53,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     /// Whether the user can't change records: the row's button and the keys expand, collapse and delete nothing, and
     /// no record's text can be typed in, such as while Format runs. `expand(line:)` and `collapse(line:)` still work.
     public var isReadOnly = false {
-        didSet { for record in records.values { record.editor.textView.isEditable = !isReadOnly } }
+        didSet { for record in records.values { record.isReadOnly = isReadOnly } }
     }
     /// The query of the last search, while its matches are shown. Typing in a record finds it again there.
     var shownQuery: String?
@@ -114,7 +114,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     /// The first selected line, zero-based, or nil when none is.
     public var selectedLine: Int? { tableView.selectedRow >= 0 ? rows.place(ofRow: tableView.selectedRow).line : nil }
     /// A line, zero-based, to select once scanning reaches it, or ends. Nil when no line is waiting.
-    public private(set) var pendingLine: Int? {
+    public internal(set) var pendingLine: Int? {
         didSet { if pendingLine != oldValue { onPendingLineChange?(pendingLine) } }
     }
     /// Called when a line starts waiting for the scan, from `select(line:)`, and with nil once it is selected,
@@ -618,80 +618,100 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     /// The most bytes Copy puts on the pasteboard.
     public static let copyLimit = 64 << 20
 
-    /// The selected lines, with their changes. A run of unchanged rows is copied as slices of the files its lines are
-    /// read from, one for each stretch of lines next to each other in a file, with the line ends between those rows,
-    /// `\r\n` or `\n`, and the slices joined with `\n`; a run with a changed row is its rows' texts joined with `\n`,
-    /// and runs apart are joined with `\n`. Nil when that is more than `limit` bytes in all.
-    /// Changed expanded records count as changed lines, copied as they would be saved (`expandedSavedLines()`).
+    /// The selected lines, with their changes. A run of rows is copied as pieces: stretches of lines next to each other
+    /// in a file, as its bytes, line ends and all, and lines of new text, which changed expanded records count as,
+    /// copied as they would be saved (`expandedSavedLines()`). Pieces of a run are joined with the ending of the file
+    /// line before the join, `\r\n` or `\n`, or for a line without one (new text, or a last line without a break),
+    /// with the ending new lines get in this file (`LineList.defaultEnding`), as a save would write them. Runs apart are
+    /// joined with `\n`. Nil when that is more than `limit` bytes in all, which is found piece by piece, so a huge
+    /// selection, such as Select All, is refused without measuring it all.
     public func copiedText(limit: Int = copyLimit) -> String? {
         let saved = records.isEmpty ? [:] : expandedSavedLines()
-        let changed = saved.isEmpty ? edits.changedLines : Set(edits.changedLines).union(saved.keys).sorted()
-        let runs = selectedLines.rangeView.map { run in
-            (lines: run, slices: Self.contains(changed, anyOf: run) ? nil : slices(of: run))
+        let newEnding = lines.defaultEnding
+        var runs: [[CopiedPiece]] = []
+        var size = 0
+        for run in selectedLines.rangeView {
+            if !runs.isEmpty { size += 1 }
+            let pieces = pieces(of: run, saved: saved, newEnding: newEnding)
+            for (index, piece) in pieces.enumerated() {
+                size += piece.size + (index < pieces.count - 1 ? piece.ending.count : 0)
+                if size > limit { return nil }
+            }
+            runs.append(pieces)
         }
-        var size = max(0, runs.count - 1)
-        for run in runs {
-            if let slices = run.slices {
-                size += slices.reduce(max(0, slices.count - 1)) { $0 + $1.size }
-            } else {
-                // Checked on every row, so a huge selection, such as Select All, is refused without measuring it all.
-                size += run.lines.count - 1
-                for line in run.lines {
-                    size += (saved[line] ?? edits.replacement(ofLine: line))?.utf8.count
-                        ?? edits.place(ofLine: line, in: lines).map { $0.list.byteRange(ofLine: $0.line).count } ?? 0
-                    if size > limit { return nil }
+        // One buffer, decoded once: every piece is whole lines, so no character is split between pieces.
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(size)
+        for (index, pieces) in runs.enumerated() {
+            if index > 0 { bytes.append(0x0A) }
+            for (number, piece) in pieces.enumerated() {
+                switch piece.content {
+                case .bytes(let data, let range): bytes.append(contentsOf: data[range])
+                case .text(let text): bytes.append(contentsOf: text.utf8)
                 }
+                if number < pieces.count - 1 { bytes.append(contentsOf: piece.ending) }
             }
-            if size > limit { return nil }
         }
-        return runs.map { run in
-            guard let slices = run.slices else {
-                return run.lines.map { saved[$0] ?? edits.text(ofLine: $0, in: lines) }.joined(separator: "\n")
-            }
-            return slices.map(\.text).joined(separator: "\n")
-        }.joined(separator: "\n")
+        return String(decoding: bytes, as: UTF8.self)
     }
 
-    /// A stretch of a run of copied rows: the bytes of lines next to each other in a file, from the start of the first
-    /// to the end of the last, with the line ends between; or a line of new text.
-    private enum Slice {
-        case bytes(LineFile, Range<Int>)
-        case text(String)
+    /// A piece of a run of copied rows (`copiedText(limit:)`), and the line ending that follows it when more follows.
+    private struct CopiedPiece {
+        enum Content {
+            /// Lines next to each other in a file: their bytes, from the start of the first to the end of the last.
+            case bytes(Data, Range<Int>)
+            /// A line of new text, or a changed expanded record's saved line.
+            case text(String)
+        }
+
+        let content: Content
+        let ending: Data
 
         var size: Int {
-            switch self {
+            switch content {
             case .bytes(_, let range): range.count
             case .text(let text): text.utf8.count
             }
         }
-
-        var text: String {
-            switch self {
-            case .bytes(let file, let range): String(decoding: file.data[range], as: UTF8.self)
-            case .text(let text): text
-            }
-        }
     }
 
-    /// A run of lines as stretches of the files they are read from (`Slice`).
-    private func slices(of run: Range<Int>) -> [Slice] {
-        edits.segments(in: lines, for: run).map { segment in
+    /// A run of lines as pieces: the stretches of the files they are read from, split around the lines of changed
+    /// expanded records (`saved`), and lines of new text.
+    private func pieces(of run: Range<Int>, saved: [Int: String], newEnding: Data) -> [CopiedPiece] {
+        func ending(_ list: LineList, _ line: Int) -> Data {
+            let ending = list.ending(ofLine: line)
+            return ending.isEmpty ? newEnding : ending
+        }
+        func ending(of origin: LineOrigin?) -> Data {
+            guard let (list, line) = origin?.place(in: lines) else { return newEnding }
+            return ending(list, line)
+        }
+        func bytes(_ list: LineList, _ range: Range<Int>) -> CopiedPiece {
+            let start = list.byteRange(ofLine: range.lowerBound).lowerBound
+            let end = list.byteRange(ofLine: range.upperBound - 1).upperBound
+            return CopiedPiece(content: .bytes(list.file.data, start..<end), ending: ending(list, range.upperBound - 1))
+        }
+        let savedLines = saved.keys.filter(run.contains).sorted()
+        var result: [CopiedPiece] = []
+        var line = run.lowerBound
+        for segment in edits.segments(in: lines, for: run) {
             switch segment {
+            case .text(let text, let origin):
+                result.append(CopiedPiece(content: .text(saved[line] ?? text), ending: ending(of: origin)))
+                line += 1
             case .lines(let list, let range):
-                .bytes(list.file, list.byteRange(ofLine: range.lowerBound).lowerBound..<list.byteRange(ofLine: range.upperBound - 1).upperBound)
-            case .text(let text, _): .text(text)
+                var from = range.lowerBound
+                for savedLine in savedLines where savedLine >= line && savedLine < line + range.count {
+                    let at = range.lowerBound + savedLine - line
+                    if at > from { result.append(bytes(list, from..<at)) }
+                    result.append(CopiedPiece(content: .text(saved[savedLine]!), ending: ending(list, at)))
+                    from = at + 1
+                }
+                if from < range.upperBound { result.append(bytes(list, from..<range.upperBound)) }
+                line += range.count
             }
         }
-    }
-
-    /// Whether the sorted `lines` hold any line in `range`.
-    private static func contains(_ lines: [Int], anyOf range: Range<Int>) -> Bool {
-        var low = 0, high = lines.count
-        while low < high {
-            let middle = (low + high) / 2
-            if lines[middle] < range.lowerBound { low = middle + 1 } else { high = middle }
-        }
-        return low < lines.count && lines[low] < range.upperBound
+        return result
     }
 }
 

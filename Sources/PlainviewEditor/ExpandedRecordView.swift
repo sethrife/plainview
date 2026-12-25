@@ -22,7 +22,7 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
     public internal(set) var isChanged: Bool
     /// The record's first problem, named with its line ("Line 4: …"), or nil when it has none.
     public internal(set) var problem: Diagnostic?
-    private let ownUndo = UndoManager()
+    private let ownUndo = RecordUndoManager()
     private var focusObservation: NSKeyValueObservation?
     /// The check of the text waiting for a pause in typing, or running (`RecordListView`).
     var validation: Task<Void, Never>?
@@ -89,6 +89,16 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
     }
 
     public override var undoManager: UndoManager? { ownUndo }
+
+    /// Whether the text can't be changed: not by typing, nor by undo and redo of the typing before, which stay for when
+    /// it can again (`RecordListView.isReadOnly`).
+    var isReadOnly: Bool {
+        get { ownUndo.isBlocked }
+        set {
+            ownUndo.isBlocked = newValue
+            editor.textView.isEditable = !newValue
+        }
+    }
 
     public override var wantsUpdateLayer: Bool { true }
 
@@ -197,5 +207,28 @@ final class RecordTextView: NSTextView {
 
     override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
         listAction(item) != nil || super.validateUserInterfaceItem(item)
+    }
+}
+
+/// A record's own undo, which does nothing, and offers nothing, while the record is read-only.
+final class RecordUndoManager: UndoManager {
+    var isBlocked = false
+
+    override var canUndo: Bool { !isBlocked && super.canUndo }
+    override var canRedo: Bool { !isBlocked && super.canRedo }
+
+    override func undo() {
+        guard !isBlocked else { return }
+        super.undo()
+    }
+
+    override func redo() {
+        guard !isBlocked else { return }
+        super.redo()
+    }
+
+    override func undoNestedGroup() {
+        guard !isBlocked else { return }
+        super.undoNestedGroup()
     }
 }

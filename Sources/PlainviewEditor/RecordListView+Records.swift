@@ -107,12 +107,15 @@ extension RecordListView {
 
     /// Lines were removed and added (`move`), and `edits` is the document now. Records of removed lines must be dropped
     /// first (`dropRecord(ofLine:)`), keeping what was typed in them where undo wants it; any left are dropped here.
-    /// Moves the expanded records, the problems, the highlight, the matches and the selection with their lines, shows
-    /// every row again and finds the last search again.
+    /// Moves the expanded records, the problems, the highlight, the matches, the selection and a line waiting for the
+    /// scan with their lines, shows every row again and finds the last search again. It doesn't call `onRecordsChange`:
+    /// the caller changed the document, and says so itself.
     public func move(_ move: LineMove, edits: LineEdits) {
         guard !isClosed else { return }
         // Read while the table's rows are those of `rows`.
         let selected = Self.lines(selectedLines, movedBy: move)
+        // Choosing rows drops a line waiting for the scan: it is put back, moved, after the selection below.
+        let waiting = pendingLine.flatMap(move.line(for:))
         for line in records.keys where move.line(for: line) == nil { dropRecord(ofLine: line, updatesTable: false) }
         let moved = records.values.map { record in
             record.line = move.line(for: record.line)!
@@ -133,6 +136,7 @@ extension RecordListView {
         tableView.reloadData()
         updateGutter(rowCount: lineCount)
         tableView.selectRowIndexes(rowsShowing(selected), byExtendingSelection: false)
+        pendingLine = waiting
         layoutRecords()
         searchAgain()
     }
@@ -140,16 +144,21 @@ extension RecordListView {
     /// Where `lines` go in a move, range by range, so a huge selection costs no more than a few.
     static func lines(_ lines: IndexSet, movedBy move: LineMove) -> IndexSet {
         guard !move.removed.isEmpty || !move.inserted.isEmpty else { return lines }
-        var kept = lines
-        for range in move.removed { kept.remove(integersIn: range) }
+        let kept = lines.subtracting(Self.indexSet(of: move.removed))
         // Lines next to each other stay in order, with only added lines coming between them.
         var result = IndexSet()
         for run in kept.rangeView {
             guard let first = move.line(for: run.lowerBound), let last = move.line(for: run.upperBound - 1) else { continue }
             result.insert(integersIn: first...last)
         }
-        for range in move.inserted { result.remove(integersIn: range) }
-        return result
+        return result.subtracting(Self.indexSet(of: move.inserted))
+    }
+
+    /// Sorted ranges apart as one set, each added after the last.
+    private static func indexSet(of ranges: [Range<Int>]) -> IndexSet {
+        var set = IndexSet()
+        for range in ranges { set.insert(integersIn: range) }
+        return set
     }
 
     /// The rows of `lines`: each line's own row, without the filler rows of its record.
@@ -168,7 +177,7 @@ extension RecordListView {
     private func add(line: Int, original: String, text: String, isChanged: Bool) {
         let record = ExpandedRecordView(line: line, original: original, text: text, isChanged: isChanged,
                                         grammar: grammar, font: font, indentWidth: options().tabWidth)
-        record.editor.textView.isEditable = !isReadOnly
+        record.isReadOnly = isReadOnly
         record.onTextChange = { [weak self, weak record] in
             guard let self, let record else { return }
             textChanged(in: record)
