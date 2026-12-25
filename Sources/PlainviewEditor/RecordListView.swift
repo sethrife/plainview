@@ -478,8 +478,12 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         var size = max(0, runs.count - 1)
         for run in runs {
             if run.isChanged {
-                for line in run.lines { size += edits.replaced[line]?.utf8.count ?? lines.byteRange(ofLine: line).count }
+                // Checked on every row, so a huge selection, such as Select All, is refused without measuring it all.
                 size += run.lines.count - 1
+                for line in run.lines {
+                    size += edits.replaced[line]?.utf8.count ?? lines.byteRange(ofLine: line).count
+                    if size > limit { return nil }
+                }
             } else {
                 size += bytes(of: run.lines).count
             }

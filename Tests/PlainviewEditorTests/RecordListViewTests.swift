@@ -443,6 +443,25 @@ import PlainviewKit
         #expect(RecordListView.copyLimit == 64 << 20)
     }
 
+    @Test func copyRefusesTooMuchTextWithAChangedRowAtOnce() async throws {
+        // Select All in a large file with one changed row: refused as soon as the limit is passed,
+        // not after measuring every row.
+        let count = 3_000_000
+        let list = try makeList(String(repeating: "[1]\n", count: count))
+        var lines = LineList(file: list.lines.file)
+        lines.scanAll()
+        list.replaceLines(lines, edits: LineEdits())
+        var edits = LineEdits()
+        edits.replace(line: 0, with: "[0]", original: "[1]")
+        list.edits = edits
+        list.tableView.selectAll(nil)
+        #expect(list.tableView.selectedRowIndexes.count == count)
+        let clock = ContinuousClock()
+        let start = clock.now
+        #expect(list.copiedText(limit: 100) == nil)
+        #expect(clock.now - start < .milliseconds(20))
+    }
+
     @Test func copyIsOffWithNothingSelected() async throws {
         let list = try makeList()
         #expect(await scanned(list))
