@@ -223,9 +223,10 @@ public final class Document: NSDocument {
         return bundle?.recordExpander != nil && size > DocumentWindowController.largeFileLimit
     }
 
-    /// A file's size as it is now, or `Int.max` when it can't be read, leaving the file itself to say.
+    /// A file's size as it is now, or `Int.max` when it can't be read, leaving the file itself to say. A symbolic
+    /// link gives the size of the file it points to, as mapping it does.
     private nonisolated static func fileSize(of url: URL) -> Int {
-        var url = url
+        var url = url.resolvingSymlinksInPath()
         url.removeAllCachedResourceValues()
         return (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? Int.max
     }
@@ -468,7 +469,9 @@ public final class Document: NSDocument {
     /// written; the date is read after the copy is made, so a change made before the copy shows as another date.
     private func linesSaved(_ snapshot: LineSnapshot, output: LineFileWriter.Output, writtenDate: Date?, at url: URL) {
         guard let file = try? LineFile(cloneOf: url) else {
-            // The old file stays mapped, with every change relative to it: save them all again.
+            // The old file stays mapped, with every change relative to it: save them all again. The disk now
+            // holds what was written, not the mapped file, so nothing may mark the document clean until then.
+            isDiskUnknown = true
             markEdited()
             return
         }

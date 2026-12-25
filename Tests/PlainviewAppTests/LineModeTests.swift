@@ -49,6 +49,17 @@ extension AppTests {
             #expect(lines.count == Self.recordCount)
         }
 
+        @Test func largeJSONLOpenedThroughALinkIsMapped() throws {
+            let target = folder.appending(path: "target.jsonl")
+            try Data(Self.contents.utf8).write(to: target)
+            let link = folder.appending(path: "link.jsonl")
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+            let document = try Document(contentsOf: link, ofType: "public.data")
+            opened.append(document)
+            #expect(document.isLineMode)
+            #expect(document.text.isEmpty)
+        }
+
         @Test func otherFilesAreDecodedAsBefore() throws {
             #expect(try !open("{\"a\":1}\n", name: "small.jsonl").isLineMode)
             #expect(try !open(Self.contents, name: "big.txt").isLineMode)
