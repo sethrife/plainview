@@ -718,8 +718,8 @@ public final class DocumentWindowController: NSWindowController {
         case #selector(collapseAll(_:)): return !list.expandedLines.isEmpty
         case #selector(expandRecord(_:)):
             guard list.expander != nil, let line = list.selectedLine, list.expandedRecord(ofLine: line) == nil,
-                  let lines = source.lines, line < lines.count else { return false }
-            return !source.lineEdits.text(ofLine: line, in: lines).allSatisfy(\.isWhitespace)
+                  let text = lineText(line, in: list) else { return false }
+            return !text.allSatisfy(\.isWhitespace)
         case #selector(collapseRecord(_:)): return list.selectedLine.flatMap(list.expandedRecord(ofLine:)) != nil
         case #selector(goToLine(_:)): return window?.attachedSheet == nil
         default: return true
@@ -735,6 +735,14 @@ public final class DocumentWindowController: NSWindowController {
         let original: String
         let text: String
         let isChanged: Bool
+    }
+
+    /// The text of a line of the list as the document has it now, with its changes; nil past the lines the list has
+    /// found. The list's lines map the document's file, and may have been scanned further: the document's are only
+    /// complete once the list's scan ends (`linesScanned`), and until then may not reach the line at all.
+    private func lineText(_ line: Int, in list: RecordListView) -> String? {
+        guard line >= 0, line < list.lines.count, list.lines.file.id == source.lines?.file.id else { return nil }
+        return source.lineEdits.text(ofLine: line, in: list.lines)
     }
 
     /// Expands a record in the list, as one undo step that collapses it again.
@@ -754,12 +762,12 @@ public final class DocumentWindowController: NSWindowController {
     /// record stays expanded, and the first one's problem shows. Nothing collapsed makes no undo step.
     @discardableResult
     private func collapseRecords(_ lines: [Int], actionName: String) -> Bool {
-        guard let list = surface as? RecordListView, let fileLines = source.lines else { return false }
+        guard let list = surface as? RecordListView else { return false }
         var collapsed: [CollapsedRecord] = []
         heldProblems = []
         for line in lines {
-            guard let record = list.expandedRecord(ofLine: line), line < fileLines.count else { continue }
-            let before = CollapsedRecord(line: line, lineText: source.lineEdits.text(ofLine: line, in: fileLines),
+            guard let record = list.expandedRecord(ofLine: line), let lineText = lineText(line, in: list) else { continue }
+            let before = CollapsedRecord(line: line, lineText: lineText,
                                          original: record.original, text: record.text, isChanged: record.isChanged)
             if changingRecords({ list.collapse(line: line) }) { collapsed.append(before) }
         }
@@ -780,11 +788,12 @@ public final class DocumentWindowController: NSWindowController {
     /// Undoes collapsing records: each line gets its text from before again, set against the file mapped now, which a
     /// save may have replaced since, and each record comes back as it was. Its undo collapses them again.
     private func restoreRecords(_ collapsed: [CollapsedRecord], actionName: String) {
-        guard let list = surface as? RecordListView, let lines = source.lines else { return }
+        guard let list = surface as? RecordListView else { return }
         var restored: [Int] = []
         var changed = false
-        for record in collapsed where record.line < lines.count {
-            if source.lineEdits.text(ofLine: record.line, in: lines) != record.lineText {
+        for record in collapsed {
+            guard let text = lineText(record.line, in: list) else { continue }
+            if text != record.lineText {
                 source.replaceLine(record.line, with: record.lineText)
                 changed = true
             }

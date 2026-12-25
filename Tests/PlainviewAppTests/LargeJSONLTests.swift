@@ -1057,6 +1057,33 @@ extension AppTests {
             #expect(document.lineEdits.isEmpty)
         }
 
+        @Test func recordsCollapseAndComeBackBeforeTheScanEnds() async throws {
+            let (document, window) = try open(String(repeating: Self.contents(clean: true), count: 20))   // about 100 MB
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { list.lines.count > 10 })
+            let isComplete = list.lines.isComplete
+            try #require(!isComplete)
+            // The document has its lines once the scan ends. Expectations here leave out the list, which is large.
+            let documentLines = document.lines?.count
+            #expect(documentLines == 0)
+            list.select(line: 3)
+            let canExpand = window.isAvailable(#selector(DocumentWindowController.expandRecord(_:)))
+            #expect(canExpand)
+            window.expandRecord(line: 3)
+            endEvent()
+            list.expandedRecord(ofLine: 3)!.text = "{\"id\":3}"
+            window.collapseRecord(line: 3)
+            endEvent()
+            let collapsed = list.expandedRecord(ofLine: 3) == nil
+            #expect(collapsed)
+            #expect(document.lineEdits.replaced[3] == "{\"id\":3}")
+            document.undoManager?.undo()
+            endEvent()
+            let restored = list.expandedRecord(ofLine: 3)?.text
+            #expect(restored == "{\"id\":3}")
+            #expect(document.lineEdits.isEmpty)
+        }
+
         @Test func aDraftsTitleFollowsItsFirstLine() async throws {
             let document = try testController.openDraft(text: Self.contents(clean: true), type: "jsonl", display: false)
             documents.append(document)
