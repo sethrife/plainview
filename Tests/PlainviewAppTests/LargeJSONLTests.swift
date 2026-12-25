@@ -877,11 +877,88 @@ extension AppTests {
             _ = try await list(window)
             window.expandRecord(line: 0)
             endEvent()
+            // The title bar too: AppKit marks the window edited when an undo step is registered.
+            #expect(window.window?.isDocumentEdited == false)
             window.collapseRecord(line: 0)
             endEvent()
             #expect(!document.isDocumentEdited)
+            #expect(window.window?.isDocumentEdited == false)
             document.undoManager?.undo()
+            endEvent()
             #expect(!document.isDocumentEdited)
+            #expect(window.window?.isDocumentEdited == false)
+        }
+
+        @Test func undoStepsWithoutChangesLeaveTheTitleBarUnedited() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let records = try await list(window)
+            window.expandRecord(line: 0)
+            // What AppKit does when the event's undo group closes, and after Undo and Redo.
+            document.updateChangeCount(.changeDone)
+            #expect(!document.appKitCountsAnEdit)
+            document.undoManager?.undo()
+            document.updateChangeCount(.changeUndone)
+            #expect(!document.appKitCountsAnEdit)
+            document.undoManager?.redo()
+            document.updateChangeCount(.changeRedone)
+            #expect(!document.appKitCountsAnEdit)
+            // A real change still shows.
+            records.expandedRecord(ofLine: 0)?.text = "{\"id\":0}"
+            window.collapseRecord(line: 0)
+            document.updateChangeCount(.changeDone)
+            #expect(document.appKitCountsAnEdit)
+        }
+
+        @Test func aSaveThatLeavesNothingToSaveClearsTheTitleBar() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            _ = try await list(window)
+            document.replaceLine(1, with: "{\"id\":1}")
+            // AppKit's count left behind, as by changes typed while a save writes.
+            document.countAppKitEditForTesting()
+            document.countAppKitEditForTesting()
+            await saved(document)
+            #expect(!document.hasUnautosavedChanges)
+            #expect(await waitUntil { !document.appKitCountsAnEdit })
+        }
+
+        @Test func undoingAnInvalidEditAfterItWasSavedEndsSaved() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let records = try await list(window)
+            window.expandRecord(line: 1)
+            let record = try #require(records.expandedRecord(ofLine: 1))
+            let original = record.text
+            record.text = "Z" + original
+            await saved(document)
+            #expect(try savedLine(document, 1).hasPrefix("Z{"))
+            record.text = original
+            // Typing pauses, then the save it asked for runs.
+            try await Task.sleep(for: .seconds(2.5))
+            #expect(!document.hasUnautosavedChanges)
+            #expect(try savedLine(document, 1).hasPrefix("{\"id\":1"))
+            #expect(!document.appKitCountsAnEdit)
+            #expect(window.window?.isDocumentEdited == false)
+        }
+
+        @Test func aSaveTellsTheWindowWhenNothingIsLeftToSave() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            _ = try await list(window)
+            document.replaceLine(1, with: "{\"id\":1}")
+            await saved(document)
+            // AppKit tells the window while the save ends, before the document counts it saved.
+            window.window?.isDocumentEdited = true
+            document.replaceLine(2, with: "{\"id\":2}")
+            await saved(document)
+            #expect(!document.hasUnautosavedChanges)
+            #expect(window.window?.isDocumentEdited == false)
+        }
+
+        @Test func typingBackWhatWasThereClearsTheTitleBar() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            _ = try await list(window)
+            #expect(!document.hasUnautosavedChanges)
+            document.countAppKitEditForTesting()
+            document.linesMayMatchDisk()
+            #expect(!document.appKitCountsAnEdit)
         }
 
         @Test func typingBackWhatWasThereLeavesTheDocumentUnedited() async throws {
