@@ -131,9 +131,11 @@ extension AppTests {
             }
         }
 
-        static func expected(changing line: Int, to text: String) -> String {
+        static func expected(changing line: Int, to text: String) -> String { expected([line: text]) }
+
+        static func expected(_ changes: [Int: String]) -> String {
             var expected = contents.split(separator: "\n", omittingEmptySubsequences: false)
-            expected[line] = Substring(text)
+            for (line, text) in changes { expected[line] = Substring(text) }
             return expected.joined(separator: "\n")
         }
 
@@ -167,16 +169,168 @@ extension AppTests {
             #expect(mapped.first != old)
         }
 
+        /// Runs `during` on the main thread once the next save has taken its snapshot, before that save finishes:
+        /// taking the snapshot asks for the expanded lines, and `during` is queued from there.
+        func duringNextSave(_ document: Document, expanded: @escaping () -> [Int: String] = { [:] },
+                            _ during: @escaping () -> Void) {
+            var first = true
+            document.expandedLinesSource = {
+                if first {
+                    first = false
+                    DispatchQueue.main.async { during() }
+                }
+                return expanded()
+            }
+        }
+
+        /// A line of the file on disk.
+        func line(_ document: Document, _ n: Int) throws -> String {
+            String(try String(contentsOf: document.fileURL!, encoding: .utf8).split(separator: "\n", omittingEmptySubsequences: false)[n])
+        }
+
+        /// Writes over a file in place, as some programs do, rather than replacing it.
+        func rewriteInPlace(_ url: URL, with text: String) throws {
+            let handle = try FileHandle(forWritingTo: url)
+            try handle.truncate(atOffset: 0)
+            try handle.write(contentsOf: Data(text.utf8))
+            try handle.close()
+        }
+
         @Test func changesMadeDuringASaveAreKept() async throws {
             let document = try open()
             scanned(document)
             document.replaceLine(1, with: "{}")
-            let save = Task { await saved(document) }
-            document.replaceLine(2, with: "[]")   // after the snapshot
-            await save.value
-            #expect(document.lineEdits.changedLines == [2] || document.lineEdits.isEmpty)
+            duringNextSave(document) { document.replaceLine(2, with: "[]") }
+            await saved(document)
+            #expect(document.lines?.text(ofLine: 1) == "{}")
+            #expect(document.lines?.text(ofLine: 2) == Self.record(2))
+            #expect(document.lineEdits.changedLines == [2])
+            #expect(document.hasUnautosavedChanges)
             await saved(document)
             #expect(document.lines?.text(ofLine: 2) == "[]")
+            #expect(!document.hasUnautosavedChanges)
+        }
+
+        @Test func undoingDuringASaveIsSavedToo() async throws {
+            let document = try open()
+            scanned(document)
+            let original = document.lines!.text(ofLine: 1)
+            document.replaceLine(1, with: "{}")
+            var editedDuring = false
+            duringNextSave(document) {
+                document.replaceLine(1, with: original)   // undo, while "{}" is being written
+                editedDuring = document.hasUnautosavedChanges
+            }
+            await saved(document)
+            // The change being written isn't on disk yet: quitting now must still save.
+            #expect(editedDuring)
+            #expect(try line(document, 1) == "{}")
+            #expect(document.lineEdits.replaced == [1: original])
+            #expect(document.hasUnautosavedChanges)
+            // Another save follows by itself.
+            #expect(await waitUntil { !document.hasUnautosavedChanges })
+            #expect(try line(document, 1) == original)
+            #expect(document.lineEdits.isEmpty)
+        }
+
+        @Test func savesStartedDuringASaveWriteTheirOwnChanges() async throws {
+            let document = try open()
+            scanned(document)
+            let copy = folder.appending(path: "copy.jsonl")
+            var copied = false, autosaved = false
+            var copyError: (any Error)?
+            document.replaceLine(1, with: "{}")
+            duringNextSave(document) {
+                document.replaceLine(2, with: "[]")
+                // A Save To starts at once, while an autosave waits for the save under way.
+                document.save(to: copy, ofType: "public.data", for: .saveToOperation) { copyError = $0; copied = true }
+                document.replaceLine(3, with: "[3]")
+                document.autosave(withImplicitCancellability: false) { _ in autosaved = true }
+            }
+            await saved(document)
+            #expect(await waitUntil { copied && autosaved })
+            #expect(copyError == nil)
+            // The copy holds the changes made when it was asked for.
+            #expect(try String(contentsOf: copy, encoding: .utf8) == Self.expected([1: "{}", 2: "[]"]))
+            #expect(await waitUntil { !document.hasUnautosavedChanges })
+            #expect(try String(contentsOf: document.fileURL!, encoding: .utf8) == Self.expected([1: "{}", 2: "[]", 3: "[3]"]))
+            #expect(document.lineEdits.isEmpty)
+        }
+
+        @Test func savingAsDuringASaveSavesEveryChangeInTheNewFile() async throws {
+            let document = try open()
+            scanned(document)
+            let old = document.fileURL!
+            let new = folder.appending(path: "new.jsonl")
+            var savedAs = false
+            var saveAsError: (any Error)?
+            document.replaceLine(1, with: "{}")
+            duringNextSave(document) {
+                document.replaceLine(2, with: "[]")
+                document.save(to: new, ofType: "public.data", for: .saveAsOperation) { saveAsError = $0; savedAs = true }
+            }
+            await saved(document)
+            #expect(await waitUntil { savedAs })
+            #expect(saveAsError == nil)
+            #expect(await waitUntil { !document.hasUnautosavedChanges })
+            #expect(document.fileURL == new)
+            #expect(try String(contentsOf: new, encoding: .utf8) == Self.expected([1: "{}", 2: "[]"]))
+            #expect(try String(contentsOf: old, encoding: .utf8) == Self.expected(changing: 1, to: "{}"))
+            #expect(document.lineEdits.isEmpty)
+            #expect(document.lines?.text(ofLine: 2) == "[]")
+            // The new file is the one mapped.
+            document.replaceLine(5, with: "[5]")
+            await saved(document)
+            #expect(try String(contentsOf: new, encoding: .utf8) == Self.expected([1: "{}", 2: "[]", 5: "[5]"]))
+        }
+
+        @Test func collapsingDuringASaveLeavesNoChangeBehind() async throws {
+            let document = try open()
+            scanned(document)
+            document.replaceLine(3, with: "{\"old\":1}")
+            var expanded = [3: "{\"new\":1}"]
+            duringNextSave(document, expanded: { expanded }) {
+                // Collapsed while the save writes the record: the change is what is being written.
+                expanded = [:]
+                document.replaceLine(3, with: "{\"new\":1}")
+            }
+            await saved(document)
+            #expect(document.lines?.text(ofLine: 3) == "{\"new\":1}")
+            #expect(document.lineEdits.isEmpty)
+            #expect(!document.hasUnautosavedChanges)
+        }
+
+        @Test func aFileRewrittenInPlaceLeavesTheLinesAsTheyWere() async throws {
+            let document = try open()
+            try await Task.sleep(for: .milliseconds(20))
+            // Shorter, so bytes past its end would fault if the file itself were mapped. Before the scan, which would
+            // bring the old bytes in.
+            try rewriteInPlace(document.fileURL!, with: "{\"other\":1}\n")
+            try #require(document.lines?.file.data.prefix(200) == Data(Self.contents.utf8).prefix(200))
+            scanned(document)
+            #expect(document.lines?.text(ofLine: Self.recordCount - 1) == Self.record(Self.recordCount - 1))
+            document.replaceLine(1, with: "{}")
+            document.checkDisk()
+            #expect(document.problem == .changedOnDisk)
+            document.keepMine()
+            #expect(await waitUntil { !document.hasUnautosavedChanges })
+            #expect(try String(contentsOf: document.fileURL!, encoding: .utf8) == Self.expected(changing: 1, to: "{}"))
+            // The file mapped after the save is a private copy too.
+            try await Task.sleep(for: .milliseconds(20))
+            try rewriteInPlace(document.fileURL!, with: "{\"other\":2}\n")
+            #expect(document.lines?.text(ofLine: 1) == "{}")
+            #expect(document.lines?.text(ofLine: Self.recordCount - 1) == Self.record(Self.recordCount - 1))
+        }
+
+        @Test func aFileEnteredInLineModeIsAPrivateCopy() throws {
+            let document = try open(Self.contents, name: "big.txt")
+            document.chooseType("jsonl")
+            #expect(document.enterLineMode())
+            try rewriteInPlace(document.fileURL!, with: "{\"other\":1}\n")
+            var lines = try #require(document.lines)
+            try #require(lines.file.data.prefix(200) == Data(Self.contents.utf8).prefix(200))
+            lines.scanAll()
+            #expect(lines.count == Self.recordCount)
         }
 
         @Test func aChangeMadeWhileTheSnapshotIsTakenIsKept() async throws {
@@ -304,6 +458,7 @@ extension AppTests {
             let lines = document.lines!.file.id
             document.replaceLine(4, with: "{}")
             try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
             await saved(document)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
             guard case .saveFailed = document.problem else { Issue.record("expected a failed save"); return }

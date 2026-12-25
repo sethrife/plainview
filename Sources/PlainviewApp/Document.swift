@@ -266,8 +266,10 @@ public final class Document: NSDocument {
     }
 
     /// In line mode, with no changes and no changed expanded record, the document matches the disk again.
+    /// Not while a save in line mode is writing: the change it writes isn't on disk yet, and once it is, what is left
+    /// (`linesSaved`) brings the file's old text back as a change to save.
     func linesMayMatchDisk() {
-        guard isLineMode, hasUnautosavedChanges, problem != .changedOnDisk, lineEdits.isEmpty,
+        guard isLineMode, hasUnautosavedChanges, problem != .changedOnDisk, lineEdits.isEmpty, !isWritingLines,
               expandedLinesSource?().isEmpty ?? true else { return }
         pendingSave?.cancel()
         counts.withLock { $0.saved = $0.edits }
@@ -277,7 +279,7 @@ public final class Document: NSDocument {
     // MARK: Saving in line mode
 
     /// What a save in line mode writes, taken on the main thread when the save starts.
-    private struct LineSnapshot: Sendable {
+    fileprivate struct LineSnapshot: Sendable {
         let id = UUID()
         /// Complete lines.
         let lines: LineList
@@ -287,15 +289,26 @@ public final class Document: NSDocument {
         let lineEdits: LineEdits
         /// The changed expanded records' saved lines.
         let expanded: [Int: String]
+        /// The edit count when the save started: what the document has saved once it succeeds.
+        let written: Int
     }
-    private struct LineWrite: Sendable {
-        var snapshot: LineSnapshot?
+    /// A save in line mode that has started and not yet finished.
+    private struct LineSave: Sendable {
+        let snapshot: LineSnapshot
+        /// Where it saves to, and how, as AppKit gives them to `writeSafely(to:ofType:for:)`.
+        let url: URL
+        let operation: NSDocument.SaveOperationType
+        /// Whether its writing has begun.
+        var isClaimed = false
         /// What the writer wrote, once written.
         var output: LineFileWriter.Output?
     }
-    /// The save in line mode under way. AppKit writes on its own thread, which reads it from here. AppKit runs one save
-    /// at a time, so there is never more than one.
-    private nonisolated let lineWrite = Mutex(LineWrite())
+    /// Saves in line mode under way, in the order they started. Usually one, but AppKit can start a save, such as a
+    /// Save To, while an autosave is writing: AppKit then writes them one at a time, each in its own call to
+    /// `writeSafely(to:ofType:for:)` on its own thread, which finds the save it writes here.
+    private nonisolated let lineSaves = Mutex([LineSave]())
+    /// Whether a save in line mode has started and not yet finished.
+    private nonisolated var isWritingLines: Bool { lineSaves.withLock { !$0.isEmpty } }
     /// Completions of saves waiting for the window's scan to finish.
     private var savesAfterScan: [(() -> Void)?] = []
 
@@ -335,16 +348,34 @@ public final class Document: NSDocument {
 
     public override nonisolated func canAsynchronouslyWrite(to url: URL, ofType typeName: String,
                                                             for saveOperation: NSDocument.SaveOperationType) -> Bool {
-        lineWrite.withLock { $0.snapshot != nil }
+        lineSaves.withLock { $0.contains { !$0.isClaimed && $0.operation == saveOperation } }
+    }
+
+    /// Finds the save in line mode this write is for: the first not yet written to the same place in the same way,
+    /// and failing that, in the same way. `write(to:ofType:)`, called from here on this thread, writes its snapshot.
+    public override nonisolated func writeSafely(to url: URL, ofType typeName: String,
+                                                 for saveOperation: NSDocument.SaveOperationType) throws {
+        let snapshot = lineSaves.withLock { saves -> LineSnapshot? in
+            let waiting = saves.indices.filter { !saves[$0].isClaimed && saves[$0].operation == saveOperation }
+            guard let index = waiting.first(where: { saves[$0].url.standardizedFileURL == url.standardizedFileURL })
+                    ?? waiting.first else { return nil }
+            saves[index].isClaimed = true
+            return saves[index].snapshot
+        }
+        try LineSaveWriting.$snapshot.withValue(snapshot) {
+            try super.writeSafely(to: url, ofType: typeName, for: saveOperation)
+        }
     }
 
     /// In line mode, writes the snapshot taken when the save started, copying unchanged bytes. May run away from the
     /// main thread, so it reads nothing else of the document's.
     public override nonisolated func write(to url: URL, ofType typeName: String) throws {
-        guard let snapshot = lineWrite.withLock({ $0.snapshot }) else { return try super.write(to: url, ofType: typeName) }
+        guard let snapshot = LineSaveWriting.snapshot else { return try super.write(to: url, ofType: typeName) }
         unblockUserInteraction()
         let output = try LineFileWriter.write(snapshot.lines, edits: snapshot.edits, to: url)
-        lineWrite.withLock { if $0.snapshot?.id == snapshot.id { $0.output = output } }
+        lineSaves.withLock { saves in
+            if let index = saves.firstIndex(where: { $0.snapshot.id == snapshot.id }) { saves[index].output = output }
+        }
     }
 
     /// After a save in line mode: maps the file written, with the line starts the writer found, and keeps the changes
@@ -360,12 +391,11 @@ public final class Document: NSDocument {
             saved.scanAll()
         }
         var left = lineEdits.removing(snapshot.lineEdits, writtenFrom: snapshot.lines)
-        // An expanded record's line, written from the record, has no change left unless one came since.
-        for (line, text) in snapshot.expanded where snapshot.lineEdits.replaced[line] == nil && left.replaced[line] == text {
-            left.drop(line)
-        }
+        // A change to a line's written text changes nothing, such as an expanded record's line, written from the
+        // record, or a record collapsed during the save into the line being written.
+        for (line, text) in snapshot.edits.replaced where left.replaced[line] == text { left.removeChange(line: line) }
         // Emptying a last line without a line break leaves one line fewer: a change to it can't be kept.
-        for line in left.changedLines where line >= saved.count { left.drop(line) }
+        for line in left.changedLines where line >= saved.count { left.removeChange(line: line) }
         lines = saved
         lineEdits = left
         onLinesSaved?()
@@ -388,6 +418,11 @@ public final class Document: NSDocument {
     /// Called by the window after every change to the text, including undo.
     func textDidChange() {
         markEdited()
+        scheduleSave()
+    }
+
+    /// Saves after `saveDelay`, unless another change comes first.
+    private func scheduleSave() {
         pendingSave?.cancel()
         pendingSave = Task { [weak self] in
             try? await Task.sleep(for: Self.saveDelay)
@@ -430,30 +465,43 @@ public final class Document: NSDocument {
         var snapshot: LineSnapshot?
         if let lines = completeLines() {
             let lineEdits = lineEdits
-            counts.withLock { $0.written = $0.edits }
+            let written = counts.withLock { $0.edits }
             writtenText = nil
             let (edits, expanded) = savedEdits(for: lines)
-            snapshot = LineSnapshot(lines: lines, edits: edits, lineEdits: lineEdits, expanded: expanded)
-            lineWrite.withLock { $0 = LineWrite(snapshot: snapshot) }
+            let taken = LineSnapshot(lines: lines, edits: edits, lineEdits: lineEdits, expanded: expanded, written: written)
+            lineSaves.withLock { $0.append(LineSave(snapshot: taken, url: url, operation: operation)) }
+            snapshot = taken
         }
         super.save(to: url, ofType: typeName, for: operation) { error in
-            let output = self.lineWrite.withLock { state -> LineFileWriter.Output? in
-                guard let snapshot, state.snapshot?.id == snapshot.id else { return nil }
-                defer { state = LineWrite() }
-                return state.output
+            let output = self.lineSaves.withLock { saves -> LineFileWriter.Output? in
+                guard let snapshot, let index = saves.firstIndex(where: { $0.snapshot.id == snapshot.id }) else { return nil }
+                return saves.remove(at: index).output
             }
             if let error {
                 if let problem = Self.problem(afterSaving: error) { self.problem = problem }
             } else if snapshot != nil, operation == .saveToOperation {
-                // A copy: the document still holds its changes, and its file is as it was.
+                // A copy: the document still holds its changes, and its file is as it was. Changes undone while it
+                // was written may leave nothing to save.
+                self.linesMayMatchDisk()
             } else {
-                // Saved first, so the window sees the saved state when the problem changes.
-                self.counts.withLock { $0.saved = $0.written }
-                self.diskText = self.writtenText
-                if let snapshot, let output {
-                    self.linesSaved(snapshot, output: output, at: url)
-                    // Changes made during the save may have been undone since.
-                    self.linesMayMatchDisk()
+                if let snapshot, self.lines?.file.id != snapshot.lines.file.id {
+                    // Another save replaced the mapped file after this one started, such as an autosave under way when
+                    // a Save As began: the changes left are relative to that file, not this one. Save them again here.
+                    self.markEdited()
+                    self.saveNow()
+                } else {
+                    // Saved first, so the window sees the saved state when the problem changes.
+                    let written = snapshot?.written
+                    self.counts.withLock { $0.saved = written ?? $0.written }
+                    self.diskText = self.writtenText
+                    if let snapshot, let output {
+                        self.linesSaved(snapshot, output: output, at: url)
+                        // Changes made during the save may have been undone since.
+                        self.linesMayMatchDisk()
+                    }
+                    // Changes left after a save in line mode get a save of their own, whatever became of the one they
+                    // asked for while this one was writing.
+                    if snapshot != nil, self.hasUnautosavedChanges { self.scheduleSave() }
                 }
                 // A notice stays until it is dismissed. Set even when it was already nil, so the window hears of the save.
                 if case .notice = self.problem {} else { self.problem = nil }
@@ -559,7 +607,8 @@ public final class Document: NSDocument {
     }
 }
 
-private extension LineEdits {
-    /// Removes any change to a line.
-    mutating func drop(_ line: Int) { replace(line: line, with: "", original: "") }
+/// The snapshot of the save in line mode being written on this thread, from `writeSafely(to:ofType:for:)` to
+/// `write(to:ofType:)`, which AppKit calls from it.
+private enum LineSaveWriting {
+    @TaskLocal static var snapshot: Document.LineSnapshot?
 }
