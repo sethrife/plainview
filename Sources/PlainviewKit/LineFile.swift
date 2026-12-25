@@ -29,6 +29,10 @@ public struct LineFile: Sendable {
     /// with LF or CRLF line endings, judged from its first megabyte as `TextFile.decode` would judge the whole file:
     /// both kinds of line ending give `.mixed`, and no line break gives `.lf`. Nil otherwise, such as for UTF-16,
     /// Latin 1, CR line endings, or control characters that text files don't hold.
+    ///
+    /// Two known differences from `TextFile.decode`: a first line longer than the sample gives `.lf`, whatever line
+    /// endings come later; and in a file that starts with two byte order marks, the second is read as text, U+FEFF at
+    /// the start of the first line, where `TextFile.decode` drops it and so refuses the file.
     public var listFormat: TextFormat? {
         let utf16 = data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF])
         let utf32 = data.starts(with: [0x00, 0x00, 0xFE, 0xFF])

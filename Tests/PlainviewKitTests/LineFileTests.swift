@@ -161,4 +161,13 @@ extension LineFileTests {
         let bad = Array(repeating: UInt8(0x61), count: (1 << 20) - 1) + [0xE9, 0x0A]
         #expect(try LineFile(data: Data(bad)).listFormat == nil)
     }
+
+    @Test func aCarriageReturnLastInTheSampleWithALineFeedNextIsACRLF() throws {
+        let mb = 1 << 20
+        let bytes = Array(repeating: UInt8(0x61), count: mb - 1) + Array("\r\nb\r\n".utf8)
+        #expect(bytes[mb - 1] == 0x0D && bytes[mb] == 0x0A)
+        #expect(try LineFile(data: Data(bytes)).listFormat?.lineEnding == .crlf)
+        let bom: [UInt8] = [0xEF, 0xBB, 0xBF]
+        #expect(try LineFile(data: Data(bom + bytes)).listFormat == TextFormat(encoding: .utf8, byteOrderMark: bom, lineEnding: .crlf))
+    }
 }
