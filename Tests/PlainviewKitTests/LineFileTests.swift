@@ -75,6 +75,30 @@ struct LineFileTests {
         #expect(rows(lines) == ["{}", "[]"])
     }
 
+    /// Unlinking a mapped file leaves the mapping as it was: `LineFile(cloneOf:)` deletes its clone right after mapping it.
+    @Test func aMappedFileStillReadsOnceDeleted() throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: "linefile-\(UUID().uuidString).jsonl")
+        let bytes = Data((0..<100_000).flatMap { Array("{\"n\":\($0)}\n".utf8) })   // about 1 MB, so it is mapped
+        try bytes.write(to: url)
+        let file = try LineFile(contentsOf: url)
+        try FileManager.default.removeItem(at: url)
+        #expect(file.data == bytes)
+    }
+
+    @Test func aCloneKeepsItsBytesWhenTheFileIsRewrittenInPlace() throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: "linefile-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let bytes = Data((0..<100_000).flatMap { Array("{\"n\":\($0)}\n".utf8) })
+        try bytes.write(to: url)
+        let file = try LineFile(cloneOf: url)
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.truncate(atOffset: 0)
+        try handle.write(contentsOf: Data("short\n".utf8))
+        try handle.close()
+        #expect(file.data == bytes)
+        #expect(throws: (any Error).self) { try LineFile(cloneOf: url.appending(path: "missing")) }
+    }
+
     @Test func scanningIsFast() throws {
         let line = Array(String(repeating: "x", count: 99).utf8) + [0x0A]
         let data = Data((0..<1_000_000).flatMap { _ in line })   // 100 MB

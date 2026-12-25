@@ -17,8 +17,29 @@ public struct LineFile: Sendable {
     /// Tells this mapping apart from others, even of the same file, without comparing bytes. Copies share it.
     public let id = UUID()
 
+    /// Maps the file itself: another program writing over it in place changes the bytes, or takes them away.
+    /// Documents use `init(cloneOf:)`.
     public init(contentsOf url: URL) throws {
         try self.init(data: Data(contentsOf: url, options: .alwaysMapped))
+    }
+
+    /// Maps a private clone of the file, so that another program writing over the file in place, rather than replacing
+    /// it, leaves these bytes as they were. A clone shares the file's blocks on APFS, so it takes no time or room until
+    /// either changes. The clone is deleted once mapped: its blocks stay until the mapping goes, and nothing is left
+    /// behind after a crash. Maps the file itself where it can't be cloned, such as on other file systems.
+    public init(cloneOf url: URL) throws {
+        try self.init(data: Self.mappedClone(of: url) ?? Data(contentsOf: url, options: .alwaysMapped))
+    }
+
+    private static func mappedClone(of url: URL) -> Data? {
+        let files = FileManager.default
+        // On the file's volume, as a clone must be.
+        guard let folder = try? files.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: url,
+                                          create: true) else { return nil }
+        defer { try? files.removeItem(at: folder) }
+        let clone = folder.appending(path: url.lastPathComponent)
+        guard clonefile(url.path, clone.path, 0) == 0 else { return nil }
+        return try? Data(contentsOf: clone, options: .alwaysMapped)
     }
 
     public init(data: Data) throws {

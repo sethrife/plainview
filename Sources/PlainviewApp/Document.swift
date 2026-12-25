@@ -151,7 +151,7 @@ public final class Document: NSDocument {
     /// Reads large JSONL in line mode, mapping it; any other file is decoded by `read(from:ofType:)` for data.
     /// AppKit reads on the main thread, as `canConcurrentlyReadDocuments` is false: for opening, reverting and versions.
     public override nonisolated func read(from url: URL, ofType typeName: String) throws {
-        let file = try? LineFile(contentsOf: url)
+        let file = try? LineFile(cloneOf: url)
         let format = MainActor.assumeIsolated { file.flatMap { lineFormat(for: $0, at: url) } }
         guard let file, let format else {
             try super.read(from: url, ofType: typeName)   // calls read(from data:), which leaves line mode
@@ -196,7 +196,7 @@ public final class Document: NSDocument {
     @discardableResult
     public func enterLineMode() -> Bool {
         guard !isLineMode, let url = fileURL, !hasUnautosavedChanges, problem != .changedOnDisk,
-              let file = try? LineFile(contentsOf: url), let format = lineFormat(for: file, at: url) else { return false }
+              let file = try? LineFile(cloneOf: url), let format = lineFormat(for: file, at: url) else { return false }
         lines = LineList(file: file)
         lineEdits = LineEdits()
         loadedText = ""
