@@ -106,8 +106,7 @@ final class LineFileWriterTests {
 
     /// Writes and reads back, checking the starts returned are the ones a scan finds.
     func written(_ list: LineList, _ edits: LineEdits) throws -> String {
-        let url = FileManager.default.temporaryDirectory.appending(path: "plainview-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: url) }
+        let url = folder.appending(path: "\(UUID().uuidString).jsonl")
         let output = try LineFileWriter.write(list, edits: edits, to: url)
         let data = try Data(contentsOf: url)
         var scanned = LineList(file: try LineFile(data: data))
@@ -171,6 +170,47 @@ final class LineFileWriterTests {
         #expect(text == "a\nx\r\r\ny\n")
         let back = try lines(Array(text.utf8))
         #expect(back.text(ofLine: 1) == "x\r")
+    }
+
+    @Test func aSetLineEndingInACarriageReturnKeepsItBeforeAnLF() throws {
+        let list = try lines(Array("\n\n\n\n".utf8))
+        var edits = LineEdits()
+        edits.set(line: 0, to: "x\r")
+        let text = try written(list, edits)
+        #expect(text == "x\r\r\n\n\n\n")
+        #expect(try lines(Array(text.utf8)).text(ofLine: 0) == "x\r")
+    }
+
+    /// About 20 MB with a long line added, lines deleted and added close together, and a line replaced: runs copied
+    /// straight from the map, longer than the buffer, between small pieces gathered in it, checked byte for byte.
+    @Test func aLargeFileWithLinesDeletedAndAddedIsWrittenExactly() throws {
+        var data = Data(capacity: 21_000_000)
+        for n in 0..<250_000 {
+            data.append(contentsOf: Array("{\"id\":\(n),\"note\":\"\(String(repeating: "z", count: n % 97))\"}\n".utf8))
+        }
+        var list = LineList(file: try LineFile(data: data))
+        list.scanAll()
+        let long = String(repeating: "L", count: 1_500_000)
+        func range(_ lines: Range<Int>) -> Range<Int> { Int(list.starts[lines.lowerBound])..<Int(list.starts[lines.upperBound]) }
+        // Last line first, so each line number is still the file's.
+        var edits = LineEdits()
+        var expected = data
+        edits.replace(line: 200_000, with: "{}", original: list.text(ofLine: 200_000))
+        expected.replaceSubrange(range(200_000..<200_001), with: Data("{}\n".utf8))
+        edits.insert([long], at: 150_000)
+        expected.replaceSubrange(range(150_000..<150_000), with: Data((long + "\n").utf8))
+        edits.delete(100_005..<100_010)
+        expected.removeSubrange(range(100_005..<100_010))
+        edits.insert(["{\"new\":1}", "{\"new\":2}"], at: 100_000)
+        expected.replaceSubrange(range(100_000..<100_000), with: Data("{\"new\":1}\n{\"new\":2}\n".utf8))
+        let url = folder.appending(path: "large-edited.jsonl")
+        let output = try LineFileWriter.write(list, edits: edits, to: url)
+        let written = try Data(contentsOf: url)
+        #expect(written == expected)
+        #expect(output.size == expected.count)
+        var scanned = LineList(file: try LineFile(data: written))
+        scanned.scanAll()
+        #expect(output.starts == scanned.starts)
     }
 
     @Test func deletingEveryLineLeavesTheByteOrderMark() throws {
@@ -245,13 +285,25 @@ final class LineFileWriterTests {
                     }
                     done.append("replace \(line) with \(text.debugDescription)")
                 }
+                /// Sets a line's text, which may end in a carriage return, as a save sets an expanded record's line.
+                func set(_ line: Int, to text: String) {
+                    edits.set(line: line, to: text)
+                    let origin: Int? = switch document[line] {
+                    case .file(let index): index
+                    case .text(_, let origin): origin
+                    }
+                    document[line] = .text(text, origin: origin)
+                    done.append("set \(line) to \(text.debugDescription)")
+                }
                 switch Int.random(in: 0..<6, using: &random) {
                 case 0: break
                 case 1:   // every line
                     for line in 0..<document.count { replace(line, with: randomText(&random)) }
                 default:
                     for _ in 0..<Int.random(in: 1...4, using: &random) {
-                        switch Int.random(in: 0..<3, using: &random) {
+                        switch Int.random(in: 0..<4, using: &random) {
+                        case 3 where !document.isEmpty:
+                            set(Int.random(in: 0..<document.count, using: &random), to: randomText(&random) + "\r")
                         case 0 where !document.isEmpty:
                             replace(Int.random(in: 0..<document.count, using: &random), with: randomText(&random))
                         case 1 where !document.isEmpty:
@@ -282,7 +334,12 @@ final class LineFileWriterTests {
                 #expect(Array(output.starts) == Array(scanned.starts), "\(context)")
                 // Read back, the lines are the document's, but for an emptied last line without a break, which
                 // leaves nothing.
-                var texts = (0..<document.count).map { edits.text(ofLine: $0, in: list) }
+                var texts = document.map { line in
+                    switch line {
+                    case .file(let index): String(decoding: pool[index].text, as: UTF8.self)
+                    case .text(let text, _): text
+                    }
+                }
                 if case .text("", let origin?)? = document.last, pool[origin].ending.isEmpty { texts.removeLast() }
                 #expect((0..<scanned.count).map { scanned.text(ofLine: $0) } == texts, "\(context)")
             }
@@ -314,7 +371,8 @@ final class LineFileWriterTests {
 
     /// Lines of a file keep their ending and replaced lines get the ending of the line they replaced, both from
     /// `pool`. A line left without one gets the file's ending (the first line's, or LF) when a line follows it, and so
-    /// does added text last; CRLF where the line ends in a carriage return, which then reads back as part of it.
+    /// does added text last; CRLF where the line ends in a carriage return, which then reads back as part of it, and
+    /// the same in place of a replaced line's ending.
     func referenceWrite(_ bytes: [UInt8], _ pool: [(text: [UInt8], ending: [UInt8])], _ document: [ReferenceLine]) -> [UInt8] {
         let bom = bytes.starts(with: [0xEF, 0xBB, 0xBF]) ? 3 : 0
         let file = referenceLines(bytes)
@@ -337,7 +395,8 @@ final class LineFileWriterTests {
                 own = origin.map { pool[$0].ending } ?? []
                 isNew = origin == nil
             }
-            out += text + own
+            out += text
+            out += !own.isEmpty && text.last == 0x0D ? [0x0D, 0x0A] : own
             isOpen = own.isEmpty
             endsInCR = text.last == 0x0D
         }

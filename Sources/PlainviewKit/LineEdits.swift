@@ -337,7 +337,8 @@ public struct LineEdits: Sendable, Equatable {
     }
 
     /// Whether every line is the file's line of the same number, or new text replacing it: lines only replaced, none
-    /// deleted, added or read from another file. Only then is line N of the document line N of the file.
+    /// deleted, added or read from another file. Only then is line N of the document line N of the file. Kept as a
+    /// debug check for tests.
     public var isAligned: Bool {
         tail == runLines && runs.indices.allSatisfy { index in
             switch runs[index] {
