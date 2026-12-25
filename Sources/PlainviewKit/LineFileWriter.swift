@@ -7,14 +7,22 @@ public enum LineFileWriter {
     /// Small pieces are gathered up to this size before they are written; larger copies are written straight from the map.
     static let bufferSize = 1 << 20
 
-    /// Writes to `url`, replacing any file there, and returns the line starts of the new file, so it needs no scan.
+    /// What `write(_:edits:to:)` wrote.
+    public struct Output: Sendable, Equatable {
+        /// The line starts of the new file, as a scan would find them.
+        public let starts: ContiguousArray<UInt32>
+        /// The new file's size in bytes. A file mapped later with another size has changed since.
+        public let size: Int
+    }
+
+    /// Writes to `url`, replacing any file there, and returns the line starts and size of the new file, so it needs no scan.
     /// `lines` must be complete. Throws `LineFile.Failure.tooLarge` when the result would reach 4 GB.
     ///
     /// A write that fails may leave part of the file at `url`, so write to a temporary place and move it.
     ///
     /// A last line without a line break that is changed to "" leaves nothing behind it, so the new file has one line
     /// fewer: "a\nb" with line 1 emptied is written as "a\n", and the starts returned say so, as a scan would.
-    public static func write(_ lines: LineList, edits: LineEdits, to url: URL) throws -> ContiguousArray<UInt32> {
+    public static func write(_ lines: LineList, edits: LineEdits, to url: URL) throws -> Output {
         precondition(lines.isComplete, "Write a list once it has been scanned.")
         let data = lines.file.data
         guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
@@ -77,6 +85,6 @@ public enum LineFileWriter {
         try flush()
         isClosed = true
         try handle.close()
-        return starts
+        return Output(starts: starts, size: written)
     }
 }

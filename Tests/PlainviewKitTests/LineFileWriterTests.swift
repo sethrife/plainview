@@ -21,11 +21,12 @@ final class LineFileWriterTests {
         var edits = LineEdits()
         for (line, text) in changes { edits.replace(line: line, with: text, original: list.text(ofLine: line)) }
         let url = folder.appending(path: "\(UUID().uuidString).jsonl")
-        let starts = try LineFileWriter.write(list, edits: edits, to: url)
+        let output = try LineFileWriter.write(list, edits: edits, to: url)
         let written = try Data(contentsOf: url)
         var scanned = LineList(file: try LineFile(data: written))
         scanned.scanAll()
-        #expect(Array(scanned.starts) == Array(starts), "starts for \(changes)")
+        #expect(Array(scanned.starts) == Array(output.starts), "starts for \(changes)")
+        #expect(output.size == written.count, "size for \(changes)")
         return Array(written)
     }
 
@@ -76,10 +77,11 @@ final class LineFileWriterTests {
         edits.replace(line: 1_000_000, with: "{}", original: list.text(ofLine: 1_000_000))
         let url = folder.appending(path: "big.jsonl")
         let start = ContinuousClock.now
-        let starts = try LineFileWriter.write(list, edits: edits, to: url)
+        let output = try LineFileWriter.write(list, edits: edits, to: url)
         let elapsed = ContinuousClock.now - start
         print("Wrote \(data.count) bytes in \(elapsed)")
-        #expect(starts.count == list.starts.count)
+        #expect(output.starts.count == list.starts.count)
+        #expect(output.size == data.count - list.text(ofLine: 1_000_000).utf8.count + 2)
         #expect(elapsed < .seconds(5))
     }
 
@@ -89,10 +91,12 @@ final class LineFileWriterTests {
         var edits = LineEdits()
         edits.replace(line: 1, with: "", original: "b")
         let url = folder.appending(path: "empty-last.jsonl")
-        let starts = try LineFileWriter.write(list, edits: edits, to: url)
+        let output = try LineFileWriter.write(list, edits: edits, to: url)
+        let starts = output.starts
         let data = try Data(contentsOf: url)
         #expect(Array(data) == Array("a\n".utf8))
         #expect(Array(starts) == [0, 2])
+        #expect(output.size == 2)
         let written = LineList(file: try LineFile(data: data), starts: starts)
         #expect(written.count == 1)
         var scanned = LineList(file: try LineFile(data: data))
@@ -145,13 +149,14 @@ final class LineFileWriterTests {
                     }
                 }
                 let url = folder.appending(path: "random.jsonl")
-                let starts = try LineFileWriter.write(list, edits: edits, to: url)
+                let output = try LineFileWriter.write(list, edits: edits, to: url)
                 let written = Array(try Data(contentsOf: url))
                 let expected = referenceWrite(bytes, edits.replaced)
                 #expect(written == expected, "seed \(seed): \(bytes) with \(edits.replaced)")
+                #expect(output.size == expected.count, "seed \(seed): \(bytes) with \(edits.replaced)")
                 var scanned = LineList(file: try LineFile(data: Data(expected)))
                 scanned.scanAll()
-                #expect(Array(starts) == Array(scanned.starts), "seed \(seed): \(bytes) with \(edits.replaced)")
+                #expect(Array(output.starts) == Array(scanned.starts), "seed \(seed): \(bytes) with \(edits.replaced)")
             }
         }
     }

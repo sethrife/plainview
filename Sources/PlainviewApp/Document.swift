@@ -281,8 +281,8 @@ public final class Document: NSDocument {
     }
     private struct LineWrite: Sendable {
         var snapshot: LineSnapshot?
-        /// The written file's line starts, once written.
-        var starts: ContiguousArray<UInt32>?
+        /// What the writer wrote, once written.
+        var output: LineFileWriter.Output?
     }
     /// The save in line mode under way. AppKit writes on its own thread, which reads it from here. AppKit runs one save
     /// at a time, so there is never more than one.
@@ -329,17 +329,17 @@ public final class Document: NSDocument {
     public override nonisolated func write(to url: URL, ofType typeName: String) throws {
         guard let snapshot = lineWrite.withLock({ $0.snapshot }) else { return try super.write(to: url, ofType: typeName) }
         unblockUserInteraction()
-        let starts = try LineFileWriter.write(snapshot.lines, edits: snapshot.edits, to: url)
-        lineWrite.withLock { if $0.snapshot?.id == snapshot.id { $0.starts = starts } }
+        let output = try LineFileWriter.write(snapshot.lines, edits: snapshot.edits, to: url)
+        lineWrite.withLock { if $0.snapshot?.id == snapshot.id { $0.output = output } }
     }
 
     /// After a save in line mode: maps the file written, with the line starts the writer found, and keeps the changes
     /// made since the snapshot.
-    private func linesSaved(_ snapshot: LineSnapshot, starts: ContiguousArray<UInt32>, at url: URL) {
-        guard let file = try? LineFile(contentsOf: url) else { return }
+    private func linesSaved(_ snapshot: LineSnapshot, output: LineFileWriter.Output, at url: URL) {
+        guard let file = try? LineFile(cloneOf: url) else { return }
         var saved: LineList
-        if starts.last.map({ Int($0) <= file.data.count }) == true, Int(starts[0]) == file.bodyStart {
-            saved = LineList(file: file, starts: starts)
+        if file.data.count == output.size, Int(output.starts[0]) == file.bodyStart {
+            saved = LineList(file: file, starts: output.starts)
         } else {
             // Changed again since it was written: scan it.
             saved = LineList(file: file)
@@ -423,10 +423,10 @@ public final class Document: NSDocument {
             lineWrite.withLock { $0 = LineWrite(snapshot: snapshot) }
         }
         super.save(to: url, ofType: typeName, for: operation) { error in
-            let starts = self.lineWrite.withLock { state -> ContiguousArray<UInt32>? in
+            let output = self.lineWrite.withLock { state -> LineFileWriter.Output? in
                 guard let snapshot, state.snapshot?.id == snapshot.id else { return nil }
                 defer { state = LineWrite() }
-                return state.starts
+                return state.output
             }
             if let error {
                 self.problem = .saveFailed(error.localizedDescription)
@@ -436,8 +436,8 @@ public final class Document: NSDocument {
                 // Saved first, so the window sees the saved state when the problem changes.
                 self.counts.withLock { $0.saved = $0.written }
                 self.diskText = self.writtenText
-                if let snapshot, let starts {
-                    self.linesSaved(snapshot, starts: starts, at: url)
+                if let snapshot, let output {
+                    self.linesSaved(snapshot, output: output, at: url)
                     // Changes made during the save may have been undone since.
                     self.linesMayMatchDisk()
                 }
