@@ -300,9 +300,14 @@ public final class Document: NSDocument {
     private var savesAfterScan: [(() -> Void)?] = []
 
     /// The edits to write: the changed expanded records' saved lines win over older changes to their lines.
+    /// An expanded record emptied on a last line without a line break is left out: writing "" there would leave no
+    /// line at all, and the list a row short. The file keeps the line until the record holds text again.
     private func savedEdits(for lines: LineList) -> (edits: LineEdits, expanded: [Int: String]) {
         var edits = lineEdits
-        let expanded = (expandedLinesSource?() ?? [:]).filter { $0.key < lines.count }
+        let lastLineHasNoBreak = lines.count > 0 && lines.count == lines.starts.count
+        let expanded = (expandedLinesSource?() ?? [:]).filter { line, text in
+            line < lines.count && !(text.isEmpty && line == lines.count - 1 && lastLineHasNoBreak)
+        }
         for (line, text) in expanded { edits.set(line: line, to: text) }
         return (edits, expanded)
     }

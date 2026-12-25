@@ -334,6 +334,25 @@ extension AppTests {
             #expect(!document.hasUnautosavedChanges)
         }
 
+        @Test func anEmptiedRecordOnALastLineWithoutABreakKeepsItsLine() async throws {
+            let document = try open(String(Self.contents.dropLast()))
+            scanned(document)
+            let last = Self.recordCount - 1
+            var expanded = [last: ""]
+            document.expandedLinesSource = { expanded }
+            document.textDidChange()   // every character of the expanded record deleted
+            await saved(document)
+            // Saving "" would leave no last line at all, and the list one row short.
+            #expect(document.lines?.count == Self.recordCount)
+            #expect(document.lines?.text(ofLine: last) == Self.record(last))
+            expanded = [last: "{\"x\":1}"]
+            document.textDidChange()
+            await saved(document)
+            #expect(document.lines?.text(ofLine: last) == "{\"x\":1}")
+            #expect(document.lines?.count == Self.recordCount)
+            #expect(!document.hasUnautosavedChanges)
+        }
+
         @Test func copyingTheDataWritesTheChanges() throws {
             let document = try open()
             document.replaceLine(2, with: "{}")
