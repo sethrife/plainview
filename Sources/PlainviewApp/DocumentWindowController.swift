@@ -451,18 +451,18 @@ public final class DocumentWindowController: NSWindowController {
     /// list too, with the type it was made with put back, so the type menu and reading the file agree with it; a notice
     /// says so once: leaving isn't tried again until another file is mapped.
     private func leaveList() {
-        if source.hasUnautosavedChanges {
+        if source.hasUnautosavedChanges || !source.lineEdits.isEmpty {
             guard !isSavingToLeaveList else { return }
             isSavingToLeaveList = true
             source.saveNow { [weak self] in
                 guard let self, !isClosed else { return }
                 isSavingToLeaveList = false
-                if !source.hasUnautosavedChanges, wantsToLeaveList { applyType() }
+                if !source.hasUnautosavedChanges, source.lineEdits.isEmpty, wantsToLeaveList { applyType() }
             }
             return
         }
         do {
-            try source.leaveLineMode()
+            guard try source.leaveLineMode() else { return }
         } catch {
             undecodableFile = source.lines?.file.id
             source.restoreType(listType)

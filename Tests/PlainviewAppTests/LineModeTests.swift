@@ -583,6 +583,18 @@ extension AppTests {
             #expect(document.lines?.text(ofLine: last) == "{\"z\":1}\r")
         }
 
+        @Test func leavingLineModeWaitsForChangesToBeSaved() async throws {
+            let document = try open()
+            scanned(document)
+            document.replaceLine(3, with: "{}")
+            #expect(try !document.leaveLineMode())
+            #expect(document.isLineMode)
+            await saved(document)
+            #expect(try document.leaveLineMode())
+            #expect(!document.isLineMode)
+            #expect(document.text == Self.expected(changing: 3, to: "{}"))
+        }
+
         @Test func aCancelledSaveIsNotAFailure() {
             #expect(Document.problem(afterSaving: CocoaError(.userCancelled)) == nil)
             #expect(Document.problem(afterSaving: CocoaError(.fileWriteNoPermission)) != nil)

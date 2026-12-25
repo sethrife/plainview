@@ -230,17 +230,20 @@ public final class Document: NSDocument {
         return true
     }
 
-    /// Leaves line mode by decoding the file, such as after another type is chosen. The window saves first:
-    /// this needs no unsaved changes. Throws, changing nothing, when the file isn't text Plainview can decode.
-    public func leaveLineMode() throws {
-        guard let lines else { return }
-        precondition(!hasUnautosavedChanges, "Save before leaving line mode.")
+    /// Leaves line mode by decoding the file, such as after another type is chosen. The window saves first: false,
+    /// changing nothing, while there are unsaved changes, or changes to the mapped file, which decoding it would lose.
+    /// Throws, changing nothing, when the file isn't text Plainview can decode.
+    @discardableResult
+    public func leaveLineMode() throws -> Bool {
+        guard let lines else { return true }
+        guard !hasUnautosavedChanges, lineEdits.isEmpty else { return false }
         let (text, format) = try TextFile.decode(lines.file.data)
         self.lines = nil
         lineEdits = LineEdits()
         loadedText = text
         self.format = format
         diskText = text
+        return true
     }
 
     /// The window's scan of `lines` has finished: keep the complete list, which saving needs.
@@ -440,7 +443,11 @@ public final class Document: NSDocument {
     /// made since the snapshot. The file is taken as the one written when its size and modification date are those
     /// written; the date is read after the copy is made, so a change made before the copy shows as another date.
     private func linesSaved(_ snapshot: LineSnapshot, output: LineFileWriter.Output, writtenDate: Date?, at url: URL) {
-        guard let file = try? LineFile(cloneOf: url) else { return }
+        guard let file = try? LineFile(cloneOf: url) else {
+            // The old file stays mapped, with every change relative to it: save them all again.
+            markEdited()
+            return
+        }
         let date = Self.modificationDate(of: url)
         var saved: LineList
         if file.data.count == output.size, Int(output.starts[0]) == file.bodyStart,
