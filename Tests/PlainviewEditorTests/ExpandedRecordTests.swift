@@ -686,4 +686,15 @@ import PlainviewKit
         controller.toggle(line: 2)
         #expect(list.rows.expansion(ofLine: 0)!.rows == before)
     }
+
+    @Test func aCollapsedRecordLetsGoOfItsTextView() async throws {
+        let list = try await makeList()
+        list.expand(line: 1)
+        let record = list.expandedRecord(ofLine: 1)!
+        record.editor.textView.insertText("9", replacementRange: NSRange(location: 4, length: 0))
+        #expect(record.undoManager?.canUndo == true)
+        #expect(list.collapse(line: 1))
+        #expect(record.editor.textView.delegate == nil)
+        #expect(record.undoManager?.canUndo == false)
+    }
 }

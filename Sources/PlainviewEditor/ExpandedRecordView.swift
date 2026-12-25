@@ -114,7 +114,6 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
         onFoldChange?()
     }
 
-
     /// Whether the text fits the record's height, or it scrolls. A record that fits has no scroller, so scrolling
     /// over it scrolls the list.
     var scrolls = true {

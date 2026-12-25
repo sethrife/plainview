@@ -150,6 +150,8 @@ extension RecordListView {
         if hadFocus { tableView.window?.makeFirstResponder(tableView) }
     }
 
+    /// Lets go of a record: nothing it does reaches the list after, and its typing can't be undone, which also frees
+    /// the text view the undo actions hold.
     private func forget(_ record: ExpandedRecordView) {
         record.onTextChange = nil
         record.onEscape = nil
@@ -158,6 +160,8 @@ extension RecordListView {
         record.onFoldChange = nil
         record.validation?.cancel()
         record.validation = nil
+        record.editor.textView.delegate = nil
+        record.undoManager?.removeAllActions()
         record.removeFromSuperview()
     }
 
@@ -346,8 +350,10 @@ extension RecordListView {
             guard let expansion = rows.expansion(ofLine: line) else { continue }
             let row = rows.row(ofLine: line)
             guard row < count else { continue }
-            let frame = NSRect(x: start, y: tableView.rect(ofRow: row).minY, width: max(0, tableView.bounds.width - start),
-                               height: CGFloat(expansion.rows) * tableView.rowHeight)
+            let last = min(row + expansion.rows, count) - 1
+            let top = tableView.rect(ofRow: row).minY
+            let frame = NSRect(x: start, y: top, width: max(0, tableView.bounds.width - start),
+                               height: tableView.rect(ofRow: last).maxY - top)
             let placed = clip.convert(frame, from: tableView)
             if record.frame != placed { record.frame = placed }
         }
