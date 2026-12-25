@@ -25,6 +25,7 @@ public final class Document: NSDocument {
     public private(set) var format = TextFormat.standard
     /// The file as lines, in line mode: large JSONL is mapped rather than decoded into `text`, which is then empty.
     public private(set) var lines: LineList? {
+        // Saves wait for a complete list (`saveNow`): start them once the window's scan, or any other, completes it.
         didSet { if !savesAfterScan.isEmpty, lines?.isComplete ?? true { runSavesAfterScan() } }
     }
     /// Changes to `lines` not yet saved.
@@ -230,6 +231,12 @@ public final class Document: NSDocument {
     /// Unchanged records aren't included: their lines are saved as they are in the file, byte for byte.
     var expandedLinesSource: (() -> [Int: String])?
     /// Called after a save in line mode, once `lines` is the new file and `lineEdits` what is left. Set by the window.
+    ///
+    /// The window must then treat the new file's text as each expanded record's original: a record saved unchanged,
+    /// or saved and left as it was, isn't a change any more, and comparing it with the text it was expanded from would
+    /// save it again. Undo kept from before the save must not hold `LineEdits` values relative to the old file either:
+    /// lines the save wrote have different text in the new file, so undo should keep each line's absolute text and set
+    /// it with `replaceLine(_:with:)`, which works out the change against whichever file is mapped.
     var onLinesSaved: (() -> Void)?
 
     /// Replaces a line in line mode, as collapsing a changed record does. Going back to the file's text undoes the change.
@@ -245,7 +252,9 @@ public final class Document: NSDocument {
         lineEditsDidChange()
     }
 
-    /// Sets every change at once, such as for undo.
+    /// Sets every change at once. Changes are relative to the file mapped now, which a save replaces (`onLinesSaved`):
+    /// a value kept from before a save, such as by undo, no longer means the same text. Undo should keep each line's
+    /// text instead and set it with `replaceLine(_:with:)`.
     func setLineEdits(_ edits: LineEdits) {
         lineEdits = edits
         lineEditsDidChange()
