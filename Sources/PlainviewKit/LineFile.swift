@@ -58,6 +58,15 @@ public struct LineList: Sendable {
         scanned = file.bodyStart
     }
 
+    /// A complete list from line starts already known, such as those `LineFileWriter` returns.
+    public init(file: LineFile, starts: ContiguousArray<UInt32>) {
+        precondition(starts.first.map { Int($0) == file.bodyStart } ?? false, "Line starts must begin at the body.")
+        precondition(Int(starts[starts.count - 1]) <= file.data.count, "Line starts must be within the file.")
+        self.file = file
+        self.starts = starts
+        scanned = file.data.count
+    }
+
     /// Whether the whole file has been scanned, so `count` includes a last line without a break.
     public var isComplete: Bool { scanned >= file.data.count }
 
