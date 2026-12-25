@@ -25,6 +25,23 @@ struct LineCheckerTests {
         return LineChecker(expander: FakeExpander()).check(lines, every: every, progress: progress)
     }
 
+    @Test func checksTheDocumentAsItIsNow() throws {
+        var list = LineList(file: try LineFile(data: Data("{}\nx\n{}\n".utf8)))
+        list.scanAll()
+        var edits = LineEdits()
+        edits.delete(1..<2)
+        edits.insert(["y"], at: 0)
+        let result = LineChecker(expander: FakeExpander()).check(LineDocument(lines: list, edits: edits))
+        #expect(result.problems.map(\.line) == [0])
+        #expect(result.problems.first?.diagnostic.message.hasPrefix("Line 1: ") == true)
+    }
+
+    @Test func aProblemMovesWithItsLine() {
+        let problem = LineProblem(line: 4, diagnostic: Diagnostic(range: NSRange(location: 1, length: 2), message: "Line 5: Bad"))
+        let moved = problem.moved(to: 9)
+        #expect(moved.line == 9 && moved.diagnostic.message == "Line 10: Bad" && moved.diagnostic.range == problem.diagnostic.range)
+    }
+
     @Test func problemsNameTheirLine() throws {
         let result = try check("{}\nx\n{!}\n")
         #expect(result.problems == [

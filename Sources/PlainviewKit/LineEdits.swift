@@ -228,7 +228,7 @@ public struct LineEdits: Sendable, Equatable {
 
     // MARK: Changing
 
-    /// Replaces a line. Text equal to `original`, the text of the line it reads or replaced (`original(ofLine:in:)`),
+    /// Replaces a line, which must exist: one before `count(in:)`. Text equal to `original`, the text of the line it reads or replaced (`original(ofLine:in:)`),
     /// puts that line back; nil when there is none, for a line added as new text.
     /// The text can't hold a line feed. It can't end in a carriage return either, which before an LF ending would join
     /// it, unless `mayEndInCR`, for a line whose ending is CRLF or that has none (`LineList.keepsCarriageReturn(ofLine:)`),
@@ -245,7 +245,8 @@ public struct LineEdits: Sendable, Equatable {
     }
 
     /// Sets a line's text even when it equals the file's, such as the saved line of an expanded record in a save's
-    /// snapshot, so it wins over the file. The text can't hold a line feed; it may end in a carriage return.
+    /// snapshot, so it wins over the file. The line must exist. The text can't hold a line feed; it may end in a
+    /// carriage return.
     public mutating func set(line: Int, to text: String) {
         precondition(line >= 0, "Lines start at 0.")
         Self.checkLine(text, mayEndInCR: true)

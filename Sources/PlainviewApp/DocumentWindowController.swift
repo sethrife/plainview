@@ -551,11 +551,14 @@ public final class DocumentWindowController: NSWindowController {
             return
         }
         let checker = LineChecker(expander: expander)
+        // The document as it is now: lines changed later are checked again as they change (`recheck(lines:)`).
+        let edits = source.lineEdits
         validation = Task { [weak self, weak list] in
             // Only the newest result matters. The final one is yielded last, so it is never dropped.
             let results = AsyncStream<(LineChecker.Result, isFinal: Bool)>(bufferingPolicy: .bufferingNewest(1)) { continuation in
                 let work = Task.detached(priority: .utility) {
-                    let final = checker.check(lines, isCancelled: { Task.isCancelled }) { continuation.yield(($0, false)) }
+                    let document = LineDocument(lines: lines, edits: edits)
+                    let final = checker.check(document, isCancelled: { Task.isCancelled }) { continuation.yield(($0, false)) }
                     if !Task.isCancelled { continuation.yield((final, true)) }
                     continuation.finish()
                 }
@@ -580,7 +583,7 @@ public final class DocumentWindowController: NSWindowController {
     /// Shows problems found, without those on lines the list no longer has, as after a save that left one line fewer
     /// while the check ran.
     private func show(_ result: LineChecker.Result, in list: RecordListView) {
-        let count = list.lines.count
+        let count = source.lineEdits.count(in: list.lines)
         var result = result
         if let last = result.problems.last, last.line >= count {
             for problem in result.problems where problem.line >= count {
@@ -596,8 +599,9 @@ public final class DocumentWindowController: NSWindowController {
         list.problems = byLine
         status.diagnostics = result.problems.map(\.diagnostic)
         status.totalProblems = result.errors + result.warnings
-        // The check reads the file: lines changed since, or saved from records after it started, are checked again.
-        recheck(lines: recheckedLines.union(source.lineEdits.changedLines).sorted())
+        // The check reads the document as it was when it started: lines changed since, or saved from records after it
+        // started, are checked again.
+        recheck(lines: recheckedLines.sorted())
     }
 
     /// Checks changed lines of the list again, as they are now, replacing their problems and adjusting the count.
@@ -612,7 +616,8 @@ public final class DocumentWindowController: NSWindowController {
         var problems = lineProblems
         var count = total
         var byLine = list.problems
-        for line in changed where line < lines.count && line < list.lines.count {
+        let lineCount = min(source.lineEdits.count(in: lines), source.lineEdits.count(in: list.lines))
+        for line in changed where line < lineCount {
             let text = source.lineEdits.text(ofLine: line, in: lines)
             let diagnostics = if LineChecker.isBlank(text) {
                 expander.blankLineWarning.flatMap { warning in
@@ -646,7 +651,8 @@ public final class DocumentWindowController: NSWindowController {
     /// before the file does.
     private func recordFollows(_ line: Int, in lines: LineList) -> Bool {
         var next = line + 1
-        while next < lines.count {
+        let count = source.lineEdits.count(in: lines)
+        while next < count {
             if !LineChecker.isBlank(source.lineEdits.text(ofLine: next, in: lines)) { return true }
             next += 1
         }

@@ -143,6 +143,16 @@ extension LineSearchTests {
         #expect(LineSearch.lines(containing: "A", in: list, edits: edits).map(\.range.location) == [0, 1, 0, 0])
     }
 
+    @Test func findsLinesWhereTheyAreNow() throws {
+        var list = LineList(file: try LineFile(data: Data("apple\npear\napple pie\n".utf8)))
+        list.scanAll()
+        var edits = LineEdits()
+        edits.delete(0..<1)
+        edits.insert(["green apple"], at: 0)
+        let found = LineSearch.lines(containing: "apple", in: list, edits: edits)
+        #expect(found.map(\.line) == [0, 2])
+    }
+
     @Test func searchingIsFast() throws {
         let line = Array(#"{"id":12345,"name":"Ada Lovelace","tags":["x","y"],"note":"nothing to see here"}"#.utf8) + [0x0A]
         let data = Data((0..<500_000).flatMap { _ in line })   // 42 MB
