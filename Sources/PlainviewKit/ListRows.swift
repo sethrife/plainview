@@ -45,6 +45,7 @@ public struct ListRows: Sendable, Equatable {
     /// False when ten lines are already expanded, or this one is.
     @discardableResult
     public mutating func expand(line: Int, rows: Int) -> Bool {
+        precondition(line >= 0, "Lines start at 0.")
         guard !isFull, expansion(ofLine: line) == nil else { return false }
         expansions.append(Expansion(line: line, rows: max(1, rows)))
         expansions.sort { $0.line < $1.line }

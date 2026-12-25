@@ -49,3 +49,12 @@ struct ListRowsTests {
         #expect(!again)   // already expanded
     }
 }
+
+extension ListRowsTests {
+    @Test func expandingANegativeLineIsAMistake() async {
+        await #expect(processExitsWith: .failure) {
+            var rows = ListRows()
+            rows.expand(line: -1, rows: 3)
+        }
+    }
+}

@@ -27,16 +27,67 @@ struct LineEditsTests {
         #expect(edits.isEmpty)
     }
 
-    @Test func savedChangesAreRemovedAndLaterOnesKept() {
+    @Test func savedChangesAreRemovedAndLaterOnesKept() throws {
         var saved = LineEdits()
         saved.replace(line: 0, with: "x", original: "a")
         saved.replace(line: 5, with: "y", original: "b")
         var now = saved
         now.replace(line: 5, with: "z", original: "b")   // changed again during the save
         now.replace(line: 9, with: "w", original: "c")   // new during the save
-        let left = now.removing(saved)
+        let left = now.removing(saved, writtenFrom: try lines("a\n"))
         #expect(left.changedLines == [5, 9])
         #expect(left.replaced[5] == "z")
+    }
+
+    @Test func aLineChangedBackDuringASaveDiffersFromTheNewFile() throws {
+        let old = try lines("a\nb\n")
+        var saved = LineEdits()
+        saved.replace(line: 0, with: "x", original: "a")
+        var now = saved
+        now.replace(line: 0, with: "a", original: "a")   // back to the old file's text while "x" was written
+        #expect(now.isEmpty)
+        let left = now.removing(saved, writtenFrom: old)
+        #expect(left.replaced == [0: "a"])
+    }
+
+    @Test func savedLinesStillTheSameAreRemoved() throws {
+        let old = try lines("a\nb\nc\n")
+        var saved = LineEdits()
+        saved.replace(line: 0, with: "x", original: "a")
+        saved.replace(line: 1, with: "y", original: "b")
+        var now = saved
+        now.replace(line: 1, with: "z", original: "b")   // changed again: kept
+        now.replace(line: 2, with: "w", original: "c")   // not in the save: kept
+        let left = now.removing(saved, writtenFrom: old)
+        #expect(left.replaced == [1: "z", 2: "w"])
+    }
+
+    @Test func aSetLineEqualToTheOldFileLeavesNoChange() throws {
+        // The snapshot set line 0 to its own text; the new file holds the same text.
+        var saved = LineEdits()
+        saved.set(line: 0, to: "a")
+        let left = LineEdits().removing(saved, writtenFrom: try lines("a\n"))
+        #expect(left.isEmpty)
+    }
+
+    @Test func setRecordsTextEqualToTheFile() {
+        var edits = LineEdits()
+        edits.set(line: 3, to: "same")
+        #expect(edits.isChanged(3))
+        #expect(edits.replaced == [3: "same"])
+        edits.set(line: 3, to: "other")
+        #expect(edits.replaced == [3: "other"])
+    }
+
+    @Test func aLinesOwnTextMayEndInACarriageReturn() {
+        // "x\r\r\n" holds the line "x\r"; writing it back gives the same bytes.
+        var edits = LineEdits()
+        edits.replace(line: 0, with: "y", original: "x\r")
+        edits.replace(line: 0, with: "x\r", original: "x\r")
+        #expect(edits.isEmpty)
+        // The save snapshot sets an unchanged expanded record to its own text, which may end the same way.
+        edits.set(line: 0, to: "x\r")
+        #expect(edits.replaced == [0: "x\r"])
     }
 
     @Test func changedLinesAreSorted() {
@@ -61,5 +112,46 @@ struct LineEditsTests {
         #expect(ExpandedRecords.savedLine(text: "{\n  \"a\": 1\n}", original: "{ \"a\":1 }", isChanged: false, collapse: collapse) == "{ \"a\":1 }")
         #expect(ExpandedRecords.savedLine(text: "{\n  \"a\": 2\n}", original: "{\"a\":1}", isChanged: true, collapse: collapse) == "{\"a\":2}")
         #expect(ExpandedRecords.savedLine(text: "bad\n  text", original: "x", isChanged: true, collapse: collapse) == "bad text")
+    }
+}
+
+extension LineEditsTests {
+    @Test func aReplacementCantHoldALineFeed() async {
+        await #expect(processExitsWith: .failure) {
+            var edits = LineEdits()
+            edits.replace(line: 0, with: "a\nb", original: "a")
+        }
+    }
+
+    @Test func aReplacementCantHoldACRLF() async {
+        await #expect(processExitsWith: .failure) {
+            var edits = LineEdits()
+            edits.replace(line: 0, with: "a\r\nb", original: "a")
+        }
+    }
+
+    @Test func aReplacementCantEndInACarriageReturn() async {
+        await #expect(processExitsWith: .failure) {
+            var edits = LineEdits()
+            edits.replace(line: 0, with: "b\r", original: "a")
+        }
+    }
+
+    @Test func setCantHoldALineBreak() async {
+        await #expect(processExitsWith: .failure) {
+            var edits = LineEdits()
+            edits.set(line: 0, to: "a\r\n")
+        }
+    }
+
+    @Test func lineNumbersCantBeNegative() async {
+        await #expect(processExitsWith: .failure) {
+            var edits = LineEdits()
+            edits.replace(line: -1, with: "a", original: "b")
+        }
+        await #expect(processExitsWith: .failure) {
+            var edits = LineEdits()
+            edits.set(line: -1, to: "a")
+        }
     }
 }
