@@ -281,14 +281,15 @@ public final class Document: NSDocument {
     /// The lines that expanded records would be saved as, by line, for records that were changed. Set by the window.
     /// Unchanged records aren't included: their lines are saved as they are in the file, byte for byte.
     var expandedLinesSource: (() -> [Int: String])?
-    /// Called after a save in line mode, once `lines` is the new file and `lineEdits` what is left. Set by the window.
+    /// Called after a save in line mode, once `lines` is the new file and `lineEdits` what is left, with the lines the
+    /// save wrote from expanded records, in order. Set by the window.
     ///
     /// The window must then treat the new file's text as each expanded record's original: a record saved unchanged,
     /// or saved and left as it was, isn't a change any more, and comparing it with the text it was expanded from would
     /// save it again. Undo kept from before the save must not hold `LineEdits` values relative to the old file either:
     /// lines the save wrote have different text in the new file, so undo should keep each line's absolute text and set
     /// it with `replaceLine(_:with:)`, which works out the change against whichever file is mapped.
-    var onLinesSaved: (() -> Void)?
+    var onLinesSaved: (([Int]) -> Void)?
 
     /// Replaces a line in line mode, as collapsing a changed record does. Going back to the file's text undoes the change.
     /// "" for a last line without a line break is ignored: saved, it would leave no line at all, the file one line
@@ -490,7 +491,7 @@ public final class Document: NSDocument {
         for line in left.changedLines where line >= saved.count { left.removeChange(line: line) }
         lines = saved
         lineEdits = left
-        onLinesSaved?()
+        onLinesSaved?(snapshot.expanded.keys.filter { $0 < saved.count }.sorted())
     }
 
     public override func data(ofType typeName: String) throws -> Data {

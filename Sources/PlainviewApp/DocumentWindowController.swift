@@ -289,7 +289,7 @@ public final class DocumentWindowController: NSWindowController {
             // The document holds the lines; the list's hidden text view is empty and never changes.
             source.textSource = nil
             source.textPrefixSource = nil
-            source.onLinesSaved = { [weak self] in self?.linesSaved() }
+            source.onLinesSaved = { [weak self] in self?.linesSaved(writtenFromRecords: $0) }
             listType = source.chosenTypeID
         } else {
             source.onLinesSaved = nil
@@ -485,9 +485,9 @@ public final class DocumentWindowController: NSWindowController {
     }
 
     /// After a save in line mode: the list shows the new file and the changes left. The new file may have one line
-    /// fewer, whose problems go. The lines written from expanded records, such as an invalid one's joined line, are
-    /// checked again.
-    private func linesSaved() {
+    /// fewer, whose problems go. The lines the save wrote from expanded records (`written`), such as an invalid one's
+    /// joined line, are checked again; the other lines changed were checked when they changed.
+    private func linesSaved(writtenFromRecords written: [Int]) {
         guard !isClosed, let list = surface as? RecordListView, let lines = source.lines else { return }
         list.replaceLines(lines, edits: source.lineEdits)
         let removed = lineProblems.count { $0.line >= lines.count }
@@ -497,7 +497,7 @@ public final class DocumentWindowController: NSWindowController {
             status.diagnostics = lineProblems.map(\.diagnostic)
             status.totalProblems = status.totalProblems.map { max(0, $0 - removed) }
         }
-        recheck(lines: list.expandedLines)
+        recheck(lines: written)
         if source.isPlainviewDraft { synchronizeWindowTitleWithDocumentName() }
     }
 
@@ -592,7 +592,8 @@ public final class DocumentWindowController: NSWindowController {
     }
 
     /// Checks changed lines of the list again, as they are now, replacing their problems and adjusting the count.
-    /// Blank lines are left as the check of the file found them: whether one warns depends on the lines after it.
+    /// A blank line gets the blank line warning when a record follows it, as in the check of the file. Only the changed
+    /// lines are checked: blank lines before one that became blank or stopped being so keep what the check found.
     private func recheck(lines changed: [Int]) {
         guard !changed.isEmpty, let expander = typeBundle?.recordExpander, let list = surface as? RecordListView,
               let lines = source.lines else { return }
@@ -604,8 +605,14 @@ public final class DocumentWindowController: NSWindowController {
         var byLine = list.problems
         for line in changed where line < lines.count && line < list.lines.count {
             let text = source.lineEdits.text(ofLine: line, in: lines)
-            guard !text.utf8.allSatisfy({ $0 == 0x20 || $0 == 0x09 || $0 == 0x0D }) else { continue }
-            let found = expander.validate(text).map {
+            let diagnostics = if LineChecker.isBlank(text) {
+                expander.blankLineWarning.flatMap { warning in
+                    recordFollows(line, in: lines) ? [LineChecker.blankLineProblem(text, warning: warning)] : nil
+                } ?? []
+            } else {
+                expander.validate(text)
+            }
+            let found = diagnostics.map {
                 LineProblem(line: line, diagnostic: Diagnostic(range: $0.range, severity: $0.severity,
                                                                message: "Line \(line + 1): \($0.message)"))
             }
@@ -624,6 +631,17 @@ public final class DocumentWindowController: NSWindowController {
         list.problems = byLine
         status.diagnostics = problems.map(\.diagnostic)
         status.totalProblems = max(0, count)
+    }
+
+    /// Whether a line that isn't blank comes after `line`, as the document has them now, or the lines found so far end
+    /// before the file does.
+    private func recordFollows(_ line: Int, in lines: LineList) -> Bool {
+        var next = line + 1
+        while next < lines.count {
+            if !LineChecker.isBlank(source.lineEdits.text(ofLine: next, in: lines)) { return true }
+            next += 1
+        }
+        return !lines.isComplete
     }
 
     private func show(_ diagnostics: [Diagnostic]) {

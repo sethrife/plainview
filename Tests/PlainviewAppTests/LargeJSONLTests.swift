@@ -1164,6 +1164,23 @@ extension AppTests {
             #expect(window.surface.textView.string.hasPrefix("{\"id\":0}\n"))
         }
 
+        @Test func aLineEmptiedBySavingARecordGetsTheBlankLineWarning() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            #expect(await waitUntil { !window.status.isChecking })
+            #expect(window.status.totalProblems == 0)
+            window.expandRecord(line: 6)
+            list.expandedRecord(ofLine: 6)!.text = ""
+            await saved(document)
+            #expect(try savedLine(document, 6) == "")
+            #expect(window.status.totalProblems == 1)
+            #expect(window.status.diagnostics?.first?.severity == .warning)
+            #expect(window.status.diagnostics?.first?.message.hasPrefix("Line 7:") == true)
+            list.expandedRecord(ofLine: 6)!.text = "{\"id\":6}"
+            await saved(document)
+            #expect(window.status.totalProblems == 0)
+        }
+
         @Test func aDraftsTitleFollowsItsFirstLine() async throws {
             let document = try testController.openDraft(text: Self.contents(clean: true), type: "jsonl", display: false)
             documents.append(document)

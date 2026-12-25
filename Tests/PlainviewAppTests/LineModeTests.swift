@@ -162,11 +162,18 @@ extension AppTests {
             scanned(document)
             let old = document.lines!.file.id
             var mapped: [UUID] = []
-            document.onLinesSaved = { mapped.append(document.lines!.file.id) }
+            var fromRecords: [[Int]] = []
+            document.onLinesSaved = {
+                mapped.append(document.lines!.file.id)
+                fromRecords.append($0)
+            }
+            document.expandedLinesSource = { [3: "[]"] }
             document.replaceLine(1, with: "{}")
             await saved(document)
             #expect(mapped.count == 1)
             #expect(mapped.first != old)
+            // With the lines it wrote from expanded records, which the window checks again.
+            #expect(fromRecords == [[3]])
         }
 
         /// Runs `during` on the main thread once the next save has taken its snapshot, before that save finishes:

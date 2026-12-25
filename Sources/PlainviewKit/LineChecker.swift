@@ -34,6 +34,19 @@ public struct LineChecker: Sendable {
 
     public init(expander: any RecordExpander) { self.expander = expander }
 
+    /// Whether a line is blank: JSON whitespace only (spaces, tabs and carriage returns, as a line holds no line feed),
+    /// or nothing. A blank line holds no record: it isn't checked as one, nor expanded. The checker, the record list
+    /// and its menus all decide so here.
+    public static func isBlank(_ text: String) -> Bool {
+        text.utf8.allSatisfy { $0 == 0x20 || $0 == 0x09 || $0 == 0x0D }
+    }
+
+    /// The problem a blank line has before a record, as the checker reports it, with `warning` the expander's
+    /// `blankLineWarning`, before "Line N:" is put in front.
+    public static func blankLineProblem(_ text: String, warning: String) -> Diagnostic {
+        Diagnostic(range: NSRange(location: 0, length: max(1, text.utf16.count)), severity: .warning, message: warning)
+    }
+
     /// Checks lines in order. Expects a complete list: blank lines at the end of it are treated as the end of the file,
     /// so they don't warn. `progress` gets the result so far every `every` lines;
     /// `isCancelled` is asked every 1,000 lines. Both are called on the calling thread, so `Task.isCancelled` works,
@@ -82,16 +95,13 @@ public struct LineChecker: Sendable {
 
         func check(_ line: Int) {
             let text = lines.text(ofLine: line)
-            if text.utf8.allSatisfy({ $0 == 0x20 || $0 == 0x09 || $0 == 0x0D }) {
+            if LineChecker.isBlank(text) {
                 if blankStart == nil, blankLineWarning != nil { blankStart = line }
                 return
             }
             if let start = blankStart, let warning = blankLineWarning {
                 let kept = start..<min(line, start + max(0, LineChecker.maxEach - result.warnings))
-                for blank in kept {
-                    let length = max(1, lines.text(ofLine: blank).utf16.count)
-                    add(Diagnostic(range: NSRange(location: 0, length: length), severity: .warning, message: warning), line: blank)
-                }
+                for blank in kept { add(LineChecker.blankLineProblem(lines.text(ofLine: blank), warning: warning), line: blank) }
                 result.warnings += line - kept.upperBound
                 blankStart = nil
             }
