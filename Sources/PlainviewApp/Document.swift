@@ -70,6 +70,40 @@ public final class Document: NSDocument {
         }
     }
 
+    /// AppKit counts an edit for every undo step, which writes "Edited" under the title. In line mode expanding and
+    /// collapsing a record are undo steps that change nothing, so AppKit's count is cleared whenever there is
+    /// nothing to save. (In text mode every undo step is a change to the text.)
+    public override func updateChangeCount(_ change: NSDocument.ChangeType) {
+        super.updateChangeCount(change)
+        guard change != .changeCleared, change != .changeAutosaved else { return }
+        clearAppKitEdits()
+    }
+
+    /// In line mode, AppKit's count of edits follows the document's own (`hasUnautosavedChanges`): when there is
+    /// nothing to save, AppKit counts nothing either. Its count also goes up for each change typed in an expanded
+    /// record, and a save that starts between them leaves it behind.
+    private func clearAppKitEdits() {
+        guard isLineMode, !hasUnautosavedChanges, super.isDocumentEdited else { return }
+        super.updateChangeCount(.changeCleared)
+    }
+
+    /// After a save that leaves nothing to save, tells AppKit again. AppKit counts the save, and shows "Edited" or
+    /// not, while the save ends, before its completion here counts it saved; it shows the state again only when told
+    /// of a change.
+    private func showSavedState() {
+        guard !hasUnautosavedChanges else { return }
+        super.updateChangeCount(.changeCleared)
+        for controller in windowControllers where controller.window?.isDocumentEdited == true {
+            controller.setDocumentEdited(false)
+        }
+    }
+
+    /// Whether AppKit counts an unsaved edit, as the title bar shows it. For tests.
+    var appKitCountsAnEdit: Bool { super.isDocumentEdited }
+
+    /// Counts an edit in AppKit only, as an undo step or a change typed during a save does. For tests.
+    func countAppKitEditForTesting() { super.updateChangeCount(.changeDone) }
+
     public override class var autosavesInPlace: Bool { true }
     /// Any file opens as text. Without this, AppKit finds no type it can read and turns off File > Open….
     public override class var readableTypes: [String] { ["public.data"] }
@@ -336,6 +370,7 @@ public final class Document: NSDocument {
     /// Not while a save in line mode is writing: the change it writes isn't on disk yet, and once it is, what is left
     /// (`linesSaved`) brings the file's old text back as a change to save. Nor while what the disk holds is unknown.
     func linesMayMatchDisk() {
+        defer { clearAppKitEdits() }
         guard isLineMode, hasUnautosavedChanges, problem != .changedOnDisk, !isDiskUnknown, lineEdits.isEmpty,
               !isWritingLines, expandedLinesSource?().isEmpty ?? true else { return }
         pendingSave?.cancel()
@@ -613,6 +648,8 @@ public final class Document: NSDocument {
                 if operation == .saveAsOperation, let draft, draft != url { try? FileManager.default.removeItem(at: draft) }
             }
             completionHandler(error)
+            // After AppKit's own count for the save, which may still count changes made while it was written.
+            if error == nil { self.showSavedState() }
         }
     }
 
