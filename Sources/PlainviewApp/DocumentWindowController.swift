@@ -764,6 +764,9 @@ public final class DocumentWindowController: NSWindowController {
     }
 
     /// Expands a record in the list, as one undo step that collapses it again.
+    ///
+    /// Undoing it collapses the record as it is then, typing included: what was typed in it becomes the line's text,
+    /// rather than going, and redo brings the record back as it was. Typing in a record has its own undo, in the record.
     func expandRecord(line: Int) {
         guard let list = surface as? RecordListView, changingRecords({ list.expand(line: line) }) else { return }
         source.undoManager?.registerUndo(withTarget: self) { $0.collapseRecords([line], actionName: "Expand Record") }
