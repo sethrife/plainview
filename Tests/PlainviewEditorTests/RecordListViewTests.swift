@@ -2,6 +2,7 @@ import AppKit
 import Testing
 import JSONBundle
 import PlainviewKit
+import Synchronization
 @testable import PlainviewEditor
 
 @MainActor @Suite(.serialized) final class RecordListViewTests {
@@ -303,14 +304,16 @@ import PlainviewKit
     @Test func aSearchDropsMatchesOnLinesThatAreGone() async throws {
         let list = try makeList("[1]\n[2]\n[\"bad\"]")
         #expect(await scanned(list))
-        list.searcher = Self.slowSearch
+        let gate = SearchGate()
+        list.searcher = gate.searcher
         list.showFind()
         let search = Task { await list.find("bad") }
-        try await Task.sleep(for: .milliseconds(50))
+        #expect(await eventually { gate.hasStarted })
         // As after a save that left the file a line shorter, while the search was running.
         var lines = LineList(file: try LineFile(data: Data("[1]\n[2]\n".utf8)))
         lines.scanAll()
         list.replaceLines(lines, edits: LineEdits())
+        gate.open()
         await search.value
         #expect(list.findBar.count.stringValue == "Not found")
         #expect(list.highlight == nil)
@@ -644,6 +647,24 @@ import PlainviewKit
     static let slowSearch: RecordListView.Searcher = { query, lines, edits, limit, isCancelled in
         Thread.sleep(forTimeInterval: 0.3)
         return LineSearch.lines(containing: query, in: lines, edits: edits, limit: limit, isCancelled: isCancelled)
+    }
+
+    /// A search that waits, once started, until the test opens the gate.
+    final class SearchGate: Sendable {
+        private let started = Mutex(false)
+        private let gate = DispatchSemaphore(value: 0)
+
+        var hasStarted: Bool { started.withLock { $0 } }
+
+        func open() { gate.signal() }
+
+        var searcher: RecordListView.Searcher {
+            { [self] query, lines, edits, limit, isCancelled in
+                started.withLock { $0 = true }
+                gate.wait()
+                return LineSearch.lines(containing: query, in: lines, edits: edits, limit: limit, isCancelled: isCancelled)
+            }
+        }
     }
 
     /// Waits up to a second for `condition`.
