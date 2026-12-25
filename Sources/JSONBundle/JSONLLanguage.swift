@@ -12,7 +12,10 @@ public struct JSONLLanguage: LanguageBundle {
     public init() {}
 
     public let commands = [
-        BundleCommand(id: "jsonl.sortKeys", title: "Sort Keys") { text, _ in
+        BundleCommand(id: "jsonl.sortKeys", title: "Sort Keys",
+                      lineChange: { line in
+                          try withLargeStack { JSONWriter.minified(JSONWriter.sorted(try JSONReader.read(line).value)) }
+                      }) { text, _ in
             .replace(try JSONLines.rewrite(text) { JSONWriter.minified(JSONWriter.sorted($0)) })
         },
     ]
