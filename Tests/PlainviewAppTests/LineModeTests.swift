@@ -490,12 +490,34 @@ extension AppTests {
             #expect(document.lines?.text(ofLine: 4) == "{}")
         }
 
+        @Test func emptyingALastLineWithoutABreakIsIgnored() async throws {
+            let document = try open(String(Self.contents.dropLast()))
+            scanned(document)
+            let last = Self.recordCount - 1
+            // Saving "" there would leave no last line at all, and the list a row short.
+            document.replaceLine(last, with: "")
+            #expect(document.lineEdits.isEmpty)
+            #expect(!document.hasUnautosavedChanges)
+            document.replaceLine(last, with: "{\"x\":1}")
+            document.replaceLine(last, with: "")
+            #expect(document.lineEdits.replaced[last] == "{\"x\":1}")
+            await saved(document)
+            #expect(document.lines?.count == Self.recordCount)
+            #expect(document.lines?.text(ofLine: last) == "{\"x\":1}")
+            // Any other line may be emptied.
+            document.replaceLine(last - 1, with: "")
+            #expect(document.lineEdits.replaced[last - 1] == "")
+        }
+
         @Test func emptyingALastLineWithoutABreakLeavesOneLineFewer() async throws {
             let document = try open(String(Self.contents.dropLast()))
             scanned(document)
             let last = Self.recordCount - 1
             let original = document.lines!.text(ofLine: last)
-            document.replaceLine(last, with: "")
+            // Only as a whole set of changes, such as undo might keep: `replaceLine` ignores it.
+            var edits = LineEdits()
+            edits.replace(line: last, with: "", original: original)
+            document.setLineEdits(edits)
             var once = true
             // Changed back while the snapshot is taken: the line no longer exists once saved, so the change goes.
             document.expandedLinesSource = {

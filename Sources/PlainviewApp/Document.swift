@@ -240,6 +240,8 @@ public final class Document: NSDocument {
     var onLinesSaved: (() -> Void)?
 
     /// Replaces a line in line mode, as collapsing a changed record does. Going back to the file's text undoes the change.
+    /// "" for a last line without a line break is ignored: saved, it would leave no line at all, the file one line
+    /// shorter, and the list a row short, so typing on that line later would be lost.
     func replaceLine(_ line: Int, with text: String) {
         guard var lines else { return }
         if line >= lines.count {
@@ -247,7 +249,7 @@ public final class Document: NSDocument {
             while line >= lines.count, lines.scan(next: LineFile.chunkSize) {}
             self.lines = lines
         }
-        guard line < lines.count else { return }
+        guard line < lines.count, !(text.isEmpty && Self.isLastLineWithoutBreak(line, in: lines)) else { return }
         lineEdits.replace(line: line, with: text, original: lines.text(ofLine: line))
         lineEditsDidChange()
     }
@@ -317,12 +319,16 @@ public final class Document: NSDocument {
     /// line at all, and the list a row short. The file keeps the line until the record holds text again.
     private func savedEdits(for lines: LineList) -> (edits: LineEdits, expanded: [Int: String]) {
         var edits = lineEdits
-        let lastLineHasNoBreak = lines.count > 0 && lines.count == lines.starts.count
         let expanded = (expandedLinesSource?() ?? [:]).filter { line, text in
-            line < lines.count && !(text.isEmpty && line == lines.count - 1 && lastLineHasNoBreak)
+            line < lines.count && !(text.isEmpty && Self.isLastLineWithoutBreak(line, in: lines))
         }
         for (line, text) in expanded { edits.set(line: line, to: text) }
         return (edits, expanded)
+    }
+
+    /// Whether `line` is the last of a complete list and has no line break after it.
+    private static func isLastLineWithoutBreak(_ line: Int, in lines: LineList) -> Bool {
+        lines.isComplete && line == lines.count - 1 && lines.count == lines.starts.count
     }
 
     /// `lines`, scanned to the end on this thread if the window's scan hasn't finished, such as when AppKit saves
