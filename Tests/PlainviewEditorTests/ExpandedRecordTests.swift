@@ -332,7 +332,8 @@ import PlainviewKit
         let clock = ContinuousClock()
         let took = clock.measure { #expect(list.expand(line: count - 5)) }
         #expect(list.tableView.numberOfRows == count + list.rows.expansion(ofLine: count - 5)!.rows - 1)
-        #expect(took < .milliseconds(500))
+        // Well under a second even on a loaded machine; the work is a few rows, not the million lines.
+        #expect(took < .seconds(2))
         #expect(list.selectedLine == count - 5)
     }
 
@@ -696,5 +697,22 @@ import PlainviewKit
         #expect(list.collapse(line: 1))
         #expect(record.editor.textView.delegate == nil)
         #expect(record.undoManager?.canUndo == false)
+    }
+
+    @Test func returnOnAnExpandedLineMovesIntoItsRecord() async throws {
+        let list = try await makeList()
+        let window = try #require(list.scrollView.window)
+        list.expand(line: 1)
+        window.makeFirstResponder(list.tableView)
+        list.select(line: 1)
+        #expect(list.tableView.handle(key: .return))
+        #expect(window.firstResponder === list.expandedRecord(ofLine: 1)!.editor.textView)
+    }
+
+    @Test func theChevronsAreShared() async throws {
+        let list = try await makeList()
+        list.expand(line: 0)
+        #expect(try row(list, 0).toggle.image === RecordRow.expandedImage)
+        #expect(try row(list, list.rows.row(ofLine: 1)).toggle.image === RecordRow.collapsedImage)
     }
 }

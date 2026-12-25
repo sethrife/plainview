@@ -224,7 +224,15 @@ extension RecordListView {
     func handle(_ key: ListKey) -> Bool {
         guard !isClosed, let line = selectedLine else { return false }
         switch key {
-        case .return, .right:
+        case .return:
+            // Into a record already expanded.
+            if let record = records[line] {
+                tableView.window?.makeFirstResponder(record.editor.textView)
+            } else {
+                requestExpand(line)
+            }
+            return true
+        case .right:
             if records[line] == nil { requestExpand(line) }
             return true
         case .left:

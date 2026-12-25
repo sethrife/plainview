@@ -777,6 +777,8 @@ public final class RecordRow: NSTableCellView {
     private var numberEdge: NSLayoutConstraint!
     private var contentStart: NSLayoutConstraint!
     static let numberFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+    static let expandedImage = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)
+    static let collapsedImage = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)
 
     /// Where the line numbers end for a list of `count` rows: at 34 as in the editor's gutter,
     /// or further for numbers of more than three digits, which start at 10, after the dot.
@@ -857,7 +859,8 @@ public final class RecordRow: NSTableCellView {
         if state != .none {
             let isExpanded = state == .expanded
             let label = "\(isExpanded ? "Collapse" : "Expand") record on line \(line + 1)"
-            toggle.image = NSImage(systemSymbolName: isExpanded ? "chevron.down" : "chevron.right", accessibilityDescription: label)
+            // The button's label names the line; the images are shared.
+            toggle.image = isExpanded ? Self.expandedImage : Self.collapsedImage
             toggle.setAccessibilityLabel(label)
         }
         setAccessibilityElement(true)
