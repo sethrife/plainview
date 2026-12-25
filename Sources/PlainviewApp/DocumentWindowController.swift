@@ -84,6 +84,10 @@ public final class DocumentWindowController: NSWindowController {
         window.center()
         super.init(window: window)
         shouldCascadeWindows = true
+        let center = NotificationCenter.default
+        for name in [NSWindow.didEndLiveResizeNotification, NSWindow.willCloseNotification] {
+            center.addObserver(self, selector: #selector(rememberSize(_:)), name: name, object: window)
+        }
 
         stack.orientation = .vertical
         stack.spacing = 0
@@ -111,6 +115,11 @@ public final class DocumentWindowController: NSWindowController {
         // A tab dragged into its own window becomes key there, so this also covers new windows made that way.
         NotificationCenter.default.addObserver(self, selector: #selector(showTabBar),
                                                name: NSWindow.didBecomeKeyNotification, object: window)
+        // Last, once the toolbar has made the window taller.
+        if let size = settings.windowSize {
+            window.setFrame(Self.frame(of: size, on: window.screen ?? NSScreen.main), display: false)
+            window.center()
+        }
     }
 
     /// A new window joins the frontmost Plainview window as a tab. AppKit does this by itself only while
@@ -1068,4 +1077,26 @@ extension DocumentWindowController: NSToolbarItemValidation, NSMenuItemValidatio
     public func validateToolbarItem(_ item: NSToolbarItem) -> Bool { isAvailable(item.action) }
 
     public func validateMenuItem(_ item: NSMenuItem) -> Bool { isAvailable(item.action) }
+}
+
+// MARK: Window size
+
+extension DocumentWindowController {
+    /// The smallest size a remembered window size opens at.
+    static let smallestSize = NSSize(width: 400, height: 300)
+
+    /// A frame of `size`, kept within the screen's visible area and no smaller than `smallestSize`.
+    static func frame(of size: NSSize, on screen: NSScreen?) -> NSRect {
+        var size = NSSize(width: max(size.width, smallestSize.width), height: max(size.height, smallestSize.height))
+        if let visible = screen?.visibleFrame {
+            size = NSSize(width: min(size.width, visible.width), height: min(size.height, visible.height))
+        }
+        return NSRect(origin: .zero, size: size)
+    }
+
+    /// Remembers the window's size for new windows, after the user resizes it and when it closes; not in full screen.
+    @objc func rememberSize(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, !window.styleMask.contains(.fullScreen) else { return }
+        settings.windowSize = window.frame.size
+    }
 }

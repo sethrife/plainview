@@ -31,6 +31,14 @@ public final class AppSettings {
         didSet { defaults.set(disabledBundles.sorted(), forKey: "disabledBundles") }
     }
 
+    /// The size of the window last resized or closed, frame included, which new windows open at. Nil until then.
+    public var windowSize: NSSize? {
+        didSet {
+            if let windowSize { defaults.set(NSStringFromSize(windowSize), forKey: "windowSize") }
+            else { defaults.removeObject(forKey: "windowSize") }
+        }
+    }
+
     @ObservationIgnored private let defaults: UserDefaults
 
     public init(defaults: UserDefaults) {
@@ -42,6 +50,7 @@ public final class AppSettings {
         wrapsLines = defaults.bool(forKey: "wrapsLines")
         disabledBundles = Set(defaults.stringArray(forKey: "disabledBundles") ?? [])
         appearance = defaults.string(forKey: "appearance").flatMap(Appearance.init) ?? .system
+        windowSize = defaults.string(forKey: "windowSize").map(NSSizeFromString).flatMap { $0.width > 0 ? $0 : nil }
     }
 
     public var font: NSFont {
