@@ -302,8 +302,9 @@ public final class Document: NSDocument {
         let operation: NSDocument.SaveOperationType
         /// Whether its writing has begun.
         var isClaimed = false
-        /// What the writer wrote, once written.
+        /// What the writer wrote, once written, and the written file's modification date.
         var output: LineFileWriter.Output?
+        var writtenDate: Date?
     }
     /// Saves in line mode under way, in the order they started. Usually one, but AppKit can start a save, such as a
     /// Save To, while an autosave is writing: AppKit then writes them one at a time, each in its own call to
@@ -383,17 +384,30 @@ public final class Document: NSDocument {
         guard let snapshot = LineSaveWriting.snapshot else { return try super.write(to: url, ofType: typeName) }
         unblockUserInteraction()
         let output = try LineFileWriter.write(snapshot.lines, edits: snapshot.edits, to: url)
+        let date = Self.modificationDate(of: url)
         lineSaves.withLock { saves in
-            if let index = saves.firstIndex(where: { $0.snapshot.id == snapshot.id }) { saves[index].output = output }
+            guard let index = saves.firstIndex(where: { $0.snapshot.id == snapshot.id }) else { return }
+            saves[index].output = output
+            saves[index].writtenDate = date
         }
     }
 
+    /// A file's modification date as it is now, or nil when it can't be read.
+    private nonisolated static func modificationDate(of url: URL) -> Date? {
+        var url = url
+        url.removeAllCachedResourceValues()
+        return try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+    }
+
     /// After a save in line mode: maps the file written, with the line starts the writer found, and keeps the changes
-    /// made since the snapshot.
-    private func linesSaved(_ snapshot: LineSnapshot, output: LineFileWriter.Output, at url: URL) {
+    /// made since the snapshot. The file is taken as the one written when its size and modification date are those
+    /// written; the date is read after the copy is made, so a change made before the copy shows as another date.
+    private func linesSaved(_ snapshot: LineSnapshot, output: LineFileWriter.Output, writtenDate: Date?, at url: URL) {
         guard let file = try? LineFile(cloneOf: url) else { return }
+        let date = Self.modificationDate(of: url)
         var saved: LineList
-        if file.data.count == output.size, Int(output.starts[0]) == file.bodyStart {
+        if file.data.count == output.size, Int(output.starts[0]) == file.bodyStart,
+           writtenDate == nil || date == nil || writtenDate == date {
             saved = LineList(file: file, starts: output.starts)
         } else {
             // Changed again since it was written: scan it.
@@ -414,6 +428,7 @@ public final class Document: NSDocument {
     public override func data(ofType typeName: String) throws -> Data {
         if let lines = completeLines() {
             // Line mode saves through `write(to:ofType:)`; this is for anything else AppKit may want, such as a copy.
+            // Duplicate gets this too, and opens it as an untitled document, which decodes the whole file as text.
             let temporary = FileManager.default.temporaryDirectory.appending(path: "plainview-\(UUID().uuidString)")
             defer { try? FileManager.default.removeItem(at: temporary) }
             _ = try LineFileWriter.write(lines, edits: savedEdits(for: lines).edits, to: temporary)
@@ -486,9 +501,9 @@ public final class Document: NSDocument {
             snapshot = taken
         }
         super.save(to: url, ofType: typeName, for: operation) { error in
-            let output = self.lineSaves.withLock { saves -> LineFileWriter.Output? in
+            let finished = self.lineSaves.withLock { saves -> LineSave? in
                 guard let snapshot, let index = saves.firstIndex(where: { $0.snapshot.id == snapshot.id }) else { return nil }
-                return saves.remove(at: index).output
+                return saves.remove(at: index)
             }
             if let error {
                 if let problem = Self.problem(afterSaving: error) { self.problem = problem }
@@ -507,8 +522,8 @@ public final class Document: NSDocument {
                     let written = snapshot?.written
                     self.counts.withLock { $0.saved = written ?? $0.written }
                     self.diskText = self.writtenText
-                    if let snapshot, let output {
-                        self.linesSaved(snapshot, output: output, at: url)
+                    if let snapshot, let output = finished?.output {
+                        self.linesSaved(snapshot, output: output, writtenDate: finished?.writtenDate, at: url)
                         // Changes made during the save may have been undone since.
                         self.linesMayMatchDisk()
                     }
