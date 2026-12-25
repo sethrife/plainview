@@ -14,7 +14,7 @@ A plain text editor for the Mac that saves as you type.
 - **Never save by hand.** Files save as you type. New documents are kept as drafts until you give them a place, and drafts reopen as tabs the next time you start Plainview.
 - **JSON, JSONL and YAML.** Colors, collapsible sections, error checking, formatting and sorting by key. You can also convert between JSON and YAML. In JSONL files, expand up to 10 records at a time to read and edit them as indented JSON; they're saved as one line each.
 - **Formatting that keeps your work.** YAML comments stay, JSON numbers keep every digit, and each format is a single undo step.
-- **Any text file.** Other files open as plain text. Encoding and line endings stay as they were. Files over 5 MB open in a simplified view that stays fast. JSONL files over 5 MB open as a list with one row per line, with line numbers, colors, error checking, Find and Go to Line (⌘L).
+- **Any text file.** Other files open as plain text. Encoding and line endings stay as they were. Files over 5 MB open in a simplified view that stays fast. JSONL files over 5 MB open as a list with one row per line, with line numbers, colors, error checking, Find and Go to Line (⌘L). The list needs UTF-8 with LF or CRLF line endings, and is read-only for now: to edit the file as text, choose Plain Text in the status bar.
 
 ## Install
 
