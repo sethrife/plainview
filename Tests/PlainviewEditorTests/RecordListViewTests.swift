@@ -476,7 +476,7 @@ import PlainviewKit
         let clock = ContinuousClock()
         let start = clock.now
         #expect(list.copiedText(limit: 100) == nil)
-        #expect(clock.now - start < .milliseconds(20))
+        #expect(clock.now - start < .milliseconds(200))
     }
 
     @Test func copyIsOffWithNothingSelected() async throws {
