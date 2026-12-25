@@ -15,11 +15,20 @@ extension AppTests {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         }
 
+        /// Every document `open` opened, closed when the test ends so no window or background work outlives it.
+        private var documents: [Document] = []
+
+        isolated deinit {
+            for document in documents { document.close() }
+            try? FileManager.default.removeItem(at: folder)
+        }
+
         func open(_ contents: String, name: String = "a.json") throws -> (Document, DocumentWindowController) {
             let url = folder.appending(path: name)
             try Data(contents.utf8).write(to: url)
             let document = try Document(contentsOf: url, ofType: "public.data")
             testController.addDocument(document)
+            documents.append(document)
             document.makeWindowControllers()
             let window = try #require(document.windowControllers.first as? DocumentWindowController)
             return (document, window)
@@ -199,6 +208,49 @@ extension AppTests {
             window.expandRecord(nil)
         }
 
+        @Test func goToLineMovesTheCaretInTheEditor() throws {
+            let (_, window) = try open("[1]\n[2]\n[3]\n", name: "a.jsonl")
+            window.go(toLine: 3)
+            #expect(window.surface.textView.selectedRange().location == 8)
+            #expect(window.status.position?.line == 3)
+            window.go(toLine: 99)   // past the end: the last line
+            #expect(window.surface.textView.selectedRange().location == 12)
+        }
+
+        @Test func goToLineCountsFileLinesPastExpandedRecords() throws {
+            let (_, window) = try open("[1]\n{\"b\": 2}\n[3]\n", name: "a.jsonl")
+            expandSecondLine(window)
+            window.go(toLine: 3)
+            #expect(window.status.position?.line == 3)
+            #expect(window.surface.textView.selectedRange().location == (window.surface.textView.string as NSString).range(of: "[3]").location)
+        }
+
+        @Test func goToLineCountsFileLinesPastSeveralExpandedRecords() throws {
+            let (_, window) = try open("{\"a\": 1}\n[2]\n{\"b\": 2}\n[4]\n{\"c\": 3}\n[6]\n", name: "a.jsonl")
+            let textView = window.surface.textView
+            // The last first, so the earlier records are where they were.
+            for key in ["\"c\"", "\"b\"", "\"a\""] {
+                let at = (textView.string as NSString).range(of: key).location - 1
+                textView.setSelectedRange(NSRange(location: at, length: 0))
+                window.expandRecord(nil)
+            }
+            #expect(window.recordEditor?.records.records.count == 3)
+            let text = textView.string as NSString
+            for (line, expected) in [(2, "[2]"), (4, "[4]"), (6, "[6]")] {
+                window.go(toLine: line)
+                #expect(textView.selectedRange().location == text.range(of: expected).location, "line \(line)")
+                #expect(window.status.position?.line == line)
+            }
+            for (line, key) in [(1, "\"a\""), (3, "\"b\""), (5, "\"c\"")] {
+                window.go(toLine: line)
+                let record = text.range(of: "{", options: .backwards, range: NSRange(location: 0, length: text.range(of: key).location))
+                #expect(textView.selectedRange().location == record.location, "line \(line)")
+                #expect(window.status.position?.line == line)
+            }
+            window.go(toLine: 99)
+            #expect(textView.selectedRange().location == text.length)
+        }
+
         @Test func jsonlFilesOpenAsJSONL() throws {
             #expect(try open("[1]\n", name: "a.jsonl").1.status.typeID == "jsonl")
             #expect(try open("[1]\n", name: "b.ndjson").1.status.typeID == "jsonl")
@@ -341,6 +393,8 @@ extension AppTests {
 
         @Test func aNoticeDoesNotHideASaveProblem() async throws {
             let (document, window) = try open("{\"a\":1}\n[2]\n", name: "a.jsonl")
+            // Left open with unsaved changes over a changed file, AppKit's own autosave would later show an alert
+            // on this window, so the window tests' new windows would join it as tabs. The test closes it when it ends.
             let textView = window.surface.textView
             textView.insertText(" ", replacementRange: NSRange(location: 0, length: 0))
             try await Task.sleep(for: .milliseconds(50))

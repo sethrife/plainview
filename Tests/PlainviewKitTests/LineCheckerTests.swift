@@ -1,0 +1,129 @@
+import Foundation
+import Testing
+@testable import PlainviewKit
+
+/// Valid when a line starts with "{". Warns about "!".
+private struct FakeExpander: RecordExpander {
+    var blankLineWarning: String? { "No blank lines." }
+    func expand(_ line: String, options: FormatOptions) throws -> String { line }
+    func collapse(_ text: String) throws -> String { text }
+    func validate(_ text: String) -> [Diagnostic] {
+        var found: [Diagnostic] = []
+        if !text.hasPrefix("{") { found.append(Diagnostic(range: NSRange(location: 0, length: 1), message: "Expected {.")) }
+        if let bang = text.firstIndex(of: "!") {
+            found.append(Diagnostic(range: NSRange(location: text.utf16.distance(from: text.startIndex, to: bang), length: 1),
+                                    severity: .warning, message: "Bang."))
+        }
+        return found
+    }
+}
+
+struct LineCheckerTests {
+    func check(_ text: String, every: Int = 20_000, progress: ((LineChecker.Result) -> Void)? = nil) throws -> LineChecker.Result {
+        var lines = LineList(file: try LineFile(data: Data(text.utf8)))
+        lines.scanAll()
+        return LineChecker(expander: FakeExpander()).check(lines, every: every, progress: progress)
+    }
+
+    @Test func problemsNameTheirLine() throws {
+        let result = try check("{}\nx\n{!}\n")
+        #expect(result.problems == [
+            LineProblem(line: 1, diagnostic: Diagnostic(range: NSRange(location: 0, length: 1), message: "Line 2: Expected {.")),
+            LineProblem(line: 2, diagnostic: Diagnostic(range: NSRange(location: 1, length: 1), severity: .warning, message: "Line 3: Bang.")),
+        ])
+        #expect(result.errors == 1)
+        #expect(result.warnings == 1)
+    }
+
+    @Test func blankLinesBetweenRecordsWarn() throws {
+        let result = try check("{}\n\n  \n{}\n\n")
+        #expect(result.problems.map(\.line) == [1, 2])
+        #expect(result.problems.map(\.diagnostic.message) == ["Line 2: No blank lines.", "Line 3: No blank lines."])
+        #expect(result.problems.allSatisfy { $0.diagnostic.severity == .warning })
+    }
+
+    @Test func blankLinesAtTheEndDoNotWarn() throws {
+        #expect(try check("{}\n\n\n").problems.isEmpty)
+    }
+
+    @Test func eachKindIsCappedButCounted() throws {
+        let text = String(repeating: "x!\n", count: LineChecker.maxEach + 5)
+        let result = try check(text)
+        #expect(result.errors == LineChecker.maxEach + 5)
+        #expect(result.warnings == LineChecker.maxEach + 5)
+        #expect(result.problems.count == 2 * LineChecker.maxEach)
+    }
+
+    @Test func progressIsReported() throws {
+        var reports: [Int] = []
+        _ = try check(String(repeating: "x\n", count: 25), every: 10) { reports.append($0.errors) }
+        #expect(reports == [10, 20])
+    }
+
+    @Test func checkingStopsWhenCancelled() throws {
+        var lines = LineList(file: try LineFile(data: Data(String(repeating: "x\n", count: 5000).utf8)))
+        lines.scanAll()
+        var asked = 0
+        let result = LineChecker(expander: FakeExpander()).check(lines, isCancelled: {
+            asked += 1
+            return asked == 3
+        })
+        #expect(asked == 3)
+        #expect(result.errors == 2000)   // asked before lines 0, 1,000 and 2,000
+    }
+}
+
+extension LineCheckerTests {
+    @Test func taskCancellationIsSeen() async throws {
+        var lines = LineList(file: try LineFile(data: Data(String(repeating: "x\n", count: 5000).utf8)))
+        lines.scanAll()
+        let result = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return LineChecker(expander: FakeExpander()).check(lines, isCancelled: { Task.isCancelled })
+        }.value
+        #expect(result.errors == 0)
+    }
+}
+
+/// `FakeExpander` without a blank-line warning.
+private struct BlankFriendlyExpander: RecordExpander {
+    func expand(_ line: String, options: FormatOptions) throws -> String { line }
+    func collapse(_ text: String) throws -> String { text }
+    func validate(_ text: String) -> [Diagnostic] { FakeExpander().validate(text) }
+}
+
+extension LineCheckerTests {
+    @Test func longBlankRunsAreCappedButCounted() throws {
+        let result = try check("{}\n" + String(repeating: "\n", count: LineChecker.maxEach + 50) + "{}\n")
+        #expect(result.warnings == LineChecker.maxEach + 50)
+        #expect(result.problems.count == LineChecker.maxEach)
+        #expect(result.problems.first?.line == 1)
+        #expect(result.problems.last?.line == LineChecker.maxEach)
+    }
+
+    @Test func blankRunsFillWhatIsLeftOfTheCap() throws {
+        let result = try check(String(repeating: "{!}\n", count: LineChecker.maxEach - 2) + " \n\t\n\n\n\n{}\n")
+        #expect(result.warnings == LineChecker.maxEach + 3)
+        #expect(result.problems.count == LineChecker.maxEach)
+        let blanks = result.problems.suffix(2)
+        #expect(blanks.map(\.line) == [LineChecker.maxEach - 2, LineChecker.maxEach - 1])
+        #expect(blanks.map(\.diagnostic.range.length) == [1, 1])
+    }
+
+    @Test func blankLinesAreFineWithoutAWarning() throws {
+        var lines = LineList(file: try LineFile(data: Data("{}\n\n  \n{}\n".utf8)))
+        lines.scanAll()
+        let result = LineChecker(expander: BlankFriendlyExpander()).check(lines)
+        #expect(result == LineChecker.Result())
+    }
+}
+
+extension LineCheckerTests {
+    @Test func reportingEveryZeroLinesIsAMistake() async {
+        await #expect(processExitsWith: .failure) {
+            var lines = LineList(file: try LineFile(data: Data("x\n".utf8)))
+            lines.scanAll()
+            _ = LineChecker(expander: FakeExpander()).check(lines, every: 0)
+        }
+    }
+}

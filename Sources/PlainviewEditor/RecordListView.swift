@@ -1,0 +1,567 @@
+import AppKit
+import PlainviewKit
+
+/// A large line-based file, such as JSONL, as a list with one row per line. Read-only in this stage.
+/// Rows are read from the mapped file. The document's text is kept in a text view that is never shown,
+/// so saving and reloading work as for the other surfaces.
+@MainActor
+public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource, NSTableViewDelegate {
+    /// Holds the table, and the find bar over it.
+    public let scrollView: NSScrollView
+    /// The document's text, never shown and not editable, so saving and reloading work as for the other surfaces.
+    public let textView: NSTextView
+    /// One row per line.
+    public let tableView: RecordTable
+    /// The table, which takes the focus in the window.
+    public var focusView: NSView { tableView }
+    /// The lines found so far. Complete once scanning ends, when `onScanned` is called.
+    public private(set) var lines: LineList
+    private let grammar: Grammar?
+    private let cache = NSCache<NSNumber, ShownRow>()
+    private var scanTask: Task<Void, Never>?
+
+    /// The font of the rows' text. Changing it sets the row height and shows every row again.
+    public var font: NSFont {
+        didSet {
+            guard font != oldValue else { return }
+            cache.removeAllObjects()
+            tableView.rowHeight = Self.rowHeight(for: font)
+            tableView.reloadData()
+        }
+    }
+
+    /// The problem to show on each line: a dot, and the message for VoiceOver.
+    public var problems: [Int: Diagnostic] = [:] { didSet { updateRows() } }
+    /// A match from Find, highlighted in its row.
+    var highlight: LineMatch? { didSet { updateRows() } }
+    /// Where the line numbers end, wide enough for the number of the last row.
+    private(set) var gutter = RecordRow.gutter(forRowCount: 0)
+    /// Called when the selection changes, with the first selected line, zero-based, or nil when none is.
+    public var onSelectLine: ((Int?) -> Void)?
+    /// Called once scanning has found every line.
+    public var onScanned: ((LineList) -> Void)?
+    private(set) lazy var findBar = makeFindBar()
+    private var matches: [LineMatch] = []
+    private var searchTask: Task<[LineMatch], Never>?
+    private var pendingSearch: Task<Void, Never>?
+    /// The most lines Find lists. Lowered in tests.
+    static var searchLimit = 100_000
+    typealias Searcher = @Sendable (String, LineList, Int, () -> Bool) -> [LineMatch]
+    /// Finds the matching lines, off the main thread. Slowed down in tests.
+    var searcher: Searcher = { LineSearch.lines(containing: $0, in: $1, limit: $2, isCancelled: $3) }
+
+    /// The first selected line, zero-based, or nil when none is.
+    public var selectedLine: Int? { tableView.selectedRow >= 0 ? tableView.selectedRow : nil }
+    /// A line, zero-based, to select once scanning reaches it, or ends. Nil when no line is waiting.
+    public private(set) var pendingLine: Int? {
+        didSet { if pendingLine != oldValue { onPendingLineChange?(pendingLine) } }
+    }
+    /// Called when a line starts waiting for the scan, from `select(line:)`, and with nil once it is selected,
+    /// a row is chosen instead, or the list closes.
+    public var onPendingLineChange: ((Int?) -> Void)?
+    /// Whether a line waited for the scan, such as from Go to Line. The search after scanning then leaves the selection.
+    private var aLineWaitedForTheScan = false
+
+    /// Lists the lines of `file`, which scanning finds in the background, starting now.
+    /// `text` is the document's text, kept for saving; `grammar` colors the rows.
+    public init(file: LineFile, text: String, grammar: Grammar?, font: NSFont) {
+        lines = LineList(file: file)
+        self.grammar = grammar
+        self.font = font
+        // TextKit 1: TextKit 2 takes far longer to take a large file's text, on the main thread.
+        textView = NSTextView(usingTextLayoutManager: false)
+        textView.string = text
+        textView.isEditable = false
+        tableView = RecordTable()
+        scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 700, height: 500))
+        super.init()
+        cache.countLimit = 5000
+        cache.totalCostLimit = 8_000_000   // UTF-16 units
+
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("line"))
+        column.resizingMask = .autoresizingMask
+        tableView.addTableColumn(column)
+        tableView.headerView = nil
+        tableView.style = .plain
+        tableView.intercellSpacing = .zero
+        tableView.gridStyleMask = []
+        tableView.backgroundColor = .textBackgroundColor
+        tableView.allowsMultipleSelection = true
+        tableView.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+        // Type-select would read rows until one matches, which takes long in a large file.
+        tableView.allowsTypeSelect = false
+        tableView.rowHeight = Self.rowHeight(for: font)
+        tableView.dataSource = self
+        tableView.delegate = self
+        tableView.copiedText = { [weak self] in self?.copiedText() }
+        connectFindMenu()
+        scrollView.documentView = tableView
+        tableView.sizeLastColumnToFit()
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        startScan()
+    }
+
+    /// Stops scanning and searching, such as when the window replaces this surface. Nothing changes after this.
+    public func close() {
+        scanTask?.cancel()
+        cancelSearch()
+        pendingLine = nil
+    }
+
+    private static func rowHeight(for font: NSFont) -> CGFloat {
+        ceil(font.ascender - font.descender + font.leading) + 4
+    }
+
+    // MARK: Scanning
+
+    private func startScan() {
+        let file = lines.file
+        scanTask = Task { [weak self] in
+            var offset = file.bodyStart
+            while offset < file.data.count {
+                let start = offset
+                let end = min(start + LineFile.chunkSize, file.data.count)
+                let breaks = await Task.detached(priority: .userInitiated) { file.lineBreaks(in: start..<end) }.value
+                guard let self, !Task.isCancelled else { return }
+                lines.add(breaks, through: end)
+                tableView.noteNumberOfRowsChanged()
+                updateGutter(rowCount: lines.count)
+                selectPendingLine()
+                offset = end
+            }
+            guard let self, !Task.isCancelled else { return }
+            tableView.noteNumberOfRowsChanged()
+            updateGutter(rowCount: lines.count)
+            selectPendingLine()
+            onScanned?(lines)
+            // Only the lines found so far were searched. A line that waited for the scan stays selected.
+            if scrollView.isFindBarVisible, !findBar.field.stringValue.isEmpty {
+                await find(findBar.field.stringValue, movesSelection: !aLineWaitedForTheScan)
+            }
+        }
+    }
+
+    // MARK: Find
+
+    private func makeFindBar() -> ListFindBar {
+        let bar = ListFindBar()
+        bar.onChange = { [weak self] query in
+            guard let self else { return }
+            // The last query's search is no longer wanted. Its count stays for a moment, so typing
+            // quickly does not flicker, then says it is searching until the search, after a pause, ends.
+            cancelSearch()
+            pendingSearch = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled else { return }
+                if !query.isEmpty { self?.findBar.count.stringValue = Self.searching }
+                try? await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled else { return }
+                await self?.find(query)
+            }
+        }
+        bar.onNext = { [weak self] in self?.findNext() }
+        bar.onPrevious = { [weak self] in self?.findPrevious() }
+        bar.onDone = { [weak self] in self?.hideFind() }
+        return bar
+    }
+
+    /// Connects the Find menu, through the table. Called from `init`.
+    private func connectFindMenu() {
+        tableView.onFind = { [weak self] action in
+            switch action {
+            case .showFindInterface: self?.showFind()
+            case .nextMatch: self?.findNext()
+            case .previousMatch: self?.findPrevious()
+            default: break
+            }
+        }
+    }
+
+    /// Shows the find bar and puts the focus in its field. Opening it again searches for the query left in the field.
+    public func showFind() {
+        scrollView.findBarView = findBar
+        if !scrollView.isFindBarVisible {
+            // Closing dropped the matches: find the query left in the field again.
+            let query = findBar.field.stringValue
+            if !query.isEmpty {
+                cancelSearch()
+                pendingSearch = Task { [weak self] in await self?.find(query) }
+            }
+            scrollView.isFindBarVisible = true
+            // The bar lies over the content, which gets a top inset for it. Move the rows down by
+            // that inset, as the clip view stays where it was and would leave the first rows under the bar.
+            let clip = scrollView.contentView
+            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: clip.bounds.minY - clip.contentInsets.top))
+            scrollView.reflectScrolledClipView(clip)
+        }
+        tableView.window?.makeFirstResponder(findBar.field)
+    }
+
+    /// Hides the bar and drops the search, its matches and the highlight, so Find Next does nothing until Find.
+    public func hideFind() {
+        cancelSearch()
+        matches = []
+        findBar.show(count: "")
+        scrollView.isFindBarVisible = false
+        highlight = nil
+        tableView.window?.makeFirstResponder(tableView)
+    }
+
+    /// Searches every line found so far in the background, then selects the first match at or after the selection.
+    public func find(_ query: String) async {
+        await find(query, movesSelection: true)
+    }
+
+    /// Searches, then selects a match unless `movesSelection` is false, which only updates the matches and the count.
+    private func find(_ query: String, movesSelection: Bool) async {
+        searchTask?.cancel()
+        guard !query.isEmpty else {
+            searchTask = nil
+            matches = []
+            highlight = nil
+            findBar.show(count: "")
+            return
+        }
+        let lines = self.lines
+        let limit = Self.searchLimit
+        let searcher = self.searcher
+        let task = Task.detached(priority: .userInitiated) {
+            searcher(query, lines, limit, { Task.isCancelled })
+        }
+        searchTask = task
+        // The last count stays while a quick search runs, rather than flickering.
+        let slow = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(100))
+            guard !Task.isCancelled, let self, searchTask == task else { return }
+            findBar.count.stringValue = Self.searching
+        }
+        let found = await task.value
+        slow.cancel()
+        // Cancelled by a newer search, or by closing the bar or the list.
+        guard !task.isCancelled else { return }
+        searchTask = nil
+        matches = found
+        findBar.show(count: Self.countText(found.count, limit: limit, isComplete: lines.isComplete))
+        guard movesSelection else { return }
+        // From the selected line, or the highlighted one: that line while it matches, so typing more
+        // or searching again after scanning stays put, or else the next line that does.
+        let anchor = selectedLine ?? highlight?.line ?? 0
+        if let match = found.first(where: { $0.line >= anchor }) ?? found.first { reveal(match) } else { highlight = nil }
+    }
+
+    /// Stops the search waiting to start and the one running; neither changes anything after this.
+    private func cancelSearch() {
+        pendingSearch?.cancel()
+        pendingSearch = nil
+        searchTask?.cancel()
+        searchTask = nil
+    }
+
+    static let searching = "Searching…"
+
+    /// "Not found", "1 line", "12,345 lines", or "100,000+ lines" when the search stopped at its limit.
+    /// While scanning, more lines may match: "Not found yet…" or "12,345+ lines…".
+    private static func countText(_ count: Int, limit: Int, isComplete: Bool) -> String {
+        let number = count.formatted(.number.grouping(.automatic))
+        guard isComplete else { return count == 0 ? "Not found yet…" : "\(number)+ lines…" }
+        switch count {
+        case 0: return "Not found"
+        case 1 where limit > 1: return "1 line"
+        default: return "\(number)\(count >= limit ? "+" : "") lines"
+        }
+    }
+
+    /// Selects the next matching line after the selection, wrapping to the first. Beeps when there is none.
+    public func findNext() {
+        let current = selectedLine ?? -1
+        guard let match = matches.first(where: { $0.line > current }) ?? matches.first else { return NSSound.beep() }
+        reveal(match)
+    }
+
+    /// Selects the previous matching line before the selection, wrapping to the last. Beeps when there is none.
+    public func findPrevious() {
+        let current = selectedLine ?? Int.max
+        guard let match = matches.last(where: { $0.line < current }) ?? matches.last else { return NSSound.beep() }
+        reveal(match)
+    }
+
+    private func reveal(_ match: LineMatch) {
+        highlight = match
+        select(line: match.line)
+    }
+
+    // MARK: Rows
+
+    /// The lines found so far.
+    public func numberOfRows(in tableView: NSTableView) -> Int { lines.count }
+
+    /// A row showing the line's number, colored text and problem.
+    public func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        let cell = tableView.makeView(withIdentifier: RecordRow.identifier, owner: nil) as? RecordRow ?? RecordRow()
+        show(row, in: cell)
+        return cell
+    }
+
+    private func show(_ row: Int, in cell: RecordRow) {
+        let shown = rowText(row)
+        var text = shown.text
+        // A match that runs past the cut is marked up to it; never on the "…".
+        if let highlight, highlight.line == row {
+            let range = NSIntersectionRange(highlight.range, NSRange(location: 0, length: shown.length))
+            if range.length > 0 {
+                let marked = NSMutableAttributedString(attributedString: text)
+                // The find color is yellow in both appearances, so the match is black on it.
+                marked.addAttributes([.backgroundColor: NSColor.findHighlightColor, .foregroundColor: NSColor.black,
+                                      .plainviewFindMatch: true], range: range)
+                text = marked
+            }
+        }
+        cell.show(line: row, text: text, problem: problems[row], gutter: gutter)
+    }
+
+    /// Reports the new selection, which replaces a line waiting for the scan.
+    public func tableViewSelectionDidChange(_ notification: Notification) {
+        // A row chosen meanwhile replaces a line waiting for the scan.
+        pendingLine = nil
+        onSelectLine?(selectedLine)
+    }
+
+    private func rowText(_ row: Int) -> ShownRow {
+        if let cached = cache.object(forKey: row as NSNumber) { return cached }
+        let line = lines.byteRange(ofLine: row)
+        let bytes = Self.shownBytes(of: line)
+        // A character split at the end of the bytes becomes U+FFFD there, which is past the cut.
+        let start = String(decoding: lines.file.data[bytes], as: UTF8.self)
+        let length = start.utf16.count
+        let isCut = bytes != line || length > RowText.maxLength
+        let made = ShownRow(text: RowText.attributed(start, isCut: isCut, grammar: grammar, font: font),
+                            length: min(length, RowText.maxLength))
+        cache.setObject(made, forKey: row as NSNumber, cost: made.text.length)
+        return made
+    }
+
+    /// The start of a line's bytes that a row shows: enough for `RowText.maxLength` UTF-16 units,
+    /// as a character is at most 4 bytes, so a huge line is never decoded whole.
+    static func shownBytes(of line: Range<Int>) -> Range<Int> {
+        line.lowerBound..<min(line.upperBound, line.lowerBound + RowText.maxLength * 4)
+    }
+
+    /// Shows the problems, the highlight and the gutter again in every row the table has made,
+    /// including those made ahead of scrolling.
+    private func updateRows() {
+        tableView.enumerateAvailableRowViews { rowView, row in
+            guard row < lines.count, let cell = rowView.view(atColumn: 0) as? RecordRow else { return }
+            show(row, in: cell)
+        }
+    }
+
+    private func selectPendingLine() {
+        if let pendingLine { select(line: pendingLine) }
+    }
+
+    /// Widens the gutter when the row count gains a digit.
+    func updateGutter(rowCount: Int) {
+        let wanted = RecordRow.gutter(forRowCount: rowCount)
+        guard wanted != gutter else { return }
+        gutter = wanted
+        updateRows()
+    }
+
+    /// Selects a line, or the last row past the end, and scrolls to it. A line that scanning hasn't reached yet
+    /// is selected once it does, or once scanning ends.
+    public func select(line: Int) {
+        guard line < lines.count || lines.isComplete else {
+            pendingLine = line
+            aLineWaitedForTheScan = true
+            return
+        }
+        pendingLine = nil
+        guard lines.count > 0 else { return }
+        let row = min(max(0, line), lines.count - 1)
+        tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        tableView.scrollRowToVisible(row)
+    }
+
+    /// The most bytes Copy puts on the pasteboard.
+    public static let copyLimit = 64 << 20
+
+    /// The selected lines as they are in the file. Each run of rows is copied as one slice of the file,
+    /// with the line ends between its rows, `\r\n` or `\n`; runs apart are joined with `\n`.
+    /// Nil when that is more than `limit` bytes in all.
+    public func copiedText(limit: Int = copyLimit) -> String? {
+        let runs = tableView.selectedRowIndexes.rangeView.map { run in
+            lines.byteRange(ofLine: run.lowerBound).lowerBound..<lines.byteRange(ofLine: run.upperBound - 1).upperBound
+        }
+        guard runs.reduce(max(0, runs.count - 1), { $0 + $1.count }) <= limit else { return nil }
+        return runs.map { String(decoding: lines.file.data[$0], as: UTF8.self) }.joined(separator: "\n")
+    }
+}
+
+extension NSAttributedString.Key {
+    /// Marks the match from Find in a row's text.
+    static let plainviewFindMatch = NSAttributedString.Key("PlainviewFindMatch")
+}
+
+/// A row's colored text, and how much of it is the line, without a "…" after a cut.
+private final class ShownRow {
+    let text: NSAttributedString
+    let length: Int
+
+    init(text: NSAttributedString, length: Int) {
+        self.text = text
+        self.length = length
+    }
+}
+
+/// The table, which copies whole lines and handles the Find menu for the list.
+public final class RecordTable: NSTableView, NSMenuItemValidation {
+    /// The text to copy, or nil when there is too much of it.
+    var copiedText: (() -> String?)?
+    /// Find, Find Next and Find Previous, handled by the list.
+    var onFind: ((NSTextFinder.Action) -> Void)?
+    static let findActions: [NSTextFinder.Action] = [.showFindInterface, .nextMatch, .previousMatch]
+
+    @objc func copy(_ sender: Any?) {
+        guard !selectedRowIndexes.isEmpty else { return }
+        guard let text = copiedText?() else {
+            NSSound.beep()
+            return
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    /// Hands Find, Find Next and Find Previous to the list. NSResponder declares this; text views handle it themselves.
+    public override func performTextFinderAction(_ sender: Any?) {
+        guard let item = sender as? NSValidatedUserInterfaceItem, let action = NSTextFinder.Action(rawValue: item.tag),
+              Self.findActions.contains(action) else { return }
+        onFind?(action)
+    }
+
+    /// Copy needs a selected row; the Find items need the list.
+    public func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        switch item.action {
+        case #selector(copy(_:)): !selectedRowIndexes.isEmpty
+        case #selector(performTextFinderAction(_:)):
+            onFind != nil && NSTextFinder.Action(rawValue: item.tag).map(Self.findActions.contains) == true
+        default: super.validateUserInterfaceItem(item)
+        }
+    }
+}
+
+/// One row: the problem dot, the line number and the colored line, laid out like the editor's gutter.
+public final class RecordRow: NSTableCellView {
+    static let identifier = NSUserInterfaceItemIdentifier("RecordRow")
+    let number = NSTextField(labelWithString: "")
+    let content = NSTextField(labelWithString: "")
+    let dot = ProblemDot()
+    /// The row's text with its token colors, shown unless the row is selected.
+    private var coloredText = NSAttributedString()
+    private var numberEdge: NSLayoutConstraint!
+    private var contentStart: NSLayoutConstraint!
+    static let numberFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+
+    /// Where the line numbers end for a list of `count` rows: at 34 as in the editor's gutter,
+    /// or further for numbers of more than three digits, which start at 10, after the dot.
+    /// Measured without the label's inset, as the layout places the label by its alignment rect, which is the digits.
+    static func gutter(forRowCount count: Int) -> CGFloat {
+        let digits = String(repeating: "0", count: max(3, String(count).count)) as NSString
+        return max(34, 10 + ceil(digits.size(withAttributes: [.font: numberFont]).width))
+    }
+
+    init() {
+        super.init(frame: NSRect(x: 0, y: 0, width: 700, height: 20))
+        identifier = Self.identifier
+        number.font = Self.numberFont
+        number.textColor = .tertiaryLabelColor
+        number.alignment = .right
+        content.lineBreakMode = .byTruncatingTail
+        content.cell?.truncatesLastVisibleLine = true
+        content.maximumNumberOfLines = 1
+        for view in [number, content, dot] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            // VoiceOver reads the row as one, from its label.
+            view.setAccessibilityElement(false)
+            addSubview(view)
+        }
+        // The same places as in the editor's gutter: dot at 4, numbers ending at 34, text from 56.
+        // The numbers end further right when they have more than three digits.
+        numberEdge = number.trailingAnchor.constraint(equalTo: leadingAnchor, constant: 34)
+        contentStart = content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 56)
+        NSLayoutConstraint.activate([
+            numberEdge, contentStart,
+            dot.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            dot.centerYAnchor.constraint(equalTo: centerYAnchor),
+            dot.widthAnchor.constraint(equalToConstant: 6),
+            dot.heightAnchor.constraint(equalToConstant: 6),
+            number.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            number.centerYAnchor.constraint(equalTo: centerYAnchor),
+            content.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            content.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+        setAccessibilityElement(true)
+        setAccessibilityRole(.staticText)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("not supported") }
+
+    func show(line: Int, text: NSAttributedString, problem: Diagnostic?, gutter: CGFloat) {
+        if numberEdge.constant != gutter {
+            numberEdge.constant = gutter
+            contentStart.constant = gutter + 22
+        }
+        number.stringValue = "\(line + 1)"
+        coloredText = text
+        showText()
+        dot.isHidden = problem == nil
+        if let problem { dot.severity = problem.severity }
+        setAccessibilityLabel("Line \(line + 1): \(text.string)" + (problem.map { ". \($0.message)" } ?? ""))
+    }
+
+    /// Emphasized in a selected row, which shows the text in one color.
+    public override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { showText() }
+    }
+
+    /// The colored text, or on the accent color of a selected row, the text in one color that reads there.
+    /// A match from Find stays black on its find color.
+    private func showText() {
+        guard backgroundStyle == .emphasized else {
+            content.attributedStringValue = coloredText
+            return
+        }
+        let plain = NSMutableAttributedString(attributedString: coloredText)
+        let all = NSRange(location: 0, length: plain.length)
+        plain.addAttribute(.foregroundColor, value: NSColor.alternateSelectedControlTextColor, range: all)
+        coloredText.enumerateAttribute(.plainviewFindMatch, in: all) { match, range, _ in
+            if match != nil { plain.addAttribute(.foregroundColor, value: NSColor.black, range: range) }
+        }
+        content.attributedStringValue = plain
+    }
+}
+
+/// The dot for a problem, red for an error and orange for a warning, in the colors of the current appearance.
+final class ProblemDot: NSView {
+    var severity: Diagnostic.Severity = .error {
+        didSet { if severity != oldValue { needsDisplay = true } }
+    }
+
+    init() {
+        super.init(frame: NSRect(x: 0, y: 0, width: 6, height: 6))
+        wantsLayer = true
+        layer?.cornerRadius = 3
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("not supported") }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = (severity == .error ? NSColor.systemRed : NSColor.systemOrange).cgColor
+        }
+    }
+}

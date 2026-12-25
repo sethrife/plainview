@@ -25,6 +25,7 @@ public final class Document: NSDocument {
     public private(set) var format = TextFormat.standard
     public private(set) var problem: Problem? { didSet { onStateChange?() } }
     var onReload: (() -> Void)?
+    /// Called whenever `problem` is set, including by every successful save.
     var onStateChange: (() -> Void)?
 
     private var drafts: DraftStore { (NSDocumentController.shared as? DocumentController)?.drafts ?? .standard }
@@ -199,10 +200,11 @@ public final class Document: NSDocument {
             if let error {
                 self.problem = .saveFailed(error.localizedDescription)
             } else {
-                // A notice stays until it is dismissed.
-                if case .notice = self.problem {} else { self.problem = nil }
+                // Saved first, so the window sees the saved state when the problem changes.
                 self.counts.withLock { $0.saved = $0.written }
                 self.diskText = self.writtenText
+                // A notice stays until it is dismissed. Set even when it was already nil, so the window hears of the save.
+                if case .notice = self.problem {} else { self.problem = nil }
                 // The text now lives where the user chose, so the draft is no longer needed.
                 if operation == .saveAsOperation, let draft, draft != url { try? FileManager.default.removeItem(at: draft) }
             }

@@ -1,0 +1,853 @@
+import AppKit
+import Testing
+import JSONBundle
+import PlainviewKit
+@testable import PlainviewEditor
+
+@MainActor @Suite(.serialized) final class RecordListViewTests {
+    let sample = "{\"a\":1}\n[2, \"x\"]\n\n{bad}\n"
+    /// Every list and window a test made, closed when it ends so no scan, search or window outlives it.
+    private var lists: [RecordListView] = []
+    private var windows: [NSWindow] = []
+
+    isolated deinit {
+        for list in lists { list.close() }
+        for window in windows { window.close() }
+    }
+
+    func makeList(_ text: String? = nil) throws -> RecordListView {
+        let text = text ?? sample
+        let list = RecordListView(file: try LineFile(data: Data(text.utf8)), text: text,
+                                  grammar: JSONLLanguage().grammar, font: .monospacedSystemFont(ofSize: 13, weight: .regular))
+        lists.append(list)
+        return list
+    }
+
+    func scanned(_ list: RecordListView, tries: Int = 400) async -> Bool {
+        for _ in 0..<tries {
+            if list.lines.isComplete { return true }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return false
+    }
+
+    func row(_ list: RecordListView, _ index: Int) throws -> RecordRow {
+        try #require(list.tableView(list.tableView, viewFor: list.tableView.tableColumns.first, row: index) as? RecordRow)
+    }
+
+    /// Puts the list in a window and lays it out, so the table makes its row views.
+    func inWindow(_ list: RecordListView) -> NSWindow {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = list.scrollView
+        windows.append(window)
+        layOut(window, list)
+        return window
+    }
+
+    func layOut(_ window: NSWindow, _ list: RecordListView) {
+        window.contentView?.layoutSubtreeIfNeeded()
+        list.tableView.layoutSubtreeIfNeeded()
+    }
+
+    /// The row view the table has already made, without making one.
+    func shown(_ list: RecordListView, _ index: Int) throws -> RecordRow {
+        try #require(list.tableView.view(atColumn: 0, row: index, makeIfNecessary: false) as? RecordRow)
+    }
+
+    @Test func rowsAreTheLinesOfTheFile() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        #expect(list.numberOfRows(in: list.tableView) == 4)
+        #expect(try row(list, 1).content.stringValue == "[2, \"x\"]")
+        #expect(try row(list, 1).number.stringValue == "2")
+    }
+
+    @Test func rowsAreColoredAsJSON() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        let text = try row(list, 0).content.attributedStringValue
+        let key = text.attribute(.foregroundColor, at: 1, effectiveRange: nil) as? NSColor
+        let brace = text.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+        #expect(key != nil && key != brace)
+    }
+
+    @Test func longRowsAreCut() async throws {
+        let long = "[\"" + String(repeating: "x", count: 5000) + "\"]\n"
+        let list = try makeList(long)
+        #expect(await scanned(list))
+        let shown = try row(list, 0).content.stringValue
+        #expect(shown.count == RowText.maxLength + 1)
+        #expect(shown.hasSuffix("…"))
+    }
+
+    @Test func problemsShowADotAndAreRead() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        list.problems = [3: Diagnostic(range: NSRange(location: 1, length: 1), message: "Line 4: Expected a key.")]
+        let bad = try row(list, 3)
+        #expect(!bad.dot.isHidden)
+        #expect(bad.accessibilityLabel() == "Line 4: {bad}. Line 4: Expected a key.")
+        #expect(try row(list, 0).dot.isHidden)
+    }
+
+    @Test func selectingALineReportsIt() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        var selected: [Int?] = []
+        list.onSelectLine = { selected.append($0) }
+        list.select(line: 2)
+        #expect(list.tableView.selectedRow == 2)
+        #expect(list.selectedLine == 2)
+        #expect(selected == [2])
+        list.select(line: 99)   // past the end: the last row
+        #expect(list.selectedLine == 3)
+    }
+
+    @Test func selectingALineNotScannedYetWaitsForIt() async throws {
+        let list = try makeList()
+        #expect(!list.lines.isComplete)
+        list.select(line: 2)
+        #expect(list.selectedLine == nil)
+        #expect(await scanned(list))
+        #expect(list.selectedLine == 2)
+
+        let past = try makeList()
+        past.select(line: 99)   // past the end once scanned: the last row
+        #expect(await scanned(past))
+        #expect(past.selectedLine == 3)
+    }
+
+    @Test func choosingARowDropsTheLineWaitingForTheScan() async throws {
+        let list = try makeList()
+        list.select(line: 2)
+        // As when the user clicks a row found so far. Before the scan there are no rows to click.
+        list.tableViewSelectionDidChange(Notification(name: NSTableView.selectionDidChangeNotification, object: list.tableView))
+        #expect(await scanned(list))
+        #expect(list.selectedLine == nil)
+    }
+
+    @Test func copyCopiesWholeLines() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        list.tableView.selectRowIndexes(IndexSet([0, 1]), byExtendingSelection: false)
+        #expect(list.copiedText() == "{\"a\":1}\n[2, \"x\"]")
+    }
+
+    @Test func theTextIsKeptForSavingAndTheListTakesFocus() throws {
+        let list = try makeList()
+        #expect(list.textView.string == sample)
+        #expect(list.focusView === list.tableView)
+    }
+
+    /// TextKit 2 takes far longer to take a large file's text, on the main thread, though the text is never shown.
+    @Test func theHiddenTextViewUsesTextKit1AndCannotBeEdited() throws {
+        let list = try makeList()
+        #expect(list.textView.textLayoutManager == nil)
+        #expect(list.textView.layoutManager != nil)
+        #expect(!list.textView.isEditable)
+    }
+
+    @Test func scanningReportsTheFinishedList() async throws {
+        let list = try makeList()
+        var reported: LineList?
+        list.onScanned = { reported = $0 }
+        #expect(await scanned(list))
+        #expect(reported?.count == 4)
+    }
+
+    // MARK: In a window
+
+    @Test func theColumnFillsTheWidth() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        let window = inWindow(list)
+        #expect(abs(list.tableView.tableColumns[0].width - list.scrollView.contentSize.width) < 1)
+        #expect(list.scrollView.contentSize.width > 800)
+        window.setContentSize(NSSize(width: 1200, height: 600))
+        layOut(window, list)
+        #expect(abs(list.tableView.tableColumns[0].width - list.scrollView.contentSize.width) < 1)
+        #expect(list.scrollView.contentSize.width > 1100)
+    }
+
+    @Test func largeLineNumbersFit() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        let window = inWindow(list)
+        let small = list.gutter
+        list.updateGutter(rowCount: 1_000_000)
+        #expect(list.gutter > small)
+        let cell = try shown(list, 0)   // made before the gutter grew
+        cell.number.stringValue = "1000000"
+        layOut(window, list)
+        cell.layoutSubtreeIfNeeded()
+        #expect(cell.number.frame.width >= cell.number.fittingSize.width)
+        #expect(cell.content.frame.minX > cell.number.frame.maxX)
+        #expect(abs(cell.number.alignmentRect(forFrame: cell.number.frame).maxX - list.gutter) < 1)
+    }
+
+    @Test func typingDoesNotSelectByText() throws {
+        // Type-select would read every row of a huge file.
+        #expect(!(try makeList()).tableView.allowsTypeSelect)
+    }
+
+    @Test func rowsAlreadyMadeShowNewProblemsAndHighlights() async throws {
+        // 200 rows: more than fit, so some rows are made ahead of scrolling, outside the visible rect.
+        let list = try makeList(String(repeating: "{\"a\":1}\n", count: 200))
+        #expect(await scanned(list))
+        let window = inWindow(list)
+        let table = list.tableView
+        let below = NSMaxRange(table.rows(in: table.visibleRect)) + 2
+        _ = table.view(atColumn: 0, row: below, makeIfNecessary: true)
+        layOut(window, list)
+        let ahead = try shown(list, below)
+        let first = try shown(list, 0)
+        #expect(ahead.dot.isHidden)
+        list.problems = [below: Diagnostic(range: NSRange(location: 1, length: 1), message: "Expected a key.")]
+        layOut(window, list)
+        #expect(!ahead.dot.isHidden)
+        list.highlight = LineMatch(line: below, range: NSRange(location: 1, length: 3))
+        layOut(window, list)
+        #expect(ahead.content.attributedStringValue.attribute(.backgroundColor, at: 1, effectiveRange: nil) != nil)
+        list.highlight = LineMatch(line: 0, range: NSRange(location: 1, length: 3))
+        #expect(ahead.content.attributedStringValue.attribute(.backgroundColor, at: 1, effectiveRange: nil) == nil)
+        #expect(first.content.attributedStringValue.attribute(.backgroundColor, at: 1, effectiveRange: nil) != nil)
+    }
+
+    // MARK: Large lines and copying
+
+    @Test func hugeLinesAreCutWithoutDecodingThemWhole() async throws {
+        let long = "[\"" + String(repeating: "x", count: 1_000_000) + "\"]\n"
+        let list = try makeList(long)
+        #expect(await scanned(list))
+        #expect(try row(list, 0).content.stringValue == "[\"" + String(repeating: "x", count: RowText.maxLength - 2) + "…")
+        #expect(RecordListView.shownBytes(of: 0..<1_000_004) == 0..<RowText.maxLength * 4)
+        #expect(RecordListView.shownBytes(of: 10..<20) == 10..<20)
+    }
+
+    @Test func aLineCutBeforeColoringEndsInAnEllipsis() {
+        let font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        #expect(RowText.attributed("[1, 2", isCut: true, grammar: JSONLLanguage().grammar, font: font).string == "[1, 2…")
+        #expect(RowText.attributed("[1, 2]", grammar: JSONLLanguage().grammar, font: font).string == "[1, 2]")
+    }
+
+    @Test func theHighlightIsNotPutOnTheEllipsis() async throws {
+        let list = try makeList("[\"" + String(repeating: "x", count: 5000) + "\"]\n")
+        #expect(await scanned(list))
+        list.highlight = LineMatch(line: 0, range: NSRange(location: RowText.maxLength, length: 1))
+        let past = try row(list, 0).content.attributedStringValue
+        #expect(past.attribute(.backgroundColor, at: RowText.maxLength, effectiveRange: nil) == nil)
+        list.highlight = LineMatch(line: 0, range: NSRange(location: RowText.maxLength - 1, length: 1))
+        let last = try row(list, 0).content.attributedStringValue
+        #expect(last.attribute(.backgroundColor, at: RowText.maxLength - 1, effectiveRange: nil) != nil)
+    }
+
+    @Test func copyKeepsTheFilesLineEndsInARunOfRows() async throws {
+        let list = try makeList("a\r\nb\r\nc\r\n")
+        #expect(await scanned(list))
+        list.tableView.selectRowIndexes(IndexSet([0, 1]), byExtendingSelection: false)
+        #expect(list.copiedText() == "a\r\nb")
+        list.tableView.selectRowIndexes(IndexSet([1, 2]), byExtendingSelection: false)
+        #expect(list.copiedText() == "b\r\nc")
+        list.tableView.selectRowIndexes(IndexSet([0, 2]), byExtendingSelection: false)
+        #expect(list.copiedText() == "a\nc")
+    }
+
+    @Test func copyKeepsTheLineEndsInsideEachRunOfRowsApart() async throws {
+        let list = try makeList("a\r\nb\r\nc\r\nd\r\n")
+        #expect(await scanned(list))
+        list.tableView.selectRowIndexes(IndexSet([0, 1, 3]), byExtendingSelection: false)
+        #expect(list.copiedText() == "a\r\nb\nd")
+        #expect(list.copiedText(limit: 6) == "a\r\nb\nd")   // "a\r\nb" + "\n" + "d"
+        #expect(list.copiedText(limit: 5) == nil)
+    }
+
+    @Test func copyRefusesTooMuchText() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        list.tableView.selectRowIndexes(IndexSet([0, 1]), byExtendingSelection: false)   // 16 bytes
+        #expect(list.copiedText(limit: 16) != nil)
+        #expect(list.copiedText(limit: 15) == nil)
+        list.tableView.selectRowIndexes(IndexSet([0, 3]), byExtendingSelection: false)   // 7 + "\n" + 5
+        #expect(list.copiedText(limit: 13) == "{\"a\":1}\n{bad}")
+        #expect(list.copiedText(limit: 12) == nil)
+        #expect(RecordListView.copyLimit == 64 << 20)
+    }
+
+    @Test func copyIsOffWithNothingSelected() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        let copy = NSMenuItem(title: "Copy", action: #selector(RecordTable.copy(_:)), keyEquivalent: "")
+        #expect(!list.tableView.validateMenuItem(copy))
+        list.select(line: 0)
+        #expect(list.tableView.validateMenuItem(copy))
+        // Other items are the table's to check: Select All is on with rows, and off in an empty list.
+        let selectAll = NSMenuItem(title: "Select All", action: #selector(NSResponder.selectAll(_:)), keyEquivalent: "")
+        #expect(list.tableView.validateMenuItem(selectAll))
+        let empty = try makeList("")
+        #expect(await scanned(empty))
+        #expect(!empty.tableView.validateMenuItem(selectAll))
+    }
+
+    @Test func longLinesOfWideCharactersShowTheirStart() async throws {
+        // 3 bytes and 1 UTF-16 unit each: more bytes than a row decodes.
+        let line = "[\"" + String(repeating: "あ", count: 3000) + "\"]"
+        #expect(line.utf8.count > RowText.maxLength * 4)
+        let list = try makeList(line + "\n")
+        #expect(await scanned(list))
+        let shown = try row(list, 0).content.stringValue
+        #expect(shown == String(decoding: Array(line.utf16.prefix(RowText.maxLength)), as: UTF16.self) + "…")
+    }
+
+    @Test func aHighlightAcrossTheCutMarksTheShownPart() async throws {
+        let list = try makeList("[\"" + String(repeating: "x", count: 5000) + "\"]\n")
+        #expect(await scanned(list))
+        list.highlight = LineMatch(line: 0, range: NSRange(location: RowText.maxLength - 2, length: 5))
+        let text = try row(list, 0).content.attributedStringValue
+        #expect(text.attribute(.backgroundColor, at: RowText.maxLength - 2, effectiveRange: nil) != nil)
+        #expect(text.attribute(.backgroundColor, at: RowText.maxLength - 1, effectiveRange: nil) != nil)
+        #expect(text.attribute(.backgroundColor, at: RowText.maxLength, effectiveRange: nil) == nil)   // the "…"
+        #expect(text.attribute(.backgroundColor, at: RowText.maxLength - 3, effectiveRange: nil) == nil)
+    }
+
+    // MARK: Find
+
+    @Test func findCountsLinesAndJumpsBetweenThem() async throws {
+        let list = try makeList("{\"n\":\"Ada\"}\n{\"n\":\"Bo\"}\n[\"ada\"]\n")
+        #expect(await scanned(list))
+        list.showFind()
+        #expect(list.scrollView.isFindBarVisible)
+        await list.find("ADA")
+        #expect(list.findBar.count.stringValue == "2 lines")
+        #expect(list.selectedLine == 0)
+        #expect(list.highlight == LineMatch(line: 0, range: NSRange(location: 6, length: 3)))
+        list.findNext()
+        #expect(list.selectedLine == 2)
+        list.findNext()
+        #expect(list.selectedLine == 0)   // wraps
+        list.findPrevious()
+        #expect(list.selectedLine == 2)
+    }
+
+    @Test func typingMoreKeepsTheMatchedLine() async throws {
+        let list = try makeList("x\nbad\nad\nada\n")
+        #expect(await scanned(list))
+        list.showFind()
+        await list.find("a")
+        #expect(list.selectedLine == 1)
+        await list.find("ad")   // line 1 still matches
+        #expect(list.selectedLine == 1)
+        #expect(list.highlight == LineMatch(line: 1, range: NSRange(location: 1, length: 2)))
+        await list.find("ada")   // it no longer does: the next line that does
+        #expect(list.selectedLine == 3)
+    }
+
+    @Test func searchingAgainDoesNotMoveTheSelection() async throws {
+        let list = try makeList("x\nbad\nad\n")
+        #expect(await scanned(list))
+        list.showFind()
+        await list.find("a")
+        #expect(list.selectedLine == 1)
+        await list.find("a")
+        #expect(list.selectedLine == 1)
+    }
+
+    @Test func aSearchStartsAtTheSelectedLine() async throws {
+        let list = try makeList("ada\nx\nzz\nada\nada\n")
+        #expect(await scanned(list))
+        list.showFind()
+        list.select(line: 1)   // not a match: the first match after it
+        await list.find("ada")
+        #expect(list.selectedLine == 3)
+        list.hideFind()
+        list.showFind()
+        list.select(line: 4)   // a match, without a highlight: that line
+        await list.find("ada")
+        #expect(list.selectedLine == 4)
+        list.hideFind()
+        list.showFind()
+        list.select(line: 2)
+        await list.find("bad")   // no match after it, none at all: nothing moves
+        #expect(list.selectedLine == 2)
+    }
+
+    @Test func aSearchWrapsToTheFirstMatch() async throws {
+        let list = try makeList("ada\nx\nzz\n")
+        #expect(await scanned(list))
+        list.showFind()
+        list.select(line: 2)
+        await list.find("ada")
+        #expect(list.selectedLine == 0)
+    }
+
+    @Test func findReportsNothingFound() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        list.showFind()
+        await list.find("zzz")
+        #expect(list.findBar.count.stringValue == "Not found")
+        #expect(list.highlight == nil)
+    }
+
+    @Test func findSaysWhenItStoppedAtTheLimit() async throws {
+        let list = try makeList(String(repeating: "{\"a\":1}\n", count: 5))
+        #expect(await scanned(list))
+        let limit = RecordListView.searchLimit
+        defer { RecordListView.searchLimit = limit }
+        RecordListView.searchLimit = 3
+        list.showFind()
+        await list.find("a")
+        #expect(list.findBar.count.stringValue == "3+ lines")
+        RecordListView.searchLimit = 6
+        await list.find("a")
+        #expect(list.findBar.count.stringValue == "5 lines")
+        #expect(limit == 100_000)
+    }
+
+    @Test func closingFindRemovesTheHighlight() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        list.showFind()
+        await list.find("bad")
+        #expect(list.highlight != nil)
+        list.hideFind()
+        #expect(!list.scrollView.isFindBarVisible)
+        #expect(list.highlight == nil)
+    }
+
+    /// A search that takes 300 ms, to close the bar or type while it runs.
+    static let slowSearch: RecordListView.Searcher = { query, lines, limit, isCancelled in
+        Thread.sleep(forTimeInterval: 0.3)
+        return LineSearch.lines(containing: query, in: lines, limit: limit, isCancelled: isCancelled)
+    }
+
+    /// Waits up to a second for `condition`.
+    func eventually(_ condition: () -> Bool) async -> Bool {
+        for _ in 0..<200 {
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return condition()
+    }
+
+    @Test func closingFindDropsTheSearchStillRunning() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        list.searcher = Self.slowSearch
+        list.showFind()
+        let search = Task { await list.find("bad") }
+        try await Task.sleep(for: .milliseconds(50))
+        list.hideFind()
+        await search.value
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(list.selectedLine == nil)
+        #expect(list.highlight == nil)
+    }
+
+    @Test func closingTheListDropsTheSearchStillRunning() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        list.searcher = Self.slowSearch
+        list.showFind()
+        let search = Task { await list.find("bad") }
+        try await Task.sleep(for: .milliseconds(50))
+        list.close()
+        await search.value
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(list.selectedLine == nil)
+        #expect(list.highlight == nil)
+    }
+
+    @Test func findNextAfterClosingFindDoesNothing() async throws {
+        let list = try makeList("x\nbad\nad\n")
+        #expect(await scanned(list))
+        list.showFind()
+        await list.find("a")
+        list.hideFind()
+        list.select(line: 0)
+        list.findNext()
+        list.findPrevious()
+        #expect(list.selectedLine == 0)
+        #expect(list.highlight == nil)
+    }
+
+    @Test func typingDropsTheSearchStillRunningAtOnce() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        list.searcher = Self.slowSearch
+        list.showFind()
+        let search = Task { await list.find("bad") }
+        try await Task.sleep(for: .milliseconds(150))   // it ends before the new search starts, 200 ms on
+        list.findBar.field.stringValue = "zzz"
+        list.findBar.onChange?("zzz")
+        await search.value
+        #expect(list.selectedLine == nil)
+        #expect(list.highlight == nil)
+        #expect(list.findBar.count.stringValue == "Searching…")
+        #expect(await eventually { list.findBar.count.stringValue == "Not found" })
+    }
+
+    @Test func reopeningFindSearchesAgain() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        list.showFind()
+        list.findBar.field.stringValue = "bad"
+        await list.find("bad")
+        list.hideFind()
+        list.select(line: 0)
+        list.showFind()
+        #expect(await eventually { list.highlight?.line == 3 })
+        #expect(list.findBar.count.stringValue == "1 line")
+        #expect(list.selectedLine == 3)
+    }
+
+    @Test func copiesOfTheFindFieldsCellShareItsEditorSafely() {
+        let field = FindField()
+        let editor = field.cell?.fieldEditor(for: field)
+        #expect(editor === field.editor)
+        for _ in 0..<1000 { _ = field.cell?.copy() }
+        #expect(field.cell?.fieldEditor(for: field) === field.editor)
+        #expect(field.editor.isFieldEditor)
+    }
+
+    @Test func theCountWhileScanningSaysMoreMayCome() async throws {
+        // 40 MB: ten scans. The first and last lines match.
+        let count = 4_000_000
+        let text = "[\"end\"]\n" + String(repeating: "{\"n\":12}\n", count: count - 2) + "[\"end\"]\n"
+        let list = try makeList(text)
+        list.showFind()
+        list.findBar.field.stringValue = "end"
+        // Wait for the first scan, but stop if scanning ends first, so the require below fails rather than hangs.
+        for _ in 0..<100_000 where list.lines.count == 0 && !list.lines.isComplete { await Task.yield() }
+        try #require(!list.lines.isComplete, "scanned too fast to search before the end")
+        await list.find("end")
+        #expect(list.findBar.count.stringValue == "1+ lines…")
+        #expect(list.selectedLine == 0)
+        // The search after scanning has every line.
+        #expect(await scanned(list, tries: 4000))
+        #expect(await eventually { list.findBar.count.stringValue == "2 lines" })
+        #expect(list.selectedLine == 0)
+    }
+
+    @Test func theSearchAfterScanningKeepsALineThatWaitedForTheScan() async throws {
+        let list = try makeList()
+        list.showFind()
+        list.findBar.field.stringValue = "a"   // lines 1 and 4
+        #expect(!list.lines.isComplete)
+        list.select(line: 1)   // as from Go to Line, before the scan
+        #expect(await scanned(list))
+        #expect(await eventually { list.findBar.count.stringValue == "2 lines" })
+        #expect(list.selectedLine == 1)
+    }
+
+    @Test func searchingIsShownOnlyWhenTheSearchTakesAWhile() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        list.showFind()
+        await list.find("bad")   // quick: the count, never "Searching…" first
+        #expect(list.findBar.count.stringValue == "1 line")
+        list.searcher = Self.slowSearch
+        let search = Task { await list.find("ba") }
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(list.findBar.count.stringValue == "1 line")   // the last count, for now
+        #expect(await eventually { list.findBar.count.stringValue == "Searching…" })
+        await search.value
+        #expect(list.findBar.count.stringValue == "1 line")
+        // Typing keeps the last count for a moment too.
+        list.findBar.field.stringValue = "zzz"
+        list.findBar.onChange?("zzz")
+        #expect(list.findBar.count.stringValue == "1 line")
+        #expect(await eventually { list.findBar.count.stringValue == "Searching…" })
+        #expect(await eventually { list.findBar.count.stringValue == "Not found" })
+    }
+
+    @Test func shiftReturnInTheFieldFindsThePreviousMatch() async throws {
+        let list = try makeList("ada\nx\nada\nada\n")
+        #expect(await scanned(list))
+        let window = inWindow(list)
+        list.showFind()
+        await list.find("ada")
+        let editor = try #require(window.firstResponder as? NSTextView)
+        let bar = list.findBar
+        let newline = #selector(NSResponder.insertNewline(_:))
+        bar.shiftIsDown = { false }
+        #expect(bar.control(bar.field, textView: editor, doCommandBy: newline))
+        #expect(list.selectedLine == 2)
+        bar.shiftIsDown = { true }
+        #expect(bar.control(bar.field, textView: editor, doCommandBy: newline))
+        #expect(list.selectedLine == 0)
+        #expect(bar.control(bar.field, textView: editor, doCommandBy: newline))
+        #expect(list.selectedLine == 3)   // wraps
+    }
+
+    @Test func voiceOverHearsTheFindBar() async throws {
+        let list = try makeList("ada\nx\nada\n")
+        #expect(await scanned(list))
+        let bar = list.findBar
+        #expect(bar.field.accessibilityLabel() == "Find in list")
+        #expect(bar.steps.toolTip(forSegment: 0) == "Previous match")
+        #expect(bar.steps.toolTip(forSegment: 1) == "Next match")
+        var heard: [String] = []
+        bar.announce = { heard.append($0) }
+        list.showFind()
+        await list.find("ada")
+        await list.find("ada")   // the same count: not again
+        await list.find("x")
+        await list.find("zzz")
+        #expect(heard == ["2 lines", "1 line", "Not found"])
+    }
+
+    @Test func onlyTheFindMatchStaysBlackInASelectedRow() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        list.highlight = LineMatch(line: 3, range: NSRange(location: 1, length: 3))
+        let cell = try row(list, 3)
+        #expect(cell.content.attributedStringValue.attribute(.plainviewFindMatch, at: 1, effectiveRange: nil) != nil)
+        #expect(cell.content.attributedStringValue.attribute(.plainviewFindMatch, at: 0, effectiveRange: nil) == nil)
+        // Another background, such as one a grammar might give, takes the selected text color.
+        let other = NSMutableAttributedString(string: "{bad}", attributes: [.foregroundColor: NSColor.labelColor])
+        other.addAttribute(.backgroundColor, value: NSColor.systemGray, range: NSRange(location: 0, length: 1))
+        cell.show(line: 3, text: other, problem: nil, gutter: list.gutter)
+        cell.backgroundStyle = .emphasized
+        let selected = cell.content.attributedStringValue
+        #expect(selected.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == .alternateSelectedControlTextColor)
+    }
+
+    /// A Find menu item, as the app's menu has.
+    func item(_ action: NSTextFinder.Action) -> NSMenuItem {
+        let item = NSMenuItem(title: "", action: #selector(NSResponder.performTextFinderAction(_:)), keyEquivalent: "")
+        item.tag = action.rawValue
+        return item
+    }
+
+    /// The object the menu sends `item`'s action to: `NSApp.target(forAction:to:from:)`, which looks in the key window.
+    /// A test's window can't become key, so then the first responder in `window`'s chain that takes the action, as AppKit finds it.
+    func target(of item: NSMenuItem, in window: NSWindow) throws -> AnyObject? {
+        let action = try #require(item.action)
+        if NSApp.keyWindow === window { return NSApp.target(forAction: action, to: nil, from: item) as AnyObject? }
+        var responder = window.firstResponder
+        while let next = responder, !next.responds(to: action) { responder = next.nextResponder }
+        return responder
+    }
+
+    @Test func theFindMenuWorksInTheFindField() async throws {
+        let list = try makeList("ada\nx\nada\n")
+        #expect(await scanned(list))
+        let window = inWindow(list)
+        list.showFind()
+        let editor = try #require(window.firstResponder as? NSTextView)
+        #expect(editor.delegate === list.findBar.field)   // the field's editor
+        list.findBar.field.stringValue = "ada"
+        await list.find("ada")
+        #expect(list.selectedLine == 0)
+        let next = item(.nextMatch)
+        let target = try #require(try self.target(of: next, in: window))
+        #expect(target === list.findBar)
+        #expect(list.findBar.validateMenuItem(next))
+        #expect(NSApp.sendAction(#selector(NSResponder.performTextFinderAction(_:)), to: target, from: next))
+        #expect(list.selectedLine == 2)
+        let previous = item(.previousMatch)
+        #expect(try self.target(of: previous, in: window) === list.findBar)
+        #expect(list.findBar.validateMenuItem(previous))
+        list.findBar.performTextFinderAction(previous)
+        #expect(list.selectedLine == 0)
+        // Find selects the query, to type over it.
+        let find = item(.showFindInterface)
+        #expect(list.findBar.validateMenuItem(find))
+        editor.setSelectedRange(NSRange(location: 3, length: 0))
+        list.findBar.performTextFinderAction(find)
+        let focused = try #require(window.firstResponder as? NSTextView)
+        #expect(focused.selectedRange() == NSRange(location: 0, length: 3))
+        #expect(!list.findBar.validateMenuItem(item(.showReplaceInterface)))
+        #expect(!list.findBar.validateMenuItem(item(.setSearchString)))
+    }
+
+    @Test func theFindMenuWorksInTheTable() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        #expect(list.tableView.validateMenuItem(item(.showFindInterface)))
+        #expect(list.tableView.validateMenuItem(item(.nextMatch)))
+        #expect(!list.tableView.validateMenuItem(item(.showReplaceInterface)))
+        list.tableView.performTextFinderAction(item(.showFindInterface))
+        #expect(list.scrollView.isFindBarVisible)
+    }
+
+    @Test func theFindBarDoesNotCoverTheFirstRows() async throws {
+        let list = try makeList(String(repeating: "{\"a\":1}\n", count: 200))
+        #expect(await scanned(list))
+        let window = inWindow(list)
+        list.showFind()
+        layOut(window, list)
+        let clip = list.scrollView.contentView
+        #expect(clip.contentInsets.top > 0)   // the bar is over the content
+        #expect(clip.bounds.minY + clip.contentInsets.top <= list.tableView.rect(ofRow: 0).minY)
+        list.hideFind()
+        layOut(window, list)
+        #expect(clip.bounds.minY == 0)
+    }
+
+    @Test func theMatchIsHighlightedInItsRow() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        list.showFind()
+        await list.find("bad")
+        let text = try row(list, 3).content.attributedStringValue
+        #expect(text.attribute(.backgroundColor, at: 1, effectiveRange: nil) != nil)
+        #expect(text.attribute(.backgroundColor, at: 0, effectiveRange: nil) == nil)
+    }
+
+    // MARK: How rows look
+
+    @Test func theDotFollowsTheAppearance() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        list.problems = [3: Diagnostic(range: NSRange(location: 1, length: 1), severity: .warning, message: "Odd.")]
+        let dot = try row(list, 3).dot
+        #expect(dot.severity == .warning)
+        #expect(dot.wantsUpdateLayer)
+        for name in [NSAppearance.Name.aqua, .darkAqua] {
+            let appearance = try #require(NSAppearance(named: name))
+            dot.appearance = appearance
+            dot.updateLayer()
+            var expected: CGColor?
+            appearance.performAsCurrentDrawingAppearance { expected = NSColor.systemOrange.cgColor }
+            #expect(dot.layer?.backgroundColor == expected)
+        }
+    }
+
+    @Test func selectedRowsUseTheSelectedTextColor() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        let cell = try row(list, 0)
+        let colored = cell.content.attributedStringValue
+        cell.backgroundStyle = .emphasized
+        let selected = cell.content.attributedStringValue
+        #expect(selected.string == colored.string)
+        #expect(selected.attribute(.foregroundColor, at: 1, effectiveRange: nil) as? NSColor == .alternateSelectedControlTextColor)
+        #expect(selected.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == .alternateSelectedControlTextColor)
+        #expect(selected.attribute(.font, at: 1, effectiveRange: nil) as? NSFont == list.font)
+        cell.backgroundStyle = .normal
+        #expect(cell.content.attributedStringValue == colored)
+    }
+
+    @Test func theHighlightIsBlackOnTheFindColor() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        list.highlight = LineMatch(line: 3, range: NSRange(location: 1, length: 3))
+        let cell = try row(list, 3)
+        let text = cell.content.attributedStringValue
+        #expect(text.attribute(.backgroundColor, at: 1, effectiveRange: nil) as? NSColor == .findHighlightColor)
+        #expect(text.attribute(.foregroundColor, at: 1, effectiveRange: nil) as? NSColor == .black)
+        #expect(text.attribute(.foregroundColor, at: 3, effectiveRange: nil) as? NSColor == .black)
+        #expect(text.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor != .black)
+        // Selected, the rest of the row takes the selected text color, and the match stays black.
+        cell.backgroundStyle = .emphasized
+        let selected = cell.content.attributedStringValue
+        #expect(selected.attribute(.foregroundColor, at: 1, effectiveRange: nil) as? NSColor == .black)
+        #expect(selected.attribute(.foregroundColor, at: 3, effectiveRange: nil) as? NSColor == .black)
+        #expect(selected.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == .alternateSelectedControlTextColor)
+        #expect(selected.attribute(.foregroundColor, at: 4, effectiveRange: nil) as? NSColor == .alternateSelectedControlTextColor)
+        #expect(selected.attribute(.backgroundColor, at: 1, effectiveRange: nil) as? NSColor == .findHighlightColor)
+    }
+
+    @Test func threeDigitNumbersEndWhereTheEditorsDo() async throws {
+        #expect(RecordRow.gutter(forRowCount: 0) == 34)
+        #expect(RecordRow.gutter(forRowCount: 999) == 34)
+        #expect(RecordRow.gutter(forRowCount: 1000) > 34)
+        let list = try makeList()
+        #expect(await scanned(list))
+        let window = inWindow(list)
+        let cell = try shown(list, 0)
+        cell.number.stringValue = "999"
+        layOut(window, list)
+        cell.layoutSubtreeIfNeeded()
+        // Alignment rects are where the digits and the text are drawn.
+        let digits = (cell.number.stringValue as NSString).size(withAttributes: [.font: RecordRow.numberFont]).width
+        #expect(abs(cell.number.alignmentRect(forFrame: cell.number.frame).maxX - 34) < 0.5)
+        #expect(cell.number.alignmentRect(forFrame: cell.number.frame).width >= digits)
+        #expect(abs(cell.content.alignmentRect(forFrame: cell.content.frame).minX - 56) < 0.5)
+    }
+
+    @Test func theSameFontDoesNotReload() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        let window = inWindow(list)
+        let cell = try shown(list, 0)
+        cell.content.stringValue = "unchanged"
+        let same = list.font
+        list.font = same
+        layOut(window, list)
+        #expect(try shown(list, 0).content.stringValue == "unchanged")
+        list.font = .monospacedSystemFont(ofSize: 14, weight: .regular)
+        layOut(window, list)
+        #expect(try shown(list, 0).content.stringValue == "{\"a\":1}")
+    }
+
+    @Test func voiceOverReadsTheRowAsOne() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        let cell = try row(list, 0)
+        #expect(cell.isAccessibilityElement())
+        #expect(!cell.number.isAccessibilityElement())
+        #expect(!cell.content.isAccessibilityElement())
+        #expect(!cell.dot.isAccessibilityElement())
+    }
+
+    // MARK: Files
+
+    @Test func filesLongerThanOneScanAreListedWhole() async throws {
+        // 9.9 MB in lines of 9 bytes: three scans, and the first ends inside a line.
+        let count = 1_100_000
+        let text = String(repeating: "{\"n\":12}\n", count: count - 1) + "[\"end\"]\n"
+        #expect(text.utf8.count > 2 * LineFile.chunkSize)
+        let list = try makeList(text)
+        let small = list.gutter
+        #expect(await scanned(list, tries: 2000))
+        #expect(list.lines.count == count)
+        #expect(list.tableView.numberOfRows == count)
+        let split = LineFile.chunkSize / 9   // the line the first scan ends in
+        #expect(try row(list, split).content.stringValue == "{\"n\":12}")
+        #expect(try row(list, count - 1).content.stringValue == "[\"end\"]")
+        #expect(list.gutter > small)
+    }
+
+    @Test func closingStopsScanning() async throws {
+        let list = try makeList()
+        var reported = false
+        list.onScanned = { _ in reported = true }
+        list.close()
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(!reported)
+        #expect(!list.lines.isComplete)
+    }
+
+    @Test func emptyFilesHaveNoRows() async throws {
+        for text in ["", "\u{FEFF}"] {
+            let list = try makeList(text)
+            #expect(await scanned(list))
+            #expect(list.numberOfRows(in: list.tableView) == 0)
+            #expect(list.tableView.numberOfRows == 0)
+        }
+    }
+
+    @Test func rowsLeaveOutLineEnds() async throws {
+        let list = try makeList("[1]\r\n{\"k\":2}\r\n\"last\"")
+        #expect(await scanned(list))
+        #expect(list.numberOfRows(in: list.tableView) == 3)
+        #expect(try row(list, 0).content.stringValue == "[1]")
+        #expect(try row(list, 1).content.stringValue == "{\"k\":2}")
+        #expect(try row(list, 2).content.stringValue == "\"last\"")
+    }
+
+    @Test func aNewFontSetsTheRowHeight() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        let before = list.tableView.rowHeight
+        let font = NSFont.monospacedSystemFont(ofSize: 22, weight: .regular)
+        list.font = font
+        #expect(list.tableView.rowHeight == ceil(font.ascender - font.descender + font.leading) + 4)
+        #expect(list.tableView.rowHeight > before)
+        #expect(try row(list, 0).content.attributedStringValue.attribute(.font, at: 0, effectiveRange: nil) as? NSFont == font)
+    }
+}

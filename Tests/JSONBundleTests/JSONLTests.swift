@@ -12,6 +12,11 @@ private func format(_ text: String) throws -> String {
 }
 
 @Suite struct JSONLTests {
+    @Test func theExpanderNamesBlankLines() throws {
+        let expander = try #require(JSONLLanguage().recordExpander)
+        #expect(expander.blankLineWarning == "JSONL doesn't allow blank lines.")
+    }
+
     @Test func opensJSONLAndNDJSONFiles() {
         #expect(jsonl.info.id == "jsonl")
         #expect(jsonl.info.fileExtensions == ["jsonl", "ndjson"])
@@ -156,5 +161,48 @@ private func format(_ text: String) throws -> String {
         let command = try #require(jsonl.commands.first { $0.id == "jsonl.sortKeys" })
         let problem = #expect(throws: Diagnostic.self) { try command.run("[1]\n[2,]\n", FormatOptions()) }
         #expect(problem?.message.hasPrefix("Line 2: ") == true)
+    }
+}
+
+@Suite struct JSONLLineCheckingTests {
+    @Test func blankLineMessagesMatchTheEditor() throws {
+        let text = "{}\n\n{}\n"
+        #expect(problems(text).map(\.message) == ["Line 2: JSONL doesn't allow blank lines."])
+        var lines = LineList(file: try LineFile(data: Data(text.utf8)))
+        lines.scanAll()
+        let result = LineChecker(expander: try #require(jsonl.recordExpander)).check(lines)
+        #expect(result.problems.map(\.diagnostic.message) == ["Line 2: JSONL doesn't allow blank lines."])
+    }
+
+    /// Uses a large stack for each line, as the JSON expander does, so a new thread per line would show.
+    private struct StackExpander: RecordExpander {
+        func expand(_ line: String, options: FormatOptions) throws -> String { line }
+        func collapse(_ text: String) throws -> String { text }
+        func validate(_ text: String) -> [Diagnostic] { (try? withLargeStack { [Diagnostic]() }) ?? [] }
+    }
+
+    @Test func checkingManyLinesUsesFewThreads() throws {
+        let line = Array(#"{"id":12345,"name":"Ada","ok":true}"#.utf8) + [0x0A]
+        let data = Data((0..<200_000).flatMap { _ in line })
+        var lines = LineList(file: try LineFile(data: data))
+        lines.scanAll()
+        let start = ContinuousClock.now
+        let result = LineChecker(expander: StackExpander()).check(lines)
+        let elapsed = ContinuousClock.now - start
+        print("Checked 200,000 lines in \(elapsed)")
+        #expect(result.problems.isEmpty)
+        // A thread per line takes about 4 s here; a thread per 1,000 lines well under 1 s.
+        #expect(elapsed < .seconds(1))
+    }
+
+    @Test func checkingRealJSONLinesIsFast() throws {
+        let line = Array(#"{"id":12345,"name":"Ada","ok":true}"#.utf8) + [0x0A]
+        let data = Data((0..<200_000).flatMap { _ in line })
+        var lines = LineList(file: try LineFile(data: data))
+        lines.scanAll()
+        let start = ContinuousClock.now
+        let result = LineChecker(expander: try #require(JSONLLanguage().recordExpander)).check(lines)
+        #expect(result.problems.isEmpty)
+        #expect(ContinuousClock.now - start < .seconds(5))
     }
 }

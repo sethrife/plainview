@@ -5,7 +5,22 @@ import SwiftUI
 final class WindowStatus {
     /// Nil for large files, where counting lines would be slow.
     var position: (line: Int, column: Int)?
+    /// The selected line in the record list, which has no column.
+    var line: Int?
+    /// The line Go to Line is waiting for the record list's scan to reach, shown instead of `line` until it is selected.
+    var goingToLine: Int?
+    /// Every problem found, when more were found than are kept in `diagnostics`.
+    var totalProblems: Int?
     var isLarge = false
+    /// Whether the type menu shows. The simplified view shows it when the file could open as a record list.
+    var canChooseType = true
+    /// Whether the type menu offers only the types that make a record list, besides Plain Text: the others
+    /// would do nothing in the simplified view.
+    var onlyListTypes = false
+    /// The types in the type menu, after Plain Text.
+    var typeChoices: [BundleInfo] {
+        BundleRegistry.builtIn.bundles.filter { !onlyListTypes || $0.recordExpander != nil }.map(\.info)
+    }
     var encoding = ""
     var lineEnding = ""
     var problem: Document.Problem?
@@ -13,11 +28,18 @@ final class WindowStatus {
     var typeID = Document.plainTextID
     /// Nil when the type has no validator or the text has not been checked yet.
     var diagnostics: [Diagnostic]?
+    /// Whether the record list is still checking its lines. `diagnostics` then holds the problems found so far.
+    var isChecking = false
 
     var validity: String? {
-        guard let diagnostics else { return nil }
-        guard let first = diagnostics.first(where: { $0.severity == .error }) ?? diagnostics.first else { return "Valid" }
-        return diagnostics.count == 1 ? first.message : "\(diagnostics.count) problems. \(first.message)"
+        guard diagnostics != nil || isChecking else { return nil }
+        let diagnostics = diagnostics ?? []
+        guard let first = diagnostics.first(where: { $0.severity == .error }) ?? diagnostics.first else {
+            return isChecking ? "Checking…" : "Valid"
+        }
+        let count = totalProblems ?? diagnostics.count
+        if isChecking { return "\(count) problem\(count == 1 ? "" : "s") so far. \(first.message)" }
+        return count == 1 ? first.message : "\(count) problems. \(first.message)"
     }
 }
 
@@ -29,29 +51,37 @@ struct StatusBar: View {
     var body: some View {
         HStack(spacing: 14) {
             if let validity = status.validity {
-                let isValid = status.diagnostics?.isEmpty == true
+                let noProblems = status.diagnostics?.isEmpty != false
+                let isValid = noProblems && !status.isChecking
                 let hasError = status.diagnostics?.contains { $0.severity == .error } == true
+                let symbol = noProblems ? (isValid ? "checkmark.circle" : "clock")
+                    : hasError ? "xmark.octagon.fill" : "exclamationmark.triangle.fill"
                 Button(action: showFirstProblem) {
-                    Label(validity, systemImage: isValid ? "checkmark.circle" : hasError ? "xmark.octagon.fill" : "exclamationmark.triangle.fill")
-                        .foregroundStyle(isValid ? AnyShapeStyle(.secondary) : hasError ? AnyShapeStyle(.red) : AnyShapeStyle(.orange))
+                    Label(validity, systemImage: symbol)
+                        .foregroundStyle(noProblems ? AnyShapeStyle(.secondary) : hasError ? AnyShapeStyle(.red) : AnyShapeStyle(.orange))
                         .lineLimit(1)
                 }
                 .buttonStyle(.plain)
-                .disabled(isValid)
-                .help(isValid ? "No problems found" : "Go to the first problem")
+                .disabled(noProblems)
+                .help(isValid ? "No problems found" : noProblems ? "Checking every line for problems" : "Go to the first problem")
             }
             if let position = status.position { Text("Line \(position.line), Column \(position.column)") }
+            if let goingToLine = status.goingToLine {
+                Text("Going to line \(goingToLine)…")
+            } else if status.position == nil, let line = status.line {
+                Text("Line \(line)")
+            }
             if status.isLarge {
                 Text("Large file: simplified view")
                     .help("Files over 5 MB open without line numbers or language features, so typing stays fast.")
             }
             Spacer()
-            if status.isLarge {
+            if !status.canChooseType {
                 Text("Plain Text")
             } else {
                 Picker("File type", selection: Binding(get: { status.typeID }, set: chooseType)) {
                     Text("Plain Text").tag(Document.plainTextID)
-                    ForEach(BundleRegistry.builtIn.bundles.map(\.info)) { Text($0.name).tag($0.id) }
+                    ForEach(status.typeChoices) { Text($0.name).tag($0.id) }
                 }
                 .labelsHidden()
                 .pickerStyle(.menu)

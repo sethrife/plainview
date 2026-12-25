@@ -32,6 +32,10 @@ struct JSONLValidator: TextValidator {
 
 /// Expands one JSON value, the record of a JSONL line, into indented JSON and collapses it back.
 struct JSONRecordExpander: RecordExpander {
+    static let blankLineMessage = "JSONL doesn't allow blank lines."
+
+    var blankLineWarning: String? { Self.blankLineMessage }
+
     func expand(_ line: String, options: FormatOptions) throws -> String {
         try withLargeStack { JSONWriter.pretty(try JSONReader.read(line).value, indent: options.tabWidth) }
     }
@@ -105,7 +109,7 @@ enum JSONLines {
                 if warnings < maxDiagnostics, let lastRecord, line.location < lines[lastRecord].location {
                     add(Diagnostic(
                         range: NSRange(location: line.location, length: max(1, line.text.utf16.count)),
-                        severity: .warning, message: "Line \(number + 1): JSONL doesn't allow blank lines."))
+                        severity: .warning, message: "Line \(number + 1): \(JSONRecordExpander.blankLineMessage)"))
                 }
                 continue
             }

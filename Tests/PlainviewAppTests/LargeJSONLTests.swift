@@ -1,0 +1,590 @@
+import AppKit
+import Testing
+import PlainviewEditor
+import PlainviewKit
+@testable import PlainviewApp
+
+extension AppTests {
+    @MainActor @Suite(.serialized) final class LargeJSONLTests {
+        let folder = FileManager.default.temporaryDirectory
+            .appending(path: "plainview-large-\(UUID().uuidString)").resolvingSymlinksInPath()
+        /// Enough 90-byte records to pass the 5 MB limit.
+        static let recordCount = DocumentWindowController.largeFileLimit / 90 + 100
+
+        init() throws {
+            _ = testController
+            AppSettings.shared.disabledBundles = []
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+
+        /// Every document a test opened, closed when it ends so no window or background work outlives it.
+        private var documents: [Document] = []
+
+        isolated deinit {
+            for document in documents { document.close() }
+            try? FileManager.default.removeItem(at: folder)
+        }
+
+        /// About 90 bytes, so the file passes 5 MB with few records.
+        static func record(_ n: Int) -> String {
+            "{\"id\":\(n),\"name\":\"row \(n)\",\"pad\":\"" + String(repeating: "x", count: 60) + "\"}"
+        }
+
+        /// Records with a blank line 3 and an invalid line 5, unless `clean`.
+        static func contents(clean: Bool = false) -> String {
+            var lines = (0..<recordCount).map(record)
+            if !clean {
+                lines[2] = ""
+                lines[4] = "{bad}"
+            }
+            return lines.joined(separator: "\n") + "\n"
+        }
+
+        func write(_ data: Data, name: String) throws -> Document {
+            let url = folder.appending(path: name)
+            try data.write(to: url)
+            let document = try Document(contentsOf: url, ofType: "public.data")
+            testController.addDocument(document)
+            documents.append(document)
+            return document
+        }
+
+        func open(_ data: Data, name: String = "big.jsonl") throws -> (Document, DocumentWindowController) {
+            let document = try write(data, name: name)
+            document.makeWindowControllers()
+            let window = try #require(document.windowControllers.first as? DocumentWindowController)
+            return (document, window)
+        }
+
+        func open(_ text: String = LargeJSONLTests.contents(), name: String = "big.jsonl") throws -> (Document, DocumentWindowController) {
+            try open(Data(text.utf8), name: name)
+        }
+
+        func waitUntil(_ condition: () -> Bool) async -> Bool {
+            for _ in 0..<1000 {
+                if condition() { return true }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            return false
+        }
+
+        @Test func largeJSONLOpensAsAList() async throws {
+            let (_, window) = try open()
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { list.lines.isComplete })
+            #expect(list.lines.count == Self.recordCount)
+            #expect(window.status.typeID == "jsonl")
+            #expect(!window.status.isLarge)
+            #expect(window.bundle == nil)   // no Format or commands in this stage
+            #expect(window.typeBundle?.info.id == "jsonl")
+        }
+
+        @Test func problemsAreFoundAndCounted() async throws {
+            let (_, window) = try open()
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { !window.status.isChecking })
+            #expect(window.status.totalProblems == 2)
+            #expect(list.problems[2]?.severity == .warning)
+            #expect(list.problems[4]?.severity == .error)
+            #expect(window.status.validity?.hasPrefix("2 problems. Line 5:") == true)
+        }
+
+        @Test func validIsShownOnlyOnceCheckingEnds() async throws {
+            let (_, window) = try open(Self.contents(clean: true))
+            #expect(window.status.isChecking)
+            #expect(window.status.validity == "Checking…")
+            var seen: [String?] = []
+            #expect(await waitUntil {
+                if window.status.isChecking { seen.append(window.status.validity) }
+                return !window.status.isChecking
+            })
+            #expect(!seen.contains("Valid"))
+            #expect(window.status.validity == "Valid")
+        }
+
+        @Test func problemsFoundSoFarSayCheckingGoesOn() {
+            let status = WindowStatus()
+            status.isChecking = true
+            #expect(status.validity == "Checking…")
+            status.diagnostics = []
+            #expect(status.validity == "Checking…")
+            let problem = Diagnostic(range: NSRange(location: 0, length: 1), message: "Line 5: Bad.")
+            status.diagnostics = [problem]
+            #expect(status.validity == "1 problem so far. Line 5: Bad.")
+            status.totalProblems = 2
+            #expect(status.validity == "2 problems so far. Line 5: Bad.")
+            status.isChecking = false
+            #expect(status.validity == "2 problems. Line 5: Bad.")
+            status.diagnostics = []
+            status.totalProblems = 0
+            #expect(status.validity == "Valid")
+        }
+
+        @Test func replacingTheListEndsChecking() throws {
+            let (document, window) = try open()
+            #expect(window.status.isChecking)
+            document.chooseType(Document.plainTextID)
+            #expect(!window.status.isChecking)
+            #expect(window.status.validity == nil)
+        }
+
+        @Test func theFirstProblemCanBeShown() async throws {
+            let (_, window) = try open()
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { window.status.totalProblems == 2 })
+            window.showFirstProblemForTesting()
+            #expect(list.selectedLine == 4)
+            #expect(window.status.line == 5)
+            #expect(window.window?.firstResponder === list.tableView)
+        }
+
+        @Test func theTypeCanChangeBothWays() async throws {
+            let (document, window) = try open()
+            document.chooseType(Document.plainTextID)
+            #expect(window.surface is LargeTextView)
+            #expect(window.status.totalProblems == nil)
+            #expect(window.status.isLarge)
+            #expect(window.status.typeID == Document.plainTextID)
+            document.chooseType("jsonl")
+            #expect(window.surface is RecordListView)
+            #expect(!window.status.isLarge)
+            #expect(window.status.typeID == "jsonl")
+        }
+
+        @Test func otherLargeFilesKeepTheSimplifiedView() throws {
+            #expect(try open(Self.contents(clean: true), name: "big.txt").1.surface is LargeTextView)
+            var utf16 = Data([0xFF, 0xFE])
+            utf16.append(Self.contents(clean: true).data(using: .utf16LittleEndian)!)
+            #expect(try open(utf16, name: "wide.jsonl").1.surface is LargeTextView)
+        }
+
+        @Test func crlfFilesUseTheList() async throws {
+            let (_, window) = try open(Self.contents(clean: true).replacingOccurrences(of: "\n", with: "\r\n"))
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { list.lines.isComplete })
+            #expect(list.lines.text(ofLine: 0) == Self.record(0))
+        }
+
+        @Test func utf8WithAByteOrderMarkUsesTheList() async throws {
+            let (_, window) = try open(Data([0xEF, 0xBB, 0xBF]) + Data(Self.contents(clean: true).utf8))
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { list.lines.isComplete })
+            #expect(list.lines.count == Self.recordCount)
+            #expect(list.lines.text(ofLine: 0) == Self.record(0))
+        }
+
+        @Test func smallJSONLKeepsTheEditor() throws {
+            #expect(try open("{\"a\":1}\n", name: "small.jsonl").1.surface is EditorView)
+        }
+
+        @Test func reloadingKeepsTheList() async throws {
+            let (document, window) = try open()
+            try await Task.sleep(for: .milliseconds(50))
+            try Data(Self.contents(clean: true).utf8).write(to: try #require(document.fileURL))
+            document.checkDisk()
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { list.lines.isComplete })
+            #expect(list.lines.text(ofLine: 4) == Self.record(4))
+            #expect(window.window?.firstResponder === list.tableView)
+            #expect(await waitUntil { window.status.totalProblems == 0 })
+        }
+
+        // MARK: Go to Line
+
+        @Test func goToLineSelectsTheRow() async throws {
+            let (_, window) = try open()
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { list.lines.isComplete })
+            window.go(toLine: 500)
+            #expect(list.selectedLine == 499)
+            #expect(window.status.line == 500)
+            #expect(window.window?.firstResponder === list.tableView)
+        }
+
+        @Test func goToLineWaitsForTheScanToReachTheLine() async throws {
+            let (_, window) = try open()
+            let list = try #require(window.surface as? RecordListView)
+            #expect(!list.lines.isComplete)
+            window.go(toLine: Self.recordCount)
+            #expect(await waitUntil { list.selectedLine != nil })
+            #expect(list.selectedLine == Self.recordCount - 1)
+            #expect(window.status.line == Self.recordCount)
+        }
+
+        @Test func goToLineSaysItIsGoingWhileTheLineWaitsForTheScan() async throws {
+            let (_, window) = try open()
+            let list = try #require(window.surface as? RecordListView)
+            #expect(!list.lines.isComplete)
+            window.go(toLine: Self.recordCount)
+            #expect(window.status.goingToLine == Self.recordCount)
+            #expect(await waitUntil { list.selectedLine != nil })
+            #expect(window.status.goingToLine == nil)
+            #expect(window.status.line == Self.recordCount)
+        }
+
+        @Test func choosingARowStopsGoingToALine() async throws {
+            let (_, window) = try open()
+            let list = try #require(window.surface as? RecordListView)
+            window.go(toLine: Self.recordCount)
+            #expect(window.status.goingToLine == Self.recordCount)
+            list.tableViewSelectionDidChange(Notification(name: NSTableView.selectionDidChangeNotification, object: list.tableView))
+            #expect(window.status.goingToLine == nil)
+        }
+
+        @Test func replacingTheListStopsGoingToALine() throws {
+            let (document, window) = try open()
+            window.go(toLine: Self.recordCount)
+            #expect(window.status.goingToLine == Self.recordCount)
+            document.chooseType(Document.plainTextID)
+            #expect(window.status.goingToLine == nil)
+        }
+
+        @Test func goToLineReadsWholeNumbersWithGroupingOnly() {
+            let english = Locale(identifier: "en_US")
+            for (text, number) in [("42", 42), (" 7 ", 7), ("1,000", 1000), ("1 000", 1000), ("1\u{202F}000", 1000),
+                                   ("12,345,678", 12_345_678)] {
+                #expect(GoToLineSheet.lineNumber(from: text, locale: english) == number, "\(text)")
+            }
+            for text in ["", " ", "abc", "0", "-3", "+3", "1.5", "12a", "١٢", "99999999999999999999999"] {
+                #expect(GoToLineSheet.lineNumber(from: text, locale: english) == nil, "\(text)")
+            }
+            #expect(GoToLineSheet.lineNumber(from: "1.000", locale: Locale(identifier: "de_DE")) == 1000)
+        }
+
+        @Test func goToLineKeepsTheSheetOpenForANumberItCannotRead() async throws {
+            let (document, window) = try open("{\"a\":1}\n[2]\n[3]\n", name: "small.jsonl")
+            window.showWindow(nil)
+            defer { document.close() }
+            let parent = try #require(window.window)
+            var went: [Int] = []
+            let sheet = GoToLineSheet()
+            sheet.begin(for: parent) { went.append($0) }
+            #expect(parent.attachedSheet === sheet.alert.window)
+            #expect(!window.isAvailable(#selector(DocumentWindowController.goToLine(_:))))
+            for text in ["abc", "0", ""] {
+                sheet.field.stringValue = text
+                sheet.go(nil)
+                #expect(parent.attachedSheet === sheet.alert.window, "\(text)")
+            }
+            #expect(went.isEmpty)
+            sheet.field.stringValue = "2"
+            sheet.go(nil)
+            #expect(await waitUntil { parent.attachedSheet == nil && went == [2] })
+            #expect(window.isAvailable(#selector(DocumentWindowController.goToLine(_:))))
+        }
+
+        @Test func goToLineIsOffInTheSimplifiedView() throws {
+            let action = #selector(DocumentWindowController.goToLine(_:))
+            #expect(try !open(Self.contents(clean: true), name: "big.txt").1.isAvailable(action))
+            #expect(try open().1.isAvailable(action))
+            #expect(try open("{\"a\":1}\n", name: "small.jsonl").1.isAvailable(action))
+        }
+
+        @Test func goToLineIsCommandLInTheEditMenu() throws {
+            let menu = MainMenu(controller: testController).menu
+            let edit = try #require(menu.items.first { $0.title == "Edit" }?.submenu)
+            let item = try #require(edit.items.first { $0.action == #selector(DocumentWindowController.goToLine(_:)) })
+            #expect(item.title == "Go to Line…")
+            #expect(item.keyEquivalent == "l")
+            #expect(item.keyEquivalentModifierMask == .command)
+            func all(_ menu: NSMenu) -> [NSMenuItem] { menu.items.flatMap { [$0] + ($0.submenu.map(all) ?? []) } }
+            let clashes = all(menu).filter { $0.keyEquivalent == "l" && $0.keyEquivalentModifierMask == .command }
+            #expect(clashes.count == 1)
+        }
+
+        // MARK: The window's other features
+
+        @Test func languageFeaturesAreOffForTheList() throws {
+            let (_, window) = try open()
+            #expect(window.surface is RecordListView)
+            for action in [#selector(DocumentWindowController.formatDocument(_:)),
+                           #selector(DocumentWindowController.collapseAll(_:)),
+                           #selector(DocumentWindowController.expandAll(_:)),
+                           #selector(DocumentWindowController.expandRecord(_:)),
+                           #selector(DocumentWindowController.collapseRecord(_:))] {
+                #expect(!window.isAvailable(action), "\(action)")
+            }
+            let menu = MainMenu(controller: testController)
+            menu.updateLanguageMenu(for: window)
+            #expect(menu.languageMenu.title == "JSONL")
+            #expect(menu.languageMenu.items.map(\.title) == ["Format"])
+        }
+
+        @Test func languageFeaturesDoNothingIfInvokedAnyway() async throws {
+            let (document, window) = try open()
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { list.lines.isComplete })
+            let text = list.textView.string
+            await window.format()
+            window.collapseAll(nil)
+            window.expandAll(nil)
+            window.expandRecord(nil)
+            window.collapseRecord(nil)
+            let sortKeys = try #require(document.bundle?.commands.first { $0.id == "jsonl.sortKeys" })
+            await window.run(sortKeys)
+            #expect(window.surface === list)
+            #expect(list.textView.string == text)
+            #expect(!document.hasUnautosavedChanges)
+        }
+
+        @Test func theListTakesTheFocus() async throws {
+            let (document, window) = try open()
+            let list = try #require(window.surface as? RecordListView)
+            #expect(window.window?.initialFirstResponder === list.tableView)
+            #expect(window.window?.firstResponder === list.tableView)
+            document.chooseType(Document.plainTextID)
+            document.chooseType("jsonl")
+            let again = try #require(window.surface as? RecordListView)
+            #expect(window.window?.firstResponder === again.tableView)
+        }
+
+        @Test func replacingTheListStopsItsWork() async throws {
+            let (document, window) = try open()
+            let list = try #require(window.surface as? RecordListView)
+            // Before the scan has found anything, so a scan left running would finish the old list.
+            document.chooseType(Document.plainTextID)
+            try await Task.sleep(for: .milliseconds(500))
+            #expect(!list.lines.isComplete)
+            #expect(window.status.diagnostics == nil)
+        }
+
+        @Test func checkingStopsWhenTheListIsReplaced() async throws {
+            let (document, window) = try open()
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { list.lines.isComplete })
+            let checking = try #require(window.checkingForTesting)
+            document.chooseType(Document.plainTextID)
+            #expect(checking.isCancelled)
+            try await Task.sleep(for: .milliseconds(500))
+            #expect(window.status.diagnostics == nil)
+            #expect(window.status.totalProblems == nil)
+        }
+
+        @Test func closingTheDocumentStopsScanning() async throws {
+            let (document, window) = try open()
+            let list = try #require(window.surface as? RecordListView)
+            // Before the scan has found anything, so a scan left running would finish.
+            document.close()
+            try await Task.sleep(for: .milliseconds(500))
+            #expect(!list.lines.isComplete)
+        }
+
+        @Test func closingTheDocumentStopsChecking() async throws {
+            let (document, window) = try open()
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { list.lines.isComplete })
+            let checking = try #require(window.checkingForTesting)
+            document.close()
+            #expect(checking.isCancelled)
+        }
+
+        @Test func settingsGiveTheListOnlyTheFont() async throws {
+            let name = "plainview-tests-\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: name))
+            defer { defaults.removePersistentDomain(forName: name) }
+            let settings = AppSettings(defaults: defaults)
+            let document = try write(Data(Self.contents().utf8), name: "settings.jsonl")
+            let window = DocumentWindowController(document: document, settings: settings)
+            defer { window.close() }
+            let list = try #require(window.surface as? RecordListView)
+            settings.wrapsLines = false
+            settings.fontSize = 20
+            #expect(await waitUntil { list.font.pointSize == 20 })
+            #expect(window.surface === list)
+            #expect(!list.scrollView.hasHorizontalScroller)
+            #expect(list.textView.font?.pointSize != 20)
+        }
+
+        @Test func choosingJSONLWithUnsavedEditsSavesThemFirst() async throws {
+            let (document, window) = try open(Self.contents(clean: true), name: "edited.txt")
+            window.surface.textView.insertText("[0]\n", replacementRange: NSRange(location: 0, length: 0))
+            #expect(document.hasUnautosavedChanges)
+            document.chooseType("jsonl")
+            // The list reads the file, which doesn't have the edit yet.
+            #expect(window.surface is LargeTextView)
+            #expect(await waitUntil { window.surface is RecordListView })
+            let list = try #require(window.surface as? RecordListView)
+            #expect(!document.hasUnautosavedChanges)
+            #expect(await waitUntil { list.lines.isComplete })
+            #expect(list.lines.text(ofLine: 0) == "[0]")
+            #expect(list.lines.text(ofLine: 1) == Self.record(0))
+            #expect(window.status.typeID == "jsonl")
+        }
+
+        @Test func aSaveForTheListThatEndsAfterClosingChangesNothing() async throws {
+            let (document, window) = try open(Self.contents(clean: true), name: "closing.txt")
+            window.surface.textView.insertText("[0]\n", replacementRange: NSRange(location: 0, length: 0))
+            document.chooseType("jsonl")
+            let simplified = try #require(window.surface as? LargeTextView)
+            document.close()
+            // The save goes on after closing.
+            #expect(await waitUntil { !document.hasUnautosavedChanges })
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(window.surface === simplified)
+        }
+
+        /// Opens a large text file with an edit, and chooses JSONL while its folder can't be written, so the save fails.
+        func failSavingForTheList() async throws -> (Document, DocumentWindowController) {
+            let (document, window) = try open(Self.contents(clean: true), name: "readonly.txt")
+            window.surface.textView.insertText("[0]\n", replacementRange: NSRange(location: 0, length: 0))
+            try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+            document.chooseType("jsonl")
+            #expect(await waitUntil { if case .saveFailed = document.problem { true } else { false } })
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+            // Waiting for the file to hold the text, the type menu shows the type chosen.
+            #expect(window.surface is LargeTextView)
+            #expect(window.status.typeID == "jsonl")
+            #expect(window.status.canChooseType)
+            return (document, window)
+        }
+
+        @Test func tryingAgainAfterTheSaveForTheListFailedShowsTheList() async throws {
+            let (document, window) = try await failSavingForTheList()
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+            document.retrySave()
+            #expect(await waitUntil { window.surface is RecordListView })
+            #expect(window.status.typeID == "jsonl")
+            #expect(document.problem == nil)
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { list.lines.isComplete })
+            #expect(list.lines.text(ofLine: 0) == "[0]")
+        }
+
+        @Test func aLaterAutosaveAfterTheSaveForTheListFailedShowsTheList() async throws {
+            let (document, window) = try await failSavingForTheList()
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+            window.surface.textView.insertText("[1]\n", replacementRange: NSRange(location: 0, length: 0))
+            #expect(window.surface is LargeTextView)
+            #expect(window.status.typeID == "jsonl")
+            #expect(await waitUntil { window.surface is RecordListView })
+            #expect(window.status.typeID == "jsonl")
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { list.lines.isComplete })
+            #expect(list.lines.text(ofLine: 0) == "[1]")
+            #expect(list.lines.text(ofLine: 1) == "[0]")
+        }
+
+        /// Opens a large text file with an edit, changes the file on disk, and chooses JSONL, which then waits.
+        func chooseJSONLOverAChangeOnDisk(settings: AppSettings? = nil) async throws -> (Document, DocumentWindowController) {
+            let document = try write(Data(Self.contents(clean: true).utf8), name: "changed.txt")
+            let window = if let settings { DocumentWindowController(document: document, settings: settings) } else {
+                DocumentWindowController(document: document)
+            }
+            document.addWindowController(window)
+            window.surface.textView.insertText("[0]\n", replacementRange: NSRange(location: 0, length: 0))
+            try await Task.sleep(for: .milliseconds(50))
+            try Data(Self.contents().utf8).write(to: try #require(document.fileURL))
+            document.checkDisk()
+            #expect(document.problem == .changedOnDisk)
+            document.chooseType("jsonl")
+            #expect(window.surface is LargeTextView)
+            #expect(window.status.typeID == "jsonl")
+            return (document, window)
+        }
+
+        @Test func usingTheirVersionAfterChoosingJSONLShowsTheList() async throws {
+            let (document, window) = try await chooseJSONLOverAChangeOnDisk()
+            document.useDiskVersion()
+            #expect(document.problem == nil)
+            let list = try #require(window.surface as? RecordListView)
+            #expect(window.status.typeID == "jsonl")
+            #expect(await waitUntil { list.lines.isComplete })
+            #expect(list.lines.text(ofLine: 0) == Self.record(0))
+            #expect(list.lines.text(ofLine: 4) == "{bad}")
+        }
+
+        @Test func keepingMineAfterChoosingJSONLShowsTheListOnceSaved() async throws {
+            let (document, window) = try await chooseJSONLOverAChangeOnDisk()
+            document.keepMine()
+            #expect(await waitUntil { window.surface is RecordListView })
+            #expect(window.status.typeID == "jsonl")
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { list.lines.isComplete })
+            #expect(list.lines.text(ofLine: 0) == "[0]")
+        }
+
+        @Test func aSettingsChangeWhileWaitingForTheListChangesOnlyTheSettings() async throws {
+            let name = "plainview-tests-\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: name))
+            defer { defaults.removePersistentDomain(forName: name) }
+            let settings = AppSettings(defaults: defaults)
+            let (document, window) = try await chooseJSONLOverAChangeOnDisk(settings: settings)
+            let simplified = try #require(window.surface as? LargeTextView)
+            settings.fontSize = 20
+            #expect(await waitUntil { simplified.textView.font?.pointSize == 20 })
+            try await Task.sleep(for: .milliseconds(200))
+            #expect(window.surface === simplified)
+            #expect(window.status.typeID == "jsonl")
+            #expect(document.problem == .changedOnDisk)
+            #expect(simplified.textView.string.hasPrefix("[0]\n"))
+        }
+
+        @Test func choosingJSONLOverAChangeOnDiskKeepsTheSimplifiedView() async throws {
+            let (document, window) = try open(Self.contents(clean: true), name: "changed.txt")
+            window.surface.textView.insertText("[0]\n", replacementRange: NSRange(location: 0, length: 0))
+            try await Task.sleep(for: .milliseconds(50))
+            try Data(Self.contents().utf8).write(to: try #require(document.fileURL))
+            document.checkDisk()
+            #expect(document.problem == .changedOnDisk)
+            document.chooseType("jsonl")
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(window.surface is LargeTextView)
+            #expect(window.surface.textView.string.hasPrefix("[0]\n"))
+        }
+
+        @Test func switchingSurfacesClearsUndo() throws {
+            let (document, window) = try open(Self.contents(clean: true), name: "undo.txt")
+            let undo = try #require(document.undoManager)
+            undo.beginUndoGrouping()
+            undo.registerUndo(withTarget: window) { _ in }
+            undo.endUndoGrouping()
+            #expect(undo.canUndo)
+            document.chooseType("jsonl")
+            #expect(window.surface is RecordListView)
+            #expect(!undo.canUndo)
+        }
+
+        @Test func aFileThatCannotBeMappedIsNotTriedAgain() throws {
+            let (document, window) = try open(Self.contents(clean: true), name: "locked.txt")
+            let url = try #require(document.fileURL)
+            try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: url.path)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path) }
+            document.chooseType("jsonl")
+            let simplified = try #require(window.surface as? LargeTextView)
+            document.chooseType("jsonl")
+            #expect(window.surface === simplified)
+        }
+
+        @Test func turningJSONLBackOnInSettingsShowsTheList() async throws {
+            AppSettings.shared.disabledBundles = ["jsonl"]
+            defer { AppSettings.shared.disabledBundles = [] }
+            let (_, window) = try open()
+            #expect(window.surface is LargeTextView)
+            AppSettings.shared.disabledBundles = []
+            #expect(await waitUntil { window.surface is RecordListView })
+            #expect(window.status.typeID == "jsonl")
+            AppSettings.shared.disabledBundles = ["jsonl"]
+            #expect(await waitUntil { window.surface is LargeTextView })
+        }
+
+        @Test func largeFilesOfferOnlyTypesThatMakeAList() throws {
+            let all = BundleRegistry.builtIn.bundles.map(\.info.id)
+            #expect(all.count > 1)
+            #expect(try open("{\"a\":1}\n", name: "small.jsonl").1.status.typeChoices.map(\.id) == all)
+            #expect(try open().1.status.typeChoices.map(\.id) == ["jsonl"])
+            #expect(try open(Self.contents(clean: true), name: "big.txt").1.status.typeChoices.map(\.id) == ["jsonl"])
+        }
+
+        @Test func choosingJSONLTurnsALargeTextFileIntoAList() async throws {
+            let (document, window) = try open(Self.contents(clean: true), name: "big.txt")
+            #expect(window.surface is LargeTextView)
+            #expect(window.status.canChooseType)
+            document.chooseType("jsonl")
+            #expect(window.surface is RecordListView)
+            #expect(window.status.typeID == "jsonl")
+            var utf16 = Data([0xFF, 0xFE])
+            utf16.append(Self.contents(clean: true).data(using: .utf16LittleEndian)!)
+            #expect(try !open(utf16, name: "wide.txt").1.status.canChooseType)
+        }
+    }
+}
