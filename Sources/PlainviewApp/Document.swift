@@ -363,7 +363,9 @@ public final class Document: NSDocument {
             return saves[index].snapshot
         }
         try LineSaveWriting.$snapshot.withValue(snapshot) {
-            try super.writeSafely(to: url, ofType: typeName, for: saveOperation)
+            try LineSaveWriting.$isCopy.withValue(saveOperation == .saveToOperation) {
+                try super.writeSafely(to: url, ofType: typeName, for: saveOperation)
+            }
         }
     }
 
@@ -409,9 +411,12 @@ public final class Document: NSDocument {
             _ = try LineFileWriter.write(lines, edits: savedEdits(for: lines).edits, to: temporary)
             return try Data(contentsOf: temporary, options: .alwaysMapped)
         }
-        counts.withLock { $0.written = $0.edits }
         let text = text
-        writtenText = text
+        // A copy (Save To) doesn't save the document: what it writes isn't what the document's file holds.
+        if !LineSaveWriting.isCopy {
+            counts.withLock { $0.written = $0.edits }
+            writtenText = text
+        }
         return try TextFile.encode(text, as: format)
     }
 
@@ -479,10 +484,10 @@ public final class Document: NSDocument {
             }
             if let error {
                 if let problem = Self.problem(afterSaving: error) { self.problem = problem }
-            } else if snapshot != nil, operation == .saveToOperation {
-                // A copy: the document still holds its changes, and its file is as it was. Changes undone while it
-                // was written may leave nothing to save.
-                self.linesMayMatchDisk()
+            } else if operation == .saveToOperation {
+                // A copy: the document still holds its changes, and its file is as it was. In line mode, changes
+                // undone while it was written may leave nothing to save.
+                if snapshot != nil { self.linesMayMatchDisk() }
             } else {
                 if let snapshot, self.lines?.file.id != snapshot.lines.file.id {
                     // Another save replaced the mapped file after this one started, such as an autosave under way when
@@ -607,8 +612,10 @@ public final class Document: NSDocument {
     }
 }
 
-/// The snapshot of the save in line mode being written on this thread, from `writeSafely(to:ofType:for:)` to
-/// `write(to:ofType:)`, which AppKit calls from it.
+/// What the save being written on this thread is, from `writeSafely(to:ofType:for:)` to `write(to:ofType:)` and
+/// `data(ofType:)`, which AppKit calls from it.
 private enum LineSaveWriting {
     @TaskLocal static var snapshot: Document.LineSnapshot?
+    /// Whether the write on this thread is a copy (Save To), which leaves the document's own state as it is.
+    @TaskLocal static var isCopy = false
 }
