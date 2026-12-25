@@ -827,7 +827,7 @@ In `Sources/PlainviewKit/LineFileWriter.swift`, keep `bufferSize`, `Output`, the
             case .text(let text, let origin):
                 try endOpenLine()
                 try put(Data(text.utf8))
-                let own = origin.map { lines.ending(ofLine: $0) } ?? Data()
+                let own = origin.map { let (list, at) = $0.place(in: lines); return list.ending(ofLine: at) } ?? Data()
                 if own.isEmpty {
                     isOpen = true
                     endingAtEnd = origin == nil ? ending : nil
@@ -2143,3 +2143,4 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 - `linesSaved` passes `snapshot.lineEdits`, not `snapshot.edits`, to `left(afterWriting:over:to:)`, and `left` skips a line whose text is unchanged since the snapshot. Otherwise an expanded record's line comes back as a change after every save.
 - `LineEdits.replace`/`set` need an existing line. Task 2 limits `randomFilesMatchASimpleWriter` to existing lines.
 - Task 4: `savedEdits` must count document lines (`lineEdits.count(in: lines)`), not file lines, and `recheck(lines:)` after a fallback save must use moved line numbers. Task 6 tests saving a record added at the end of the file while it's expanded.
+- Task 1's code review: origins became `LineOrigin?` (`.base(Int)` or `.list(LineList, Int)`) so undo values keep where a changed line came from; `replace` takes `original: String?`; `isAligned` guards the old writer and search until Task 2 replaces them; `left` checks that no line moved during the save. Task 2's writer reads a text segment's own ending through `origin.place(in:)`.
