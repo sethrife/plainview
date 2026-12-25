@@ -52,18 +52,26 @@ extension RecordListView {
             text = ExpandedRecords.joined(record.text)
         }
         dropRecord(ofLine: line)
-        if text != record.original { onLineChange?(line, text) }
+        // Against the line as it is now rather than the record's original, so no change is ever skipped, should the
+        // line have changed while the record was expanded.
+        if text != edits.text(ofLine: line, in: lines) { onLineChange?(line, text) }
         onRecordsChange?()
         return true
     }
 
     /// Expands a line with exactly this text and state, without the expander, as undoing a collapse does.
-    /// False when the line is already expanded, gone, or ten are.
+    /// False when it can't (`canRestore(line:)`).
     @discardableResult
     public func restore(line: Int, original: String, text: String, isChanged: Bool) -> Bool {
-        guard !isClosed, line >= 0, line < lines.count, records[line] == nil, !rows.isFull else { return false }
+        guard canRestore(line: line) else { return false }
         add(line: line, original: original, text: text, isChanged: isChanged)
         return true
+    }
+
+    /// Whether `restore(line:original:text:isChanged:)` would expand the line: it isn't expanded already or gone,
+    /// and fewer than ten are.
+    public func canRestore(line: Int) -> Bool {
+        !isClosed && line >= 0 && line < lines.count && records[line] == nil && !rows.isFull
     }
 
     public func expandedRecord(ofLine line: Int) -> ExpandedRecordView? { records[line] }

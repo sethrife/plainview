@@ -1057,6 +1057,55 @@ extension AppTests {
             #expect(document.lineEdits.isEmpty)
         }
 
+        @Test func undoingACollapseWithTenRecordsOpenLeavesTheLineAsItIs() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            for line in 0..<10 {
+                window.expandRecord(line: line)
+                endEvent()
+            }
+            list.expandedRecord(ofLine: 0)!.text = "{\"id\":100}"
+            window.collapseRecord(line: 0)
+            endEvent()
+            #expect(document.lineEdits.replaced[0] == "{\"id\":100}")
+            window.expandRecord(line: 10)
+            endEvent()
+            list.expandedRecord(ofLine: 10)!.text = "{"
+            document.undoManager?.undo()   // Expand Record of line 10: invalid, so it stays
+            endEvent()
+            #expect(list.expandedRecord(ofLine: 10) != nil)
+            document.undoManager?.undo()   // Collapse Record of line 0: ten are open, so it can't come back
+            endEvent()
+            // The line keeps the record's change, rather than losing it with the record left collapsed.
+            #expect(document.lineEdits.replaced[0] == "{\"id\":100}")
+            #expect(list.expandedRecord(ofLine: 0) == nil)
+            #expect(document.problem == .notice(RecordListView.limitNotice))
+            #expect(document.hasUnautosavedChanges)
+        }
+
+        @Test func undoingACollapseOfALineExpandedAgainLeavesTheLineAsItIs() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.expandRecord(line: 2)
+            endEvent()
+            list.expandedRecord(ofLine: 2)!.text = "{\"id\":2}"
+            window.collapseRecord(line: 2)
+            endEvent()
+            window.expandRecord(line: 2)
+            endEvent()
+            list.expandedRecord(ofLine: 2)!.text = "{"
+            document.undoManager?.undo()   // Expand Record: invalid, so it stays
+            endEvent()
+            document.undoManager?.undo()   // Collapse Record: the line is expanded already
+            endEvent()
+            #expect(document.lineEdits.replaced[2] == "{\"id\":2}")
+            #expect(list.expandedRecord(ofLine: 2)?.original == "{\"id\":2}")
+            list.expandedRecord(ofLine: 2)!.text = "{\"id\":2}"
+            window.collapseRecord(line: 2)
+            endEvent()
+            #expect(document.lineEdits.replaced[2] == "{\"id\":2}")
+        }
+
         @Test func recordsCollapseAndComeBackBeforeTheScanEnds() async throws {
             let (document, window) = try open(String(repeating: Self.contents(clean: true), count: 20))   // about 100 MB
             let list = try #require(window.surface as? RecordListView)

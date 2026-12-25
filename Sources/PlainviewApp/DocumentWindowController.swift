@@ -787,12 +787,22 @@ public final class DocumentWindowController: NSWindowController {
 
     /// Undoes collapsing records: each line gets its text from before again, set against the file mapped now, which a
     /// save may have replaced since, and each record comes back as it was. Its undo collapses them again.
+    ///
+    /// A record that can't come back, as its line is expanded again or ten records are, leaves its line as it is too:
+    /// the line holds what the collapse made of the record, which would otherwise be lost. The limit's notice says
+    /// why, or a beep.
     private func restoreRecords(_ collapsed: [CollapsedRecord], actionName: String) {
         guard let list = surface as? RecordListView else { return }
         var restored: [Int] = []
         var changed = false
+        var refused: (atLimit: Bool, any: Bool) = (false, false)
         for record in collapsed {
             guard let text = lineText(record.line, in: list) else { continue }
+            guard list.canRestore(line: record.line) else {
+                refused.any = true
+                refused.atLimit = refused.atLimit || list.expandedRecord(ofLine: record.line) == nil
+                continue
+            }
             if text != record.lineText {
                 source.replaceLine(record.line, with: record.lineText)
                 changed = true
@@ -803,6 +813,7 @@ public final class DocumentWindowController: NSWindowController {
                 changed = changed || record.isChanged
             }
         }
+        if refused.atLimit { show(notice: RecordListView.limitNotice) } else if refused.any { NSSound.beep() }
         list.edits = source.lineEdits
         recheck(lines: collapsed.map(\.line))
         if !restored.isEmpty {

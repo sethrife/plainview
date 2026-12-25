@@ -445,6 +445,31 @@ import PlainviewKit
         #expect(try isAligned(record, list))
     }
 
+    @Test func restoringNeedsTheLineCollapsedAndFewerThanTenOpen() async throws {
+        let list = try await makeList((0..<12).map { "[\($0)]" }.joined(separator: "\n") + "\n")
+        #expect(list.canRestore(line: 0))
+        list.expand(line: 0)
+        #expect(!list.canRestore(line: 0))
+        #expect(!list.canRestore(line: 12))
+        for line in 1..<10 { list.expand(line: line) }
+        #expect(!list.canRestore(line: 10))
+        #expect(!list.restore(line: 10, original: "[10]", text: "[10]", isChanged: false))
+    }
+
+    @Test func collapsingComparesWithTheLineAsItIsNow() async throws {
+        let list = try await makeList()
+        var changed: [(Int, String)] = []
+        list.onLineChange = { changed.append(($0, $1)) }
+        list.expand(line: 1)
+        // The line changed while its record was expanded: collapsing the unchanged record puts back its original.
+        var edits = LineEdits()
+        edits.replace(line: 1, with: "[9]", original: "[2]")
+        list.edits = edits
+        #expect(list.collapse(line: 1))
+        #expect(changed.map(\.0) == [1])
+        #expect(changed.first?.1 == "[2]")
+    }
+
     @Test func recordsReportTheirChanges() async throws {
         let list = try await makeList()
         var reports = 0
