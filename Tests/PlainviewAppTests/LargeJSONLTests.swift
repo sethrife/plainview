@@ -189,6 +189,90 @@ extension AppTests {
             #expect(await waitUntil { window.status.totalProblems == 0 })
         }
 
+        // MARK: The document's lines
+
+        @Test func theListHoldsNoCopyOfTheText() throws {
+            let (document, window) = try open()
+            #expect(document.isLineMode)
+            #expect(document.text.isEmpty)
+            #expect(window.surface.textView.string.isEmpty)
+        }
+
+        @Test func theListShowsTheDocumentsLines() throws {
+            let (document, window) = try open()
+            let list = try #require(window.surface as? RecordListView)
+            #expect(list.lines.file.id == document.lines?.file.id)
+        }
+
+        @Test func theScannedListGoesBackToTheDocument() async throws {
+            let (document, window) = try open()
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { list.lines.isComplete })
+            #expect(document.lines?.isComplete == true)
+        }
+
+        @Test func choosingPlainTextDecodesTheFile() throws {
+            let (document, window) = try open()
+            document.chooseType(Document.plainTextID)
+            #expect(!document.isLineMode)
+            #expect(window.surface is LargeTextView)
+            #expect(window.surface.textView.string == Self.contents())
+        }
+
+        @Test func choosingPlainTextWithChangesSavesThemFirst() async throws {
+            let (document, window) = try open()
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { list.lines.isComplete })
+            document.replaceLine(0, with: "{}")
+            document.chooseType(Document.plainTextID)
+            #expect(window.surface === list)
+            #expect(await waitUntil { window.surface is LargeTextView })
+            #expect(!document.isLineMode)
+            #expect(!document.hasUnautosavedChanges)
+            #expect(window.surface.textView.string.hasPrefix("{}\n" + Self.record(1) + "\n"))
+            #expect(window.status.typeID == Document.plainTextID)
+        }
+
+        @Test func aFileThatCannotBeDecodedStaysAListAndSaysSoOnce() async throws {
+            // A NUL byte past the sample `LineFile.listFormat` reads: a list, but not text Plainview can decode.
+            let (document, window) = try open(Self.contents(clean: true) + "[\"\u{0}\"]\n")
+            let list = try #require(window.surface as? RecordListView)
+            #expect(document.isLineMode)
+            var notices = 0
+            let shown = document.onStateChange
+            document.onStateChange = {
+                if case .notice = document.problem { notices += 1 }
+                shown?()
+            }
+            document.chooseType(Document.plainTextID)
+            #expect(window.surface === list)
+            #expect(document.isLineMode)
+            #expect(notices == 1)
+            document.dismissNotice()
+            // Nothing tries again until the file changes, such as when the settings change.
+            document.chooseType(Document.plainTextID)
+            AppSettings.shared.fontSize += 1
+            defer { AppSettings.shared.fontSize -= 1 }
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(notices == 1)
+            #expect(window.surface === list)
+        }
+
+        @Test func aSaveGivesTheListTheNewFile() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { list.lines.isComplete })
+            list.select(line: 7)
+            document.replaceLine(7, with: "{\"id\":7}")
+            list.edits = document.lineEdits
+            await withCheckedContinuation { done in document.saveNow { done.resume() } }
+            #expect(window.surface === list)
+            #expect(list.lines.file.id == document.lines?.file.id)
+            #expect(list.edits.isEmpty)
+            #expect(list.lines.text(ofLine: 7) == "{\"id\":7}")
+            #expect(list.selectedLine == 7)
+        }
+
         // MARK: Go to Line
 
         @Test func goToLineSelectsTheRow() async throws {

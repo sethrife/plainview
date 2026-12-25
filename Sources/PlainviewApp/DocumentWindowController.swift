@@ -32,6 +32,11 @@ public final class DocumentWindowController: NSWindowController {
     private var unmappableFile: FileVersion?
     /// Whether unsaved edits are being saved so the record list can show.
     private var isSavingForList = false
+    /// Whether unsaved changes in line mode are being saved so the record list can give way to the simplified view.
+    private var isSavingToLeaveList = false
+    /// The mapped file, by id, that couldn't be decoded to leave the record list, so leaving isn't tried again
+    /// until the file changes (a save or a reload maps another).
+    private var undecodableFile: UUID?
     /// Whether the window has closed. A save that ends afterwards, or a change of type, then changes nothing.
     private var isClosed = false
 
@@ -46,8 +51,13 @@ public final class DocumentWindowController: NSWindowController {
         source = document
         self.settings = settings
         let text = document.text
-        (surface, unmappableFile) = Self.makeSurface(
-            Self.surfaceKind(for: document, length: text.utf16.count), for: document, text: text, font: settings.font)
+        // A large file whose type makes a list goes into line mode first, such as a draft, whose type is only known
+        // once it has been read, so it was decoded.
+        if text.utf16.count > Self.largeFileLimit, Self.wantsList(document, unmappable: nil), !document.enterLineMode() {
+            unmappableFile = FileVersion(document)
+        }
+        surface = Self.makeSurface(Self.surfaceKind(for: document, length: text.utf16.count), for: document,
+                                   text: document.isLineMode ? "" : text, font: settings.font)
         banner = NSHostingView(rootView: ProblemBanner(status: status, document: document))
         let actions = StatusActions()
         statusBar = NSHostingView(rootView: StatusBar(
@@ -128,22 +138,31 @@ public final class DocumentWindowController: NSWindowController {
         }
     }
 
-    /// Small files get the editor. Large JSONL in UTF-8 or ASCII with LF or CRLF gets the record list,
-    /// and other large files the simplified view. The list reads its rows from the file, so it also needs
-    /// the file to hold the text: no unsaved edits, no change on disk waiting, unless `ignoringEdits`,
-    /// and a file that can be mapped. A document in line mode gets the list while its type has records.
-    private static func surfaceKind(for document: Document, length: Int, unmappable: FileVersion? = nil,
-                                    ignoringEdits: Bool = false) -> SurfaceKind {
-        if document.isLineMode { return document.bundle?.recordExpander != nil ? .list : .simplified }
-        guard length > largeFileLimit else { return .editor }
-        guard document.bundle?.recordExpander != nil, canUseList(document) else { return .simplified }
-        let fileIsCurrent = ignoringEdits || (!document.hasUnautosavedChanges && document.problem != .changedOnDisk)
-        return fileIsCurrent && unmappable != FileVersion(document) ? .list : .simplified
+    /// A document in line mode gets the record list, which shows its lines. Otherwise small files get the editor,
+    /// and large ones the simplified view.
+    private static func surfaceKind(for document: Document, length: Int) -> SurfaceKind {
+        if document.isLineMode { return .list }
+        return length > largeFileLimit ? .simplified : .editor
     }
 
-    private func surfaceKind(ignoringEdits: Bool = false) -> SurfaceKind {
-        Self.surfaceKind(for: source, length: surface.textView.string.utf16.count, unmappable: unmappableFile,
-                         ignoringEdits: ignoringEdits)
+    /// Whether a large file not in line mode should become a record list: its type has records, it's in UTF-8 or ASCII
+    /// with LF or CRLF line endings, and it hasn't failed to map as it is (`unmappable`). The list reads the file, so it
+    /// also needs the file to hold the text: no unsaved edits and no change on disk waiting, unless `ignoringEdits`.
+    private static func wantsList(_ document: Document, unmappable: FileVersion?, ignoringEdits: Bool = false) -> Bool {
+        guard !document.isLineMode, document.bundle?.recordExpander != nil, canUseList(document),
+              unmappable != FileVersion(document) else { return false }
+        return ignoringEdits || (!document.hasUnautosavedChanges && document.problem != .changedOnDisk)
+    }
+
+    /// Whether the simplified view should become the record list, as `wantsList(_:unmappable:ignoringEdits:)`.
+    private func wantsList(ignoringEdits: Bool = false) -> Bool {
+        currentKind == .simplified && Self.wantsList(source, unmappable: unmappableFile, ignoringEdits: ignoringEdits)
+    }
+
+    /// Whether the record list should give way to the simplified view: the type has no records any more, and the file
+    /// hasn't already failed to decode.
+    private var wantsToLeaveList: Bool {
+        currentKind == .list && source.bundle?.recordExpander == nil && source.lines?.file.id != undecodableFile
     }
 
     /// Whether the file can be read as a record list: saved, in UTF-8 or ASCII, with LF or CRLF line endings.
@@ -152,20 +171,16 @@ public final class DocumentWindowController: NSWindowController {
         return document.fileURL != nil && format.encoding == .utf8 && (format.lineEnding == .lf || format.lineEnding == .crlf)
     }
 
-    /// The surface of a kind, and the file if it couldn't be mapped for the list, which then gives the simplified view.
-    /// The list puts the document in line mode, if it isn't already.
-    private static func makeSurface(_ kind: SurfaceKind, for document: Document, text: String,
-                                    font: NSFont) -> (any TextSurface, unmappable: FileVersion?) {
+    /// The surface of a kind. The list shows the document's lines.
+    private static func makeSurface(_ kind: SurfaceKind, for document: Document, text: String, font: NSFont) -> any TextSurface {
         switch kind {
         case .editor:
-            return (EditorView(text: text), nil)
+            return EditorView(text: text)
         case .list:
-            if document.isLineMode || document.enterLineMode(), let lines = document.lines {
-                return (RecordListView(file: lines.file, text: "", grammar: document.bundle?.grammar, font: font), nil)
-            }
-            return (LargeTextView(text: text), FileVersion(document))
+            guard let lines = document.lines else { return LargeTextView(text: text) }
+            return RecordListView(lines: lines, grammar: document.bundle?.grammar, font: font)
         case .simplified:
-            return (LargeTextView(text: text), nil)
+            return LargeTextView(text: text)
         }
     }
 
@@ -173,8 +188,8 @@ public final class DocumentWindowController: NSWindowController {
         surface is EditorView ? .editor : surface is RecordListView ? .list : .simplified
     }
 
-    /// Swaps in a new editing area for `text`, such as after a reload or a change of type.
-    /// Undo is cleared, as its actions belong to the old text view.
+    /// Swaps in a new editing area for `text`, or the record list in line mode, such as after a reload or a change of
+    /// type. Undo is cleared, as its actions belong to the old text view.
     private func replaceSurface(text: String) {
         NotificationCenter.default.removeObserver(self, name: nil, object: surface.textView)
         NotificationCenter.default.removeObserver(self, name: nil, object: surface.textView.textStorage)
@@ -185,10 +200,8 @@ public final class DocumentWindowController: NSWindowController {
         // Resign the old text view first, so nothing such as Writing Tools keeps working on it once it's gone.
         window?.makeFirstResponder(nil)
         surface.scrollView.removeFromSuperview()
-        let kind = Self.surfaceKind(for: source, length: text.utf16.count, unmappable: unmappableFile)
-        let (made, unmappable) = Self.makeSurface(kind, for: source, text: text, font: settings.font)
-        surface = made
-        if let unmappable { unmappableFile = unmappable }
+        surface = Self.makeSurface(Self.surfaceKind(for: source, length: text.utf16.count), for: source, text: text,
+                                   font: settings.font)
         stack.insertArrangedSubview(surface.scrollView, at: index)
         connectSurface()
         source.undoManager?.removeAllActions()
@@ -254,6 +267,7 @@ public final class DocumentWindowController: NSWindowController {
             recordEditor = nil
         }
         if let list = surface as? RecordListView {
+            list.edits = source.lineEdits
             list.onSelectLine = { [weak self] _ in self?.refreshPosition() }
             list.onPendingLineChange = { [weak self] line in self?.status.goingToLine = line.map { $0 + 1 } }
             list.onScanned = { [weak self] lines in
@@ -262,17 +276,23 @@ public final class DocumentWindowController: NSWindowController {
             }
             // Scanning comes first, then checking. Either way the lines aren't all checked yet.
             status.isChecking = true
+            // The document holds the lines; the list's hidden text view is empty and never changes.
+            source.textSource = nil
+            source.textPrefixSource = nil
+            source.onLinesSaved = { [weak self] in self?.linesSaved() }
+        } else {
+            source.onLinesSaved = nil
+            source.textSource = { [unowned textView, weak self] in self?.recordEditor?.savedText ?? textView.string }
+            source.textPrefixSource = { [unowned textView, weak self] length in
+                self?.recordEditor?.savedPrefix(length) ?? String(textView.string.prefix(length))
+            }
+            let center = NotificationCenter.default
+            // The storage reports every change. The text view's own notification can miss undo.
+            center.addObserver(self, selector: #selector(storageChanged(_:)),
+                               name: NSTextStorage.didProcessEditingNotification, object: textView.textStorage)
+            center.addObserver(self, selector: #selector(selectionChanged),
+                               name: NSTextView.didChangeSelectionNotification, object: textView)
         }
-        source.textSource = { [unowned textView, weak self] in self?.recordEditor?.savedText ?? textView.string }
-        source.textPrefixSource = { [unowned textView, weak self] length in
-            self?.recordEditor?.savedPrefix(length) ?? String(textView.string.prefix(length))
-        }
-        let center = NotificationCenter.default
-        // The storage reports every change. The text view's own notification can miss undo.
-        center.addObserver(self, selector: #selector(storageChanged(_:)),
-                           name: NSTextStorage.didProcessEditingNotification, object: textView.textStorage)
-        center.addObserver(self, selector: #selector(selectionChanged),
-                           name: NSTextView.didChangeSelectionNotification, object: textView)
         surface.scrollView.setContentHuggingPriority(.defaultLow, for: .vertical)
         fillWidth(surface.scrollView)
         textView.setSelectedRange(NSRange(location: 0, length: 0))
@@ -287,12 +307,12 @@ public final class DocumentWindowController: NSWindowController {
         defer { isReloading = false }
         let text = source.reloadedText
         let caret = min(surface.textView.selectedRange().location, text.utf16.count)
-        let kind = Self.surfaceKind(for: source, length: text.utf16.count, unmappable: unmappableFile)
-        if kind == currentKind, !(surface is RecordListView) {
+        let kind = Self.surfaceKind(for: source, length: text.utf16.count)
+        if kind == currentKind, kind != .list {
             surface.textView.string = text
             recordEditor?.reset()
         } else {
-            // The record list maps the file, so it starts again from the new file.
+            // In line mode, the record list starts again from the document's new lines.
             replaceSurface(text: text)
         }
         surface.textView.setSelectedRange(NSRange(location: caret, length: 0))
@@ -337,26 +357,22 @@ public final class DocumentWindowController: NSWindowController {
     /// changes: after any save that works (the save for the list, Try Again, Keep Mine then saved, an autosave)
     /// or Use Their Version. Choosing the type again, or turning it back on in Settings, tries the save again.
     /// Nothing else switches it; other Settings changes only apply the settings.
-    private var isWaitingForList: Bool {
-        currentKind == .simplified && surfaceKind(ignoringEdits: true) == .list
-    }
+    private var isWaitingForList: Bool { wantsList(ignoringEdits: true) }
 
     /// After the document's problem changes, including after every save that works.
     private func stateChanged() {
         refreshStatus()
-        if !isClosed, currentKind == .simplified, surfaceKind() == .list { applyType() }
+        if !isClosed, wantsList() { applyType() }
     }
 
     private func applyType() {
         guard !isClosed else { return }
         // A large file switches between the record list and the simplified view when its type changes.
-        let wanted = surfaceKind()
-        if currentKind != .editor, wanted != currentKind {
-            // The list holds no text: leaving it decodes the file.
-            if currentKind == .list, !leaveLineMode() { return }
-            replaceSurface(text: currentKind == .list ? source.reloadedText : surface.textView.string)
-            refreshStatus()
-        } else if currentKind == .simplified, surfaceKind(ignoringEdits: true) == .list {
+        if wantsToLeaveList {
+            leaveList()
+        } else if wantsList() {
+            enterList()
+        } else if wantsList(ignoringEdits: true) {
             saveForList()
         }
         status.typeID = typeBundle?.info.id ?? Document.plainTextID
@@ -382,25 +398,53 @@ public final class DocumentWindowController: NSWindowController {
 
     static let typeDidChange = Notification.Name("PlainviewTypeDidChange")
 
-    /// Takes the document out of line mode, for a type without records. Changes are saved first, then the type
-    /// is applied again. False while that save runs, or when the file isn't text Plainview can decode, which is
-    /// shown as a notice; the list stays then.
-    private func leaveLineMode() -> Bool {
-        guard source.isLineMode else { return true }
+    /// Takes the document out of line mode for a type without records, decoding the file into the simplified view.
+    /// Unsaved changes are saved first, then the type is applied again; a save that doesn't work leaves the list.
+    /// A file that isn't text Plainview can decode stays a list too, which a notice says once: leaving isn't tried
+    /// again until another file is mapped.
+    private func leaveList() {
         if source.hasUnautosavedChanges {
+            guard !isSavingToLeaveList else { return }
+            isSavingToLeaveList = true
             source.saveNow { [weak self] in
-                guard let self, !isClosed, !source.hasUnautosavedChanges else { return }
-                applyType()
+                guard let self, !isClosed else { return }
+                isSavingToLeaveList = false
+                if !source.hasUnautosavedChanges, wantsToLeaveList { applyType() }
             }
-            return false
+            return
         }
         do {
             try source.leaveLineMode()
-            return true
         } catch {
+            undecodableFile = source.lines?.file.id
             source.show(notice: error.localizedDescription)
-            return false
+            return
         }
+        replaceSurface(text: source.reloadedText)
+        refreshStatus()
+    }
+
+    /// Puts the document in line mode and shows the record list. A file that can't be mapped as it is keeps the
+    /// simplified view, and isn't tried again until it changes.
+    private func enterList() {
+        guard source.enterLineMode() else {
+            unmappableFile = FileVersion(source)
+            return
+        }
+        replaceSurface(text: "")
+        refreshStatus()
+    }
+
+    /// After a save in line mode: the list shows the new file and the changes left. The new file may have one line
+    /// fewer, whose problems go.
+    private func linesSaved() {
+        guard let list = surface as? RecordListView, let lines = source.lines else { return }
+        list.replaceLines(lines, edits: source.lineEdits)
+        let removed = lineProblems.count { $0.line >= lines.count }
+        guard removed > 0 else { return }
+        lineProblems.removeAll { $0.line >= lines.count }
+        status.diagnostics = lineProblems.map(\.diagnostic)
+        status.totalProblems = status.totalProblems.map { max(0, $0 - removed) }
     }
 
     /// Saves unsaved edits so the record list, which reads the file, can show them. Once only: a save that fails,
@@ -411,7 +455,7 @@ public final class DocumentWindowController: NSWindowController {
         source.saveNow { [weak self] in
             guard let self, !isClosed else { return }
             isSavingForList = false
-            if surfaceKind() == .list { applyType() }
+            if wantsList() { applyType() }
         }
     }
 
@@ -686,7 +730,7 @@ public final class DocumentWindowController: NSWindowController {
                 self.applySettings()
                 // Turning a type on or off can also switch a large file between the list and the simplified view.
                 if self.status.typeID != (self.typeBundle?.info.id ?? Document.plainTextID)
-                    || (self.currentKind != .editor && self.surfaceKind() != self.currentKind) {
+                    || self.wantsToLeaveList || self.wantsList() {
                     self.applyType()
                 }
                 self.observeSettings()

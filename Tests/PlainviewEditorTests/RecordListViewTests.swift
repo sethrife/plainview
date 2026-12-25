@@ -17,7 +17,7 @@ import PlainviewKit
 
     func makeList(_ text: String? = nil) throws -> RecordListView {
         let text = text ?? sample
-        let list = RecordListView(file: try LineFile(data: Data(text.utf8)), text: text,
+        let list = RecordListView(lines: LineList(file: try LineFile(data: Data(text.utf8))),
                                   grammar: JSONLLanguage().grammar, font: .monospacedSystemFont(ofSize: 13, weight: .regular))
         lists.append(list)
         return list
@@ -135,18 +135,170 @@ import PlainviewKit
         #expect(list.copiedText() == "{\"a\":1}\n[2, \"x\"]")
     }
 
-    @Test func theTextIsKeptForSavingAndTheListTakesFocus() throws {
+    @Test func theListHoldsNoTextAndTakesFocus() throws {
         let list = try makeList()
-        #expect(list.textView.string == sample)
+        #expect(list.textView.string.isEmpty)
         #expect(list.focusView === list.tableView)
     }
 
-    /// TextKit 2 takes far longer to take a large file's text, on the main thread, though the text is never shown.
+    /// The hidden text view is only there because every surface has one: empty, light, and never edited.
     @Test func theHiddenTextViewUsesTextKit1AndCannotBeEdited() throws {
         let list = try makeList()
         #expect(list.textView.textLayoutManager == nil)
         #expect(list.textView.layoutManager != nil)
         #expect(!list.textView.isEditable)
+    }
+
+    @Test func scanningGoesOnFromLinesAlreadyScanned() async throws {
+        // 9.9 MB: the first scan is done before the list is made, the rest by the list.
+        let count = 1_100_000
+        let text = String(repeating: "{\"n\":12}\n", count: count - 1) + "[\"end\"]\n"
+        var lines = LineList(file: try LineFile(data: Data(text.utf8)))
+        lines.scan(next: LineFile.chunkSize)
+        let found = lines.count
+        let list = RecordListView(lines: lines, grammar: nil, font: .monospacedSystemFont(ofSize: 13, weight: .regular))
+        self.lists.append(list)
+        #expect(list.numberOfRows(in: list.tableView) == found)
+        var reported: LineList?
+        list.onScanned = { reported = $0 }
+        #expect(await scanned(list, tries: 2000))
+        #expect(list.lines.count == count)
+        #expect(reported?.count == count)
+        #expect(try row(list, count - 1).content.stringValue == "[\"end\"]")
+    }
+
+    @Test func aListOfScannedLinesStillReportsThem() async throws {
+        var lines = LineList(file: try LineFile(data: Data(sample.utf8)))
+        lines.scanAll()
+        let list = RecordListView(lines: lines, grammar: nil, font: .monospacedSystemFont(ofSize: 13, weight: .regular))
+        self.lists.append(list)
+        var reported: LineList?
+        list.onScanned = { reported = $0 }
+        #expect(await eventually { reported != nil })
+        #expect(reported?.count == 4)
+    }
+
+    // MARK: Changed lines
+
+    @Test func rowsShowChangedLines() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        var edits = LineEdits()
+        edits.replace(line: 1, with: "[3]", original: "[2, \"x\"]")
+        list.edits = edits
+        #expect(try row(list, 1).content.stringValue == "[3]")
+        list.tableView.selectRowIndexes(IndexSet([0, 1, 2]), byExtendingSelection: false)
+        #expect(list.copiedText() == "{\"a\":1}\n[3]\n")
+    }
+
+    @Test func rowsAlreadyMadeShowChangedLines() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        let window = inWindow(list)
+        let made = try shown(list, 1)
+        #expect(made.content.stringValue == "[2, \"x\"]")
+        var edits = LineEdits()
+        edits.replace(line: 1, with: "[3]", original: "[2, \"x\"]")
+        list.edits = edits
+        layOut(window, list)
+        #expect(made.content.stringValue == "[3]")
+        list.edits = LineEdits()   // changed back: the file's text again, not the cached change
+        layOut(window, list)
+        #expect(made.content.stringValue == "[2, \"x\"]")
+    }
+
+    @Test func copyJoinsChangedRunsWithLineFeeds() async throws {
+        let list = try makeList("a\r\nb\r\nc\r\nd\r\n")
+        #expect(await scanned(list))
+        var edits = LineEdits()
+        edits.replace(line: 1, with: "B", original: "b")
+        list.edits = edits
+        list.tableView.selectRowIndexes(IndexSet([0, 1, 3]), byExtendingSelection: false)
+        #expect(list.copiedText() == "a\nB\nd")
+        #expect(list.copiedText(limit: 5) == "a\nB\nd")
+        #expect(list.copiedText(limit: 4) == nil)
+        list.tableView.selectRowIndexes(IndexSet([2, 3]), byExtendingSelection: false)   // unchanged: as in the file
+        #expect(list.copiedText() == "c\r\nd")
+    }
+
+    @Test func findReadsChangedLines() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        var edits = LineEdits()
+        edits.replace(line: 0, with: "{\"zebra\":1}", original: "{\"a\":1}")
+        list.edits = edits
+        list.showFind()
+        await list.find("zebra")
+        #expect(list.findBar.count.stringValue == "1 line")
+        #expect(list.selectedLine == 0)
+    }
+
+    @Test func newLinesKeepTheSelectionAndScroll() async throws {
+        let list = try makeList()
+        #expect(await scanned(list))
+        list.select(line: 2)
+        var lines = LineList(file: try LineFile(data: Data(sample.utf8)))
+        lines.scanAll()
+        list.replaceLines(lines, edits: LineEdits())
+        #expect(list.selectedLine == 2)
+        #expect(list.lines.isComplete)
+    }
+
+    @Test func newLinesKeepTheScrollPositionAndHighlight() async throws {
+        let text = (0..<300).map { "{\"n\":\($0)}" }.joined(separator: "\n") + "\n"
+        let list = try makeList(text)
+        #expect(await scanned(list))
+        let window = inWindow(list)
+        list.select(line: 200)
+        list.highlight = LineMatch(line: 200, range: NSRange(location: 1, length: 3))
+        layOut(window, list)
+        let scrolled = list.scrollView.contentView.bounds.origin
+        #expect(scrolled.y > 0)
+        var edits = LineEdits()
+        edits.replace(line: 201, with: "[1]", original: "{\"n\":201}")
+        list.edits = edits
+        // As after a save: the new file holds line 200's change, and line 201's is still to save.
+        let saved = text.replacingOccurrences(of: "{\"n\":200}", with: "[0]")
+        var lines = LineList(file: try LineFile(data: Data(saved.utf8)))
+        lines.scanAll()
+        list.replaceLines(lines, edits: edits)
+        layOut(window, list)
+        #expect(list.scrollView.contentView.bounds.origin == scrolled)
+        #expect(list.selectedLine == 200)
+        #expect(list.highlight?.line == 200)
+        #expect(try shown(list, 200).content.stringValue == "[0]")
+        #expect(try shown(list, 201).content.stringValue == "[1]")
+    }
+
+    @Test func newLinesMayBeOneFewer() async throws {
+        let list = try makeList("[1]\n[2]\n[3]")
+        #expect(await scanned(list))
+        list.select(line: 2)
+        list.problems = [2: Diagnostic(range: NSRange(location: 0, length: 1), message: "Odd.")]
+        var lines = LineList(file: try LineFile(data: Data("[1]\n[2]\n".utf8)))
+        lines.scanAll()
+        list.replaceLines(lines, edits: LineEdits())
+        #expect(list.numberOfRows(in: list.tableView) == 2)
+        #expect(list.tableView.numberOfRows == 2)
+        #expect(list.problems.isEmpty)
+        #expect(list.selectedLine == nil || list.selectedLine! < 2)
+    }
+
+    @Test func newLinesDuringTheScanEndIt() async throws {
+        // Too large to scan at once: the save's complete list arrives first.
+        let count = 1_100_000
+        let text = String(repeating: "{\"n\":12}\n", count: count)
+        let list = try makeList(text)
+        var reported: [Int] = []
+        list.onScanned = { reported.append($0.count) }
+        var lines = LineList(file: try LineFile(data: Data(text.utf8)))
+        lines.scanAll()
+        list.replaceLines(lines, edits: LineEdits())
+        #expect(list.lines.isComplete)
+        #expect(list.tableView.numberOfRows == count)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(reported == [count])   // once, for the new list; the old scan no longer adds to it
+        #expect(list.lines.count == count)
     }
 
     @Test func scanningReportsTheFinishedList() async throws {
@@ -417,9 +569,9 @@ import PlainviewKit
     }
 
     /// A search that takes 300 ms, to close the bar or type while it runs.
-    static let slowSearch: RecordListView.Searcher = { query, lines, limit, isCancelled in
+    static let slowSearch: RecordListView.Searcher = { query, lines, edits, limit, isCancelled in
         Thread.sleep(forTimeInterval: 0.3)
-        return LineSearch.lines(containing: query, in: lines, limit: limit, isCancelled: isCancelled)
+        return LineSearch.lines(containing: query, in: lines, edits: edits, limit: limit, isCancelled: isCancelled)
     }
 
     /// Waits up to a second for `condition`.
