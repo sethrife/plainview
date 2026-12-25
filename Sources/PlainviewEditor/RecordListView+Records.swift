@@ -179,7 +179,8 @@ extension RecordListView {
             let saved = savedLine(of: record)
             let now = edits.text(ofLine: record.line, in: lines)
             record.original = now
-            record.isChanged = saved != now || !collapses(record.text)
+            // An unchanged record is valid: it was expanded from its line. Only a changed one is parsed again.
+            record.isChanged = saved != now || (record.isChanged && !collapses(record.text))
         }
     }
 
@@ -285,8 +286,9 @@ extension RecordListView {
             try? await Task.sleep(for: Self.validationDelay)
             guard !Task.isCancelled, let text = record?.text else { return }
             let found = await Task.detached(priority: .userInitiated) { expander.validate(text) }.value
-            // Typing since cancels this.
-            guard !Task.isCancelled, let self, let record, !isClosed, records[record.line] === record else { return }
+            // Typing since cancels this, and a result for other text is never shown.
+            guard !Task.isCancelled, let self, let record, !isClosed, records[record.line] === record,
+                  record.text == text else { return }
             show(found, in: record)
             refreshRow(ofLine: record.line)
         }
