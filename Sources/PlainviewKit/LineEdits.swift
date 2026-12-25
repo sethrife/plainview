@@ -324,9 +324,10 @@ public struct LineEdits: Sendable, Equatable {
     /// now listed as `new`, where `self` is the document now, also over `old`. A line whose text is as it was in
     /// `written` is as the save left it, even where the save wrote other text, such as an expanded record's saved line.
     /// Only for a save during which no line was added or deleted: the document's lines are where the save wrote them,
-    /// so line N is line N of `new`, and only lines of new text can differ from it.
-    public func left(afterWriting written: LineEdits, over old: LineList, to new: LineList) -> LineEdits {
-        precondition(pieces(over: old) == written.pieces(over: old), "No line may be added or deleted during the save.")
+    /// so line N is line N of `new`, and only lines of new text can differ from it. Nil when lines moved during the
+    /// save, which can't be lined up with `new`: keep the document reading `old` instead (`absolute(in:)`).
+    public func left(afterWriting written: LineEdits, over old: LineList, to new: LineList) -> LineEdits? {
+        guard pieces(over: old) == written.pieces(over: old) else { return nil }
         var left = LineEdits()
         for line in Set(changedLines).union(written.changedLines).sorted() where line < new.count {
             let now = text(ofLine: line, in: old)
@@ -337,8 +338,8 @@ public struct LineEdits: Sendable, Equatable {
     }
 
     /// Whether every line is the file's line of the same number, or new text replacing it: lines only replaced, none
-    /// deleted, added or read from another file. Only then is line N of the document line N of the file. Kept as a
-    /// debug check for tests.
+    /// deleted, added or read from another file. Only then is line N of the document line N of the file, and a list
+    /// still being scanned can take them.
     public var isAligned: Bool {
         tail == runLines && runs.indices.allSatisfy { index in
             switch runs[index] {

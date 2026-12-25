@@ -104,17 +104,17 @@ struct LineEditsTests {
         now.replace(line: 2, with: "D", original: "d")
         now.replace(line: 0, with: "b", original: "b")
         let new = try lines("B\nc\nd\n")
-        let left = now.left(afterWriting: written, over: old, to: new)
+        let left = try #require(now.left(afterWriting: written, over: old, to: new))
         #expect(texts(left, new) == ["b", "c", "D"])
         #expect(left.changedLines == [0, 2])
         // A line the save wrote, changed again during it to other text, keeps that text.
         var again = written
         again.replace(line: 0, with: "Z", original: "b")
-        let changed = again.left(afterWriting: written, over: old, to: new)
+        let changed = try #require(again.left(afterWriting: written, over: old, to: new))
         #expect(texts(changed, new) == ["Z", "c", "d"])
         #expect(changed.changedLines == [0])
         // Nothing changed during the save leaves nothing.
-        #expect(written.left(afterWriting: written, over: old, to: new).isEmpty)
+        #expect(written.left(afterWriting: written, over: old, to: new)?.isEmpty == true)
     }
 
     @Test func linesUnchangedDuringASaveAreAsItWroteThem() throws {
@@ -123,11 +123,11 @@ struct LineEditsTests {
         let new = try lines("a\nrecord\n")
         var written = LineEdits()
         written.replace(line: 1, with: "x", original: "b")
-        #expect(written.left(afterWriting: written, over: old, to: new).isEmpty)
+        #expect(written.left(afterWriting: written, over: old, to: new)?.isEmpty == true)
         // A line changed during the save is kept beside it.
         var now = written
         now.replace(line: 0, with: "A", original: "a")
-        let left = now.left(afterWriting: written, over: old, to: new)
+        let left = try #require(now.left(afterWriting: written, over: old, to: new))
         #expect(texts(left, new) == ["A", "record"])
         #expect(left.changedLines == [0])
     }
@@ -399,17 +399,20 @@ extension LineEditsTests {
         }
     }
 
-    @Test func leftNeedsLinesWhereTheSaveWroteThem() async {
-        await #expect(processExitsWith: .failure) {
-            var old = LineList(file: try LineFile(data: Data("a\nb\nc\n".utf8)))
-            old.scanAll()
-            var written = LineEdits()
-            written.replace(line: 0, with: "A", original: "a")
-            var now = written
-            now.delete(1..<2)
-            now.insert(["x"], at: 2)   // as many lines, but not where the save wrote them
-            _ = now.left(afterWriting: written, over: old, to: old)
-        }
+    @Test func nothingIsLeftWhenLinesAreNotWhereTheSaveWroteThem() throws {
+        let old = try lines("a\nb\nc\n")
+        var written = LineEdits()
+        written.replace(line: 0, with: "A", original: "a")
+        var now = written
+        now.delete(1..<2)
+        now.insert(["x"], at: 2)   // as many lines, but not where the save wrote them
+        #expect(now.left(afterWriting: written, over: old, to: old) == nil)
+        var shorter = written
+        shorter.delete(2..<3)
+        #expect(shorter.left(afterWriting: written, over: old, to: old) == nil)
+        // A delete undone during the save, as undo keeps it, leaves the lines where the save wrote them.
+        let undone = written.absolute(in: old).relative(to: old)
+        #expect(undone.left(afterWriting: written, over: old, to: old)?.isEmpty == true)
     }
 
     @Test func lineNumbersCantBeNegative() async {

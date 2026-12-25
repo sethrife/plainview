@@ -313,6 +313,8 @@ public final class Document: NSDocument {
 
     /// The lines that expanded records would be saved as, by line, for records that were changed. Set by the window.
     /// Unchanged records aren't included: their lines are saved as they are in the file, byte for byte.
+    /// It is asked while a save takes its snapshot and must not move lines (`setLineEdits(_:)`): if it does, that save
+    /// leaves the records out, and the save that follows writes them.
     var expandedLinesSource: (() -> [Int: String])?
     /// Called after a save in line mode, once `lines` is the new file and `lineEdits` what is left, with the lines the
     /// save wrote from expanded records, in order. Set by the window. After a save during which lines moved, `lineEdits`
@@ -359,8 +361,12 @@ public final class Document: NSDocument {
 
     /// Sets every change at once, such as after deleting or adding lines, Format, or undoing them. The edits are
     /// relative to `lines`. Counts as a change that moves lines.
+    ///
+    /// Edits that delete, add or read lines of another file need every line scanned, as `LineEdits` asks: lines found
+    /// later would follow lines added at the end. Before then only replacing lines is allowed (`LineEdits.isAligned`).
     func setLineEdits(_ edits: LineEdits) {
-        guard isLineMode else { return }
+        guard let lines else { return }
+        precondition(lines.isComplete || edits.isAligned, "Delete or add lines once the file is scanned.")
         lineEdits = edits
         lineMoves += 1
         lineEditsDidChange()
@@ -533,24 +539,28 @@ public final class Document: NSDocument {
             saved.scanAll()
         }
         let left: LineEdits
-        let written: [Int]
-        if lineMoves == snapshot.lineMoves {
-            // Lines not changed since the snapshot are as the save wrote them, expanded records' lines included; a line
-            // changed back to the old file's text during the save becomes a change again; lines past the end are dropped.
-            left = lineEdits.left(afterWriting: snapshot.lineEdits, over: snapshot.lines, to: saved)
-            written = snapshot.expanded.keys.filter { $0 < left.count(in: saved) }.sorted()
+        let recordLines: [Int]
+        // Lines not changed since the snapshot are as the save wrote them, expanded records' lines included; a line
+        // changed back to the old file's text during the save becomes a change again; lines past the end are dropped.
+        // Only while every line is where the save wrote it: nil otherwise.
+        if lineMoves == snapshot.lineMoves,
+           let aligned = lineEdits.left(afterWriting: snapshot.lineEdits, over: snapshot.lines, to: saved) {
+            left = aligned
+            recordLines = snapshot.expanded.keys.filter { $0 < left.count(in: saved) }.sorted()
         } else {
             // Lines were deleted, added or all replaced while the save wrote, so the document's lines no longer line up
             // with the file written: they keep reading the old file, which stays mapped, and are all saved again.
             left = lineEdits.absolute(in: snapshot.lines).relative(to: saved)
             // No line reads what the save wrote, expanded records' lines included: their records are still changed,
             // and the next save writes them, and names them then, on the lines they have moved to.
-            written = []
+            recordLines = []
+            // Defensive: the change that moved lines was counted as an edit, so one is already left to save, and the
+            // completion's `scheduleSave()` saves it. This makes sure, whatever moved them.
             markEdited()
         }
         lines = saved
         lineEdits = left
-        onLinesSaved?(written)
+        onLinesSaved?(recordLines)
     }
 
     public override func data(ofType typeName: String) throws -> Data {
@@ -620,12 +630,19 @@ public final class Document: NSDocument {
         let draft = isPlainviewDraft ? fileURL : nil
         var snapshot: LineSnapshot?
         if let lines = completeLines() {
-            // With the changes, before asking the window for its records, which may change lines.
-            let lineEdits = lineEdits
-            let lineMoves = lineMoves
+            var lineEdits = lineEdits
+            var lineMoves = lineMoves
             let written = counts.withLock { $0.edits }
             writtenText = nil
-            let (edits, expanded) = savedEdits(for: lines)
+            var (edits, expanded) = savedEdits(for: lines)
+            if self.lineMoves != lineMoves {
+                // Asking for the records moved lines, so they may be on lines other than those of the changes taken:
+                // save the changes as they are now, without the records. The edit count stays the one before, which
+                // the move went past, so a save follows and writes the records on the lines they are on then.
+                lineEdits = self.lineEdits
+                lineMoves = self.lineMoves
+                (edits, expanded) = (lineEdits, [:])
+            }
             let taken = LineSnapshot(lines: lines, edits: edits, lineEdits: lineEdits, expanded: expanded, written: written,
                                      lineMoves: lineMoves)
             lineSaves.withLock { $0.append(LineSave(snapshot: taken, url: url, operation: operation)) }
