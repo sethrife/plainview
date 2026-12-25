@@ -13,7 +13,7 @@ public final class Document: NSDocument {
 
     static let saveDelay: Duration = .seconds(1)
 
-    /// Text read from disk, or the text view's text once a window exists.
+    /// Text read from disk, or the text view's text once a window exists. Empty in line mode, where `lines` holds the file.
     public var text: String {
         get { textSource?() ?? loadedText }
         set { loadedText = newValue }
@@ -23,6 +23,11 @@ public final class Document: NSDocument {
     /// The start of `text`, up to a length in UTF-16 units, without working out the rest.
     var textPrefixSource: ((Int) -> String)?
     public private(set) var format = TextFormat.standard
+    /// The file as lines, in line mode: large JSONL is mapped rather than decoded into `text`, which is then empty.
+    public private(set) var lines: LineList?
+    /// Changes to `lines` not yet saved.
+    public private(set) var lineEdits = LineEdits()
+    public var isLineMode: Bool { lines != nil }
     public private(set) var problem: Problem? { didSet { onStateChange?() } }
     var onReload: (() -> Void)?
     /// Called whenever `problem` is set, including by every successful save.
@@ -141,15 +146,80 @@ public final class Document: NSDocument {
 
     // MARK: Reading and writing
 
+    /// Reads large JSONL in line mode, mapping it; any other file is decoded by `read(from:ofType:)` for data.
+    /// AppKit reads on the main thread, as `canConcurrentlyReadDocuments` is false: for opening, reverting and versions.
+    public override nonisolated func read(from url: URL, ofType typeName: String) throws {
+        let file = try? LineFile(contentsOf: url)
+        let format = MainActor.assumeIsolated { file.flatMap { lineFormat(for: $0, at: url) } }
+        guard let file, let format else {
+            try super.read(from: url, ofType: typeName)   // calls read(from data:), which leaves line mode
+            return
+        }
+        MainActor.assumeIsolated {
+            self.lines = LineList(file: file)
+            self.lineEdits = LineEdits()
+            self.loadedText = ""
+            self.format = format
+            self.counts.withLock { $0.saved = $0.edits }
+            self.diskText = nil
+            self.onReload?()
+        }
+    }
+
     public override nonisolated func read(from data: Data, ofType typeName: String) throws {
         let (text, format) = try TextFile.decode(data)
         MainActor.assumeIsolated {
+            self.lines = nil
+            self.lineEdits = LineEdits()
             self.loadedText = text
             self.format = format
             self.counts.withLock { $0.saved = $0.edits }
             self.diskText = text
             self.onReload?()
         }
+    }
+
+    /// The format for line mode, when `file`, read from `url`, should be read that way: its type has a record expander,
+    /// it's larger than the large file limit, and its bytes are UTF-8 with LF or CRLF line endings, or both.
+    private func lineFormat(for file: LineFile, at url: URL) -> TextFormat? {
+        let registry = BundleRegistry.builtIn
+        let found = if let chosenType { registry.bundle(id: chosenType) } else { registry.bundle(forExtension: url.pathExtension) }
+        let bundle = found.flatMap { AppSettings.shared.disabledBundles.contains($0.info.id) ? nil : $0 }
+        guard bundle?.recordExpander != nil, file.data.count > DocumentWindowController.largeFileLimit else { return nil }
+        return file.listFormat
+    }
+
+    /// Switches to line mode, such as after JSONL is chosen for a large file. False when the file doesn't hold
+    /// the text (unsaved edits or a change on disk waiting) or can't be read as lines; nothing changes then.
+    @discardableResult
+    public func enterLineMode() -> Bool {
+        guard !isLineMode, let url = fileURL, !hasUnautosavedChanges, problem != .changedOnDisk,
+              let file = try? LineFile(contentsOf: url), let format = lineFormat(for: file, at: url) else { return false }
+        lines = LineList(file: file)
+        lineEdits = LineEdits()
+        loadedText = ""
+        self.format = format
+        diskText = nil
+        return true
+    }
+
+    /// Leaves line mode by decoding the file, such as after another type is chosen. The window saves first:
+    /// this needs no unsaved changes. Throws, changing nothing, when the file isn't text Plainview can decode.
+    public func leaveLineMode() throws {
+        guard let lines else { return }
+        precondition(!hasUnautosavedChanges, "Save before leaving line mode.")
+        let (text, format) = try TextFile.decode(lines.file.data)
+        self.lines = nil
+        lineEdits = LineEdits()
+        loadedText = text
+        self.format = format
+        diskText = text
+    }
+
+    /// The window's scan of `lines` has finished: keep the complete list, which saving needs.
+    func linesScanned(_ scanned: LineList) {
+        guard let lines, scanned.file.id == lines.file.id, scanned.isComplete else { return }
+        self.lines = scanned
     }
 
     public override func data(ofType typeName: String) throws -> Data {

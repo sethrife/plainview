@@ -14,6 +14,8 @@ public struct LineFile: Sendable {
     public let data: Data
     /// Where the text starts, after a UTF-8 byte order mark.
     public let bodyStart: Int
+    /// Tells this mapping apart from others, even of the same file, without comparing bytes. Copies share it.
+    public let id = UUID()
 
     public init(contentsOf url: URL) throws {
         try self.init(data: Data(contentsOf: url, options: .alwaysMapped))
