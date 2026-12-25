@@ -1770,6 +1770,25 @@ extension AppTests {
             #expect(document.hasUnautosavedChanges)
         }
 
+        @Test func undoingADeleteAfterASaveKeepsTheLinesEndings() async throws {
+            // CRLF for over a megabyte, so the file opens as a list, then LF: deleting the CRLF lines makes the saved
+            // file's first line, whose ending new text gets, an LF one.
+            let long = String(repeating: "x", count: 1000)
+            let crlf = (0..<1100).map { "{\"crlf\":\($0),\"pad\":\"\(long)\"}\r\n" }.joined()
+            let lf = (0..<5000).map { "{\"lf\":\($0),\"pad\":\"\(long)\"}\n" }.joined()
+            let (document, window) = try open(crlf + lf)
+            let list = try await list(window)
+            window.deleteLines(IndexSet(integersIn: 0..<1100))
+            endEvent()
+            await saved(document)
+            let url = try #require(document.fileURL)
+            #expect(try Data(contentsOf: url) == Data(lf.utf8))
+            document.undoManager?.undo()
+            #expect(list.lineCount == 6100)
+            await saved(document)
+            #expect(try Data(contentsOf: url) == Data((crlf + lf).utf8))
+        }
+
         @Test func undoingADeleteSelectsTheLinesThatCameBack() async throws {
             let (document, window) = try open(Self.contents(clean: true))
             let list = try await list(window)

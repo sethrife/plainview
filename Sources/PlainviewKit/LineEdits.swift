@@ -345,44 +345,65 @@ public struct LineEdits: Sendable, Equatable {
         }
     }
 
-    /// The most lines, and bytes, `taken(_:in:maxTextLines:maxTextBytes:)` keeps as text.
+    /// The most lines, and bytes, `taken(_:in:maxTextLines:maxTextBytes:)` keeps as text, for all its ranges together.
     public static let takenTextLines = 10_000
     public static let takenTextBytes = 4 << 20
 
-    /// The lines in `range`, kept apart from the file mapped now, which a save may replace before they are put back.
-    /// As their text when there are at most `maxTextLines` of at most `maxTextBytes` in all, and each would be written
-    /// back as it is: valid UTF-8, no carriage return of its own, with the line ending new text gets. `lines` must be
-    /// complete.
+    /// The lines in `range`, kept apart from the file mapped now, which a save may replace before they are put back,
+    /// as `taken(_:in:maxTextLines:maxTextBytes:)` for one range.
     public func taken(_ range: Range<Int>, in lines: LineList, maxTextLines: Int = takenTextLines,
                       maxTextBytes: Int = takenTextBytes) -> Taken {
-        precondition(lines.isComplete, "Take lines once the file is scanned.")
-        precondition(range.lowerBound >= 0 && range.upperBound <= count(in: lines), "Take lines the document has.")
-        var copy = self
-        let start = copy.cut(at: range.lowerBound)
-        let end = copy.cut(at: range.upperBound)
-        let runs = Array(copy.runs[start..<end])
-        if range.count <= maxTextLines, let text = Self.textLines(of: runs, in: lines, maxBytes: maxTextBytes) {
-            return Taken(lines: .text(text), count: range.count)
-        }
-        let absolute = runs.map { run -> Run in
-            switch run {
-            case .base(let range): .list(lines, range)
-            case .text(let text, .base(let line)?): .text(text, origin: .list(lines, line))
-            case .text, .list: run
-            }
-        }
-        return Taken(lines: .runs(absolute), count: range.count)
+        taken([range], in: lines, maxTextLines: maxTextLines, maxTextBytes: maxTextBytes)[0]
     }
 
-    /// The lines of `runs` as text, or nil when there are more than `maxBytes` or one wouldn't be written back as it is.
-    private static func textLines(of runs: [Run], in lines: LineList, maxBytes: Int) -> [Taken.Line]? {
+    /// The lines in each of `ranges`, kept apart from the file mapped now, which a save may replace before they are put
+    /// back. As their text while they come to at most `maxTextLines` of at most `maxTextBytes` in all, ranges in order,
+    /// and each would be written back as it is: valid UTF-8, no carriage return of its own, and the line ending new
+    /// text gets, in a file whose line breaks are all alike (`LineList.hasOneLineEnding`), so the file a save writes
+    /// gives new text that ending too. Otherwise as lines of the lists they read. `lines` must be complete.
+    public func taken(_ ranges: [Range<Int>], in lines: LineList, maxTextLines: Int = takenTextLines,
+                      maxTextBytes: Int = takenTextBytes) -> [Taken] {
+        precondition(lines.isComplete, "Take lines once the file is scanned.")
+        var lineBudget = maxTextLines
+        var byteBudget = maxTextBytes
+        return ranges.map { range in
+            precondition(range.lowerBound >= 0 && range.upperBound <= count(in: lines), "Take lines the document has.")
+            var copy = self
+            let start = copy.cut(at: range.lowerBound)
+            let end = copy.cut(at: range.upperBound)
+            let runs = Array(copy.runs[start..<end])
+            if range.count <= lineBudget,
+               let (text, bytes) = Self.textLines(of: runs, in: lines, maxBytes: byteBudget) {
+                lineBudget -= range.count
+                byteBudget -= bytes
+                return Taken(lines: .text(text), count: range.count)
+            }
+            let absolute = runs.map { run -> Run in
+                switch run {
+                case .base(let range): .list(lines, range)
+                case .text(let text, .base(let line)?): .text(text, origin: .list(lines, line))
+                case .text, .list: run
+                }
+            }
+            return Taken(lines: .runs(absolute), count: range.count)
+        }
+    }
+
+    /// The lines of `runs` as text, and their bytes, or nil when there are more than `maxBytes` or one wouldn't be
+    /// written back as it is.
+    private static func textLines(of runs: [Run], in lines: LineList, maxBytes: Int) -> ([Taken.Line], Int)? {
         var result: [Taken.Line] = []
         var bytes = 0
+        let ending = lines.defaultEnding
+        // Text gets the ending of the first line of whichever file the document reads then.
+        guard runs.allSatisfy({ if case .text = $0 { true } else { false } }) || lines.hasOneLineEnding else { return nil }
         for run in runs {
             switch run {
             case .base(let range), .list(_, let range):
                 let list = if case .list(let other, _) = run { other } else { lines }
-                let ending = list.defaultEnding
+                guard list.file.id == lines.file.id || (list.defaultEnding == ending && list.hasOneLineEnding) else {
+                    return nil
+                }
                 for line in range {
                     let byteRange = list.byteRange(ofLine: line)
                     bytes += byteRange.count
@@ -399,7 +420,7 @@ public struct LineEdits: Sendable, Equatable {
                 result.append(Taken.Line(text: text, file: place?.list.file.id, line: place?.line ?? 0, isRead: false))
             }
         }
-        return result
+        return (result, bytes)
     }
 
     /// Puts lines taken back before `line`, which may be the line after the last. Lines of `lines`' own file, read or

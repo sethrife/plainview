@@ -976,7 +976,7 @@ public final class DocumentWindowController: NSWindowController {
         let before = source.lineEdits
         guard var after = make(before) else { return false }
         // What went, for undo: only the lines removed, not the whole document.
-        let taken = move.removed.map { before.taken($0, in: lines) }
+        let taken = before.taken(move.removed, in: lines)
         let saved = list.expandedSavedLines()
         let removed = list.expandedLines.filter { move.line(for: $0) == nil }.compactMap { line in
             list.expandedRecord(ofLine: line).map {
@@ -1002,7 +1002,14 @@ public final class DocumentWindowController: NSWindowController {
                 for (range, taken) in zip(move.removed, taken) { edits.insert(taken, at: range.lowerBound, in: lines) }
                 return edits
             }
-            if changed, let list = window.surface as? RecordListView { window.select(after: move.inverse, in: list) }
+            guard changed else {
+                // Undo runs in order, so the lines are as the step left them; a step that can't be undone is a bug,
+                // which shouldn't go unnoticed.
+                NSSound.beep()
+                assertionFailure("\(actionName) couldn't be undone or redone: the lines aren't as it left them.")
+                return
+            }
+            if let list = window.surface as? RecordListView { window.select(after: move.inverse, in: list) }
         }
         undo?.setActionName(actionName)
         return true

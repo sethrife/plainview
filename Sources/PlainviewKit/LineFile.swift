@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// A file of lines, mapped into memory instead of read. Lines end at `\n`. Files must be under 4 GB.
 public struct LineFile: Sendable {
@@ -215,4 +216,29 @@ extension LineList {
 
     /// Whether the file ends with a line break, for a complete list.
     public var endsWithBreak: Bool { starts.count > 1 && Int(starts[starts.count - 1]) == file.data.count }
+}
+
+/// Whether each mapped file's line breaks are all alike, by file id, worked out once (`LineList.hasOneLineEnding`).
+private let oneLineEnding = Mutex<[UUID: Bool]>([:])
+
+extension LineList {
+    /// Whether every line break of the file is the same, all LF or all CRLF, so that new text, which gets the ending of
+    /// the first line (`defaultEnding`), is written as the file's lines are, and the first line of a file saved from it
+    /// has that ending too. Read once per file, for a complete list.
+    public var hasOneLineEnding: Bool {
+        precondition(isComplete, "Read the line endings once the file is scanned.")
+        if let known = oneLineEnding.withLock({ $0[file.id] }) { return known }
+        let found = file.data.withUnsafeBytes { raw -> Bool in
+            var kind: Bool?   // whether the breaks are CRLF
+            for index in 1..<starts.count {
+                let newline = Int(starts[index]) - 1
+                let isCRLF = newline > Int(starts[index - 1]) && raw[newline - 1] == 0x0D
+                if let kind, kind != isCRLF { return false }
+                kind = isCRLF
+            }
+            return true
+        }
+        oneLineEnding.withLock { $0[file.id] = found }
+        return found
+    }
 }

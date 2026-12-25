@@ -295,7 +295,7 @@ struct LineEditsTests {
         #expect(edits.taken(1..<2, in: invalid).keepsFile)
         let mixed = try lines("a\nb\r\nc\n")
         #expect(edits.taken(1..<2, in: mixed).keepsFile)
-        #expect(!edits.taken(0..<1, in: mixed).keepsFile)
+        #expect(edits.taken(0..<1, in: mixed).keepsFile)   // even the first line, in a file of mixed endings
         let cr = try lines("a\nb\r\r\n")
         #expect(edits.taken(1..<2, in: cr).keepsFile)
         let open = try lines("a\nb")
@@ -303,6 +303,35 @@ struct LineEditsTests {
         #expect(!edits.taken(0..<1, in: open).keepsFile)
         let crlf = try lines("a\r\nb\r\n")
         #expect(!edits.taken(0..<2, in: crlf).keepsFile)
+    }
+
+    @Test func linesOfAFileWithMixedEndingsKeepTheirFile() throws {
+        let edits = LineEdits()
+        // The first line's ending is the one new text gets, but a later file may start with another.
+        let mixed = try lines("a\r\nb\nc\n")
+        #expect(!mixed.hasOneLineEnding)
+        #expect(edits.taken(0..<1, in: mixed).keepsFile)
+        #expect(try lines("a\r\nb\r\nc").hasOneLineEnding)
+        #expect(try lines("a\nb\r\n").hasOneLineEnding == false)
+        #expect(try lines("\r\n\n").hasOneLineEnding == false)
+        #expect(try lines("x\r\r\n\n").hasOneLineEnding == false)
+        #expect(try lines("one line").hasOneLineEnding)
+        // Lines of another file need its endings to be the same as this one's.
+        let file = try lines("a\nb\n")
+        let crlf = try lines("x\r\ny\r\n")
+        let all = LineEdits.lines(of: crlf, replacing: file)
+        #expect(all.taken(0..<1, in: file).keepsFile)
+        #expect(!LineEdits.lines(of: try lines("x\ny\n"), replacing: file).taken(0..<1, in: file).keepsFile)
+    }
+
+    @Test func theTextLimitIsForAllTheRangesTakenTogether() throws {
+        let file = try lines("aa\nbb\ncc\ndd\n")
+        let edits = LineEdits()
+        let byBytes = edits.taken([0..<1, 2..<3], in: file, maxTextBytes: 3)
+        #expect(byBytes.map(\.keepsFile) == [false, true])
+        let byLines = edits.taken([0..<2, 2..<4], in: file, maxTextLines: 3)
+        #expect(byLines.map(\.keepsFile) == [false, true])
+        #expect(edits.taken([0..<1, 2..<3], in: file).map(\.keepsFile) == [false, false])
     }
 
     @Test func linesOfAnotherFileTakenComeBackAsText() throws {
