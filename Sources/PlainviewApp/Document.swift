@@ -180,7 +180,9 @@ public final class Document: NSDocument {
     /// Reads large JSONL in line mode, mapping it; any other file is decoded by `read(from:ofType:)` for data.
     /// AppKit reads on the main thread, as `canConcurrentlyReadDocuments` is false: for opening, reverting and versions.
     public override nonisolated func read(from url: URL, ofType typeName: String) throws {
-        let file = try? LineFile(cloneOf: url)
+        // Most files are small, or of a type without records: they are read without cloning or mapping them first.
+        let size = Self.fileSize(of: url)
+        let file = MainActor.assumeIsolated { mayUseLineMode(at: url, size: size) } ? try? LineFile(cloneOf: url) : nil
         let format = MainActor.assumeIsolated { file.flatMap { lineFormat(for: $0, at: url) } }
         guard let file, let format else {
             try super.read(from: url, ofType: typeName)   // calls read(from data:), which leaves line mode
@@ -212,13 +214,26 @@ public final class Document: NSDocument {
         }
     }
 
-    /// The format for line mode, when `file`, read from `url`, should be read that way: its type has a record expander,
-    /// it's larger than the large file limit, and its bytes are UTF-8 with LF or CRLF line endings, or both.
-    private func lineFormat(for file: LineFile, at url: URL) -> TextFormat? {
+    /// Whether a file at `url` of `size` bytes may be read in line mode, before it is mapped: its type has a record
+    /// expander, and it's larger than the large file limit.
+    private func mayUseLineMode(at url: URL, size: Int) -> Bool {
         let registry = BundleRegistry.builtIn
         let found = if let chosenType { registry.bundle(id: chosenType) } else { registry.bundle(forExtension: url.pathExtension) }
         let bundle = found.flatMap { AppSettings.shared.disabledBundles.contains($0.info.id) ? nil : $0 }
-        guard bundle?.recordExpander != nil, file.data.count > DocumentWindowController.largeFileLimit else { return nil }
+        return bundle?.recordExpander != nil && size > DocumentWindowController.largeFileLimit
+    }
+
+    /// A file's size as it is now, or `Int.max` when it can't be read, leaving the file itself to say.
+    private nonisolated static func fileSize(of url: URL) -> Int {
+        var url = url
+        url.removeAllCachedResourceValues()
+        return (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? Int.max
+    }
+
+    /// The format for line mode, when `file`, read from `url`, should be read that way: as `mayUseLineMode(at:size:)`
+    /// says for its size, and its bytes are UTF-8 with LF or CRLF line endings, or both.
+    private func lineFormat(for file: LineFile, at url: URL) -> TextFormat? {
+        guard mayUseLineMode(at: url, size: file.data.count) else { return nil }
         return file.listFormat
     }
 
@@ -227,6 +242,7 @@ public final class Document: NSDocument {
     @discardableResult
     public func enterLineMode() -> Bool {
         guard !isLineMode, let url = fileURL, !hasUnautosavedChanges, problem != .changedOnDisk,
+              mayUseLineMode(at: url, size: Self.fileSize(of: url)),
               let file = try? LineFile(cloneOf: url), let format = lineFormat(for: file, at: url) else { return false }
         lines = LineList(file: file)
         lineEdits = LineEdits()
