@@ -667,4 +667,23 @@ import PlainviewKit
         #expect(list.rows.expansion(ofLine: 0)!.rows > before)
         #expect(try isAligned(record, list))
     }
+
+    @Test func foldingInARecordResizesIt() async throws {
+        let list = try await makeList("{\"a\":1,\"b\":[1,2,3,4,5,6,7,8,9,10]}\n[1]\n")
+        list.expand(line: 0)
+        let record = list.expandedRecord(ofLine: 0)!
+        let before = list.rows.expansion(ofLine: 0)!.rows
+        let controller = record.editor.controller
+        #expect(controller.state.fold(atLine: 2) != nil)
+        record.editor.gutter.needsDisplay = false
+        controller.toggle(line: 2)
+        let folded = list.rows.expansion(ofLine: 0)!.rows
+        #expect(folded < before)
+        #expect(list.tableView.numberOfRows == 2 + folded - 1)
+        #expect(try isAligned(record, list))
+        // The gutter still hears of it.
+        #expect(record.editor.gutter.needsDisplay)
+        controller.toggle(line: 2)
+        #expect(list.rows.expansion(ofLine: 0)!.rows == before)
+    }
 }

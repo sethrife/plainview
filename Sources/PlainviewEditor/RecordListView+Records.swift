@@ -110,6 +110,10 @@ extension RecordListView {
             guard let self, !isClosed else { return }
             tableView.onFind?(action)
         }
+        record.onFoldChange = { [weak self, weak record] in
+            guard let self, let record, !isClosed, records[record.line] === record else { return }
+            resize(record)
+        }
         records[line] = record
         rows.expand(line: line, rows: 1)
         scrollView.contentView.addSubview(record)
@@ -151,6 +155,7 @@ extension RecordListView {
         record.onEscape = nil
         record.onFocus = nil
         record.onFind = nil
+        record.onFoldChange = nil
         record.validation?.cancel()
         record.validation = nil
         record.removeFromSuperview()

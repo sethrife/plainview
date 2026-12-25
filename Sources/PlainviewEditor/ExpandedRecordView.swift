@@ -19,11 +19,15 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
     private var focusObservation: NSKeyValueObservation?
     /// The check of the text waiting for a pause in typing, or running (`RecordListView`).
     var validation: Task<Void, Never>?
+    /// The lengths of the collapsed parts of the text, to tell when collapsing in the record changed its height.
+    private var hiddenLengths: [Int] = []
     /// Space between the border and the editor.
     static let inset: CGFloat = 1
 
     /// After every change to the text, typed or set.
     var onTextChange: (() -> Void)?
+    /// Collapsing or expanding part of the text changed how tall it is.
+    var onFoldChange: (() -> Void)?
     /// Escape in the record.
     var onEscape: (() -> Void)?
     /// The record's text view became the first responder, such as from a click in it.
@@ -47,6 +51,12 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
         editor.controller.indentWidth = indentWidth
         // The gutter keeps its collapse controls and problem dots, without numbers: the list's row has the line's.
         editor.controller.lineLabel = { _ in nil }
+        // The gutter redraws on the controller's changes; collapsing a part also changes the record's height.
+        let redrawGutter = editor.controller.onChange
+        editor.controller.onChange = { [weak self] in
+            redrawGutter?()
+            self?.controllerChanged()
+        }
         editor.gutter.ruleThickness = 28
         editor.scrollView.borderType = .noBorder
         editor.scrollView.frame = bounds.insetBy(dx: Self.inset, dy: Self.inset)
@@ -95,6 +105,13 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
             return bottom + extra <= limit
         }
         return ceil(bottom + extra)
+    }
+
+    private func controllerChanged() {
+        let lengths = editor.controller.state.hiddenRanges.map(\.length)
+        guard lengths != hiddenLengths else { return }
+        hiddenLengths = lengths
+        onFoldChange?()
     }
 
 
