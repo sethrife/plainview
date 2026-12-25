@@ -443,7 +443,7 @@ public final class Document: NSDocument {
                 return state.output
             }
             if let error {
-                self.problem = .saveFailed(error.localizedDescription)
+                if let problem = Self.problem(afterSaving: error) { self.problem = problem }
             } else if snapshot != nil, operation == .saveToOperation {
                 // A copy: the document still holds its changes, and its file is as it was.
             } else {
@@ -462,6 +462,13 @@ public final class Document: NSDocument {
             }
             completionHandler(error)
         }
+    }
+
+    /// What a save that failed with `error` leaves to tell the user: nothing when it was cancelled, such as by AppKit
+    /// cancelling an autosave for the user's typing, or by the user.
+    static func problem(afterSaving error: any Error) -> Problem? {
+        if let error = error as? CocoaError, error.code == .userCancelled { return nil }
+        return .saveFailed(error.localizedDescription)
     }
 
     func retrySave() {

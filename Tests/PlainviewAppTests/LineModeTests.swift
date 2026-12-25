@@ -353,6 +353,11 @@ extension AppTests {
             #expect(!document.hasUnautosavedChanges)
         }
 
+        @Test func aCancelledSaveIsNotAFailure() {
+            #expect(Document.problem(afterSaving: CocoaError(.userCancelled)) == nil)
+            #expect(Document.problem(afterSaving: CocoaError(.fileWriteNoPermission)) != nil)
+        }
+
         @Test func copyingTheDataWritesTheChanges() throws {
             let document = try open()
             document.replaceLine(2, with: "{}")
