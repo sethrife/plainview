@@ -577,4 +577,19 @@ import PlainviewKit
         list.select(line: 0)
         #expect(list.tableView(list.tableView, selectionIndexesForProposedSelection: IndexSet(integer: 1)) == IndexSet(integer: rows))
     }
+
+    @Test func copyingAChangedRecordGivesItsSavedLine() async throws {
+        let list = try await makeList()
+        list.expand(line: 1)
+        list.expandedRecord(ofLine: 1)!.text = "[\n  2,\n  3\n]"
+        let rows = list.rows.expansion(ofLine: 1)!.rows
+        list.tableView.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
+        #expect(list.copiedText() == "[2,3]")
+        list.tableView.selectRowIndexes(IndexSet(0..<(rows + 2)), byExtendingSelection: false)
+        #expect(list.copiedText() == "{\"a\":1,\"b\":[1,2]}\n[2,3]\n")
+        // Invalid: joined, as it would be saved.
+        list.expandedRecord(ofLine: 1)!.text = "[\n  2,"
+        list.tableView.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
+        #expect(list.copiedText() == "[ 2,")
+    }
 }

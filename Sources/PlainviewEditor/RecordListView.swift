@@ -595,8 +595,10 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     /// The selected lines, with their changes. A run of unchanged rows is copied as one slice of the file,
     /// with the line ends between its rows, `\r\n` or `\n`; a run with a changed row is its rows' texts joined
     /// with `\n`, and runs apart are joined with `\n`. Nil when that is more than `limit` bytes in all.
+    /// Changed expanded records count as changed lines, copied as they would be saved (`expandedSavedLines()`).
     public func copiedText(limit: Int = copyLimit) -> String? {
-        let changed = edits.changedLines
+        let saved = records.isEmpty ? [:] : expandedSavedLines()
+        let changed = saved.isEmpty ? edits.changedLines : Set(edits.changedLines).union(saved.keys).sorted()
         let runs = selectedLines.rangeView.map { run in
             (lines: run, isChanged: Self.contains(changed, anyOf: run))
         }
@@ -606,7 +608,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
                 // Checked on every row, so a huge selection, such as Select All, is refused without measuring it all.
                 size += run.lines.count - 1
                 for line in run.lines {
-                    size += edits.replaced[line]?.utf8.count ?? lines.byteRange(ofLine: line).count
+                    size += (saved[line] ?? edits.replaced[line])?.utf8.count ?? lines.byteRange(ofLine: line).count
                     if size > limit { return nil }
                 }
             } else {
@@ -616,7 +618,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         }
         return runs.map { run in
             guard run.isChanged else { return String(decoding: lines.file.data[bytes(of: run.lines)], as: UTF8.self) }
-            return run.lines.map { edits.text(ofLine: $0, in: lines) }.joined(separator: "\n")
+            return run.lines.map { saved[$0] ?? edits.text(ofLine: $0, in: lines) }.joined(separator: "\n")
         }.joined(separator: "\n")
     }
 
