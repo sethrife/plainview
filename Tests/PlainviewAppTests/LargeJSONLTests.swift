@@ -756,5 +756,305 @@ extension AppTests {
             utf16.append(Self.contents(clean: true).data(using: .utf16LittleEndian)!)
             #expect(try !open(utf16, name: "wide.txt").1.status.canChooseType)
         }
+
+        // MARK: Expanded records
+
+        func list(_ window: DocumentWindowController) async throws -> RecordListView {
+            let list = try #require(window.surface as? RecordListView)
+            #expect(await waitUntil { list.lines.isComplete })
+            return list
+        }
+
+        /// Ends the current event. The undo manager groups by event and closes its group when the run loop turns,
+        /// which never happens between calls in a test, so without this, separate actions would share one undo step.
+        func endEvent() { RunLoop.current.run(until: Date()) }
+
+        func saved(_ document: Document) async {
+            await withCheckedContinuation { done in document.saveNow { done.resume() } }
+        }
+
+        func savedLine(_ document: Document, _ n: Int) throws -> String {
+            String(try String(contentsOf: try #require(document.fileURL), encoding: .utf8)
+                .split(separator: "\n", omittingEmptySubsequences: false)[n])
+        }
+
+        @Test func editingARecordSavesOneLine() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.expandRecord(line: 3)
+            list.expandedRecord(ofLine: 3)!.text = "{\"id\":3}"
+            #expect(document.hasUnautosavedChanges)
+            await saved(document)
+            #expect(try savedLine(document, 3) == "{\"id\":3}")
+            #expect(try savedLine(document, 4) == Self.record(4))
+            #expect(list.expandedRecord(ofLine: 3) != nil)   // still expanded after the save
+            #expect(!document.hasUnautosavedChanges)
+        }
+
+        @Test func collapsingAChangedRecordChangesTheLineAndUndoes() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.expandRecord(line: 1)
+            endEvent()
+            list.expandedRecord(ofLine: 1)!.text = "{\n  \"id\": 1\n}"
+            window.collapseRecord(line: 1)
+            endEvent()
+            #expect(document.lineEdits.replaced[1] == "{\"id\":1}")
+            #expect(list.edits == document.lineEdits)
+            #expect(list.expandedRecord(ofLine: 1) == nil)
+            #expect(document.undoManager?.undoActionName == "Collapse Record")
+            document.undoManager?.undo()   // Collapse Record
+            #expect(list.expandedRecord(ofLine: 1)?.text == "{\n  \"id\": 1\n}")
+            #expect(list.expandedRecord(ofLine: 1)?.isChanged == true)
+            #expect(document.lineEdits.isEmpty)
+            #expect(list.edits.isEmpty)
+            // The restored record still holds a change.
+            #expect(document.hasUnautosavedChanges)
+            document.undoManager?.redo()
+            #expect(document.lineEdits.replaced[1] == "{\"id\":1}")
+            #expect(list.expandedRecord(ofLine: 1) == nil)
+            #expect(document.undoManager?.undoActionName == "Collapse Record")
+        }
+
+        @Test func undoKeepsEachLinesTextAcrossASave() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.expandRecord(line: 1)
+            endEvent()
+            list.expandedRecord(ofLine: 1)!.text = "{\n  \"id\": 1\n}"
+            window.collapseRecord(line: 1)
+            endEvent()
+            await saved(document)
+            #expect(try savedLine(document, 1) == "{\"id\":1}")
+            #expect(document.lineEdits.isEmpty)
+            document.undoManager?.undo()   // Collapse Record: the line's text before it, against the new file
+            #expect(document.lineEdits.replaced[1] == Self.record(1))
+            #expect(list.expandedRecord(ofLine: 1)?.text == "{\n  \"id\": 1\n}")
+            document.undoManager?.redo()
+            // Collapsed again into what the new file holds: nothing is left to save.
+            #expect(document.lineEdits.isEmpty)
+            #expect(list.expandedRecord(ofLine: 1) == nil)
+            #expect(!document.hasUnautosavedChanges)
+        }
+
+        @Test func undoingAnExpandCollapsesIt() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.expandRecord(line: 2)
+            endEvent()
+            #expect(document.undoManager?.undoActionName == "Expand Record")
+            document.undoManager?.undo()
+            #expect(list.expandedRecord(ofLine: 2) == nil)
+            #expect(!document.hasUnautosavedChanges)
+            #expect(document.undoManager?.redoActionName == "Expand Record")
+            document.undoManager?.redo()
+            #expect(list.expandedRecord(ofLine: 2) != nil)
+            #expect(document.undoManager?.undoActionName == "Expand Record")
+        }
+
+        @Test func undoingTheExpandOfAnInvalidRecordLeavesIt() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.expandRecord(line: 2)
+            endEvent()
+            list.expandedRecord(ofLine: 2)!.text = "{"
+            document.undoManager?.undo()
+            endEvent()
+            // It can't collapse: it stays, with what was typed, and the undo stack still works.
+            #expect(list.expandedRecord(ofLine: 2)?.text == "{")
+            #expect(document.lineEdits.isEmpty)
+            list.expandedRecord(ofLine: 2)!.text = "{\"id\":2}"
+            window.collapseRecord(line: 2)
+            endEvent()
+            #expect(document.lineEdits.replaced[2] == "{\"id\":2}")
+            document.undoManager?.undo()
+            #expect(list.expandedRecord(ofLine: 2)?.text == "{\"id\":2}")
+            #expect(document.lineEdits.isEmpty)
+        }
+
+        @Test func expandingAloneLeavesTheDocumentUnedited() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            _ = try await list(window)
+            window.expandRecord(line: 0)
+            endEvent()
+            window.collapseRecord(line: 0)
+            endEvent()
+            #expect(!document.isDocumentEdited)
+            document.undoManager?.undo()
+            #expect(!document.isDocumentEdited)
+        }
+
+        @Test func typingBackWhatWasThereLeavesTheDocumentUnedited() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.expandRecord(line: 0)
+            let record = try #require(list.expandedRecord(ofLine: 0))
+            let text = record.text
+            record.text = "{}"
+            #expect(document.isDocumentEdited)
+            record.text = text
+            #expect(await waitUntil { !document.isDocumentEdited })
+        }
+
+        @Test func theMenusExpandAndCollapseTheSelectedRecord() async throws {
+            let (_, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            let expand = NSMenuItem(title: "", action: #selector(DocumentWindowController.expandRecord(_:)), keyEquivalent: "")
+            let collapse = NSMenuItem(title: "", action: #selector(DocumentWindowController.collapseRecord(_:)), keyEquivalent: "")
+            let collapseAll = NSMenuItem(title: "", action: #selector(DocumentWindowController.collapseAll(_:)), keyEquivalent: "")
+            list.select(line: 4)
+            #expect(window.validateMenuItem(expand))
+            #expect(!window.validateMenuItem(collapse))
+            #expect(!window.validateMenuItem(collapseAll))
+            window.expandRecord(expand)
+            #expect(list.expandedRecord(ofLine: 4) != nil)
+            #expect(!window.validateMenuItem(expand))
+            #expect(window.validateMenuItem(collapse))
+            #expect(window.validateMenuItem(collapseAll))
+            window.collapseRecord(collapse)
+            #expect(list.expandedRecord(ofLine: 4) == nil)
+            // Format, Expand All and the commands stay off.
+            for action in [#selector(DocumentWindowController.formatDocument(_:)),
+                           #selector(DocumentWindowController.expandAll(_:))] {
+                #expect(!window.isAvailable(action), "\(action)")
+            }
+        }
+
+        @Test func expandRecordIsOffForABlankLine() async throws {
+            let (_, window) = try open()   // line 3 is blank
+            let list = try await list(window)
+            let expand = NSMenuItem(title: "", action: #selector(DocumentWindowController.expandRecord(_:)), keyEquivalent: "")
+            list.select(line: 2)
+            #expect(!window.validateMenuItem(expand))
+        }
+
+        @Test func theListsButtonsAndKeysExpandAndCollapseAsUndoSteps() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            list.select(line: 5)
+            #expect(list.tableView.handle(key: .right))
+            endEvent()
+            #expect(list.expandedRecord(ofLine: 5) != nil)
+            #expect(document.undoManager?.undoActionName == "Expand Record")
+            #expect(list.tableView.handle(key: .left))
+            endEvent()
+            #expect(list.expandedRecord(ofLine: 5) == nil)
+            #expect(document.undoManager?.undoActionName == "Collapse Record")
+        }
+
+        @Test func collapseAllCollapsesValidRecords() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.expandRecord(line: 0)
+            endEvent()
+            window.expandRecord(line: 1)
+            endEvent()
+            window.expandRecord(line: 2)
+            endEvent()
+            list.expandedRecord(ofLine: 1)!.text = "{"
+            list.expandedRecord(ofLine: 2)!.text = "{\"id\":2}"
+            window.collapseAll(nil)
+            endEvent()
+            #expect(list.expandedRecord(ofLine: 0) == nil)
+            #expect(list.expandedRecord(ofLine: 1) != nil)
+            #expect(list.expandedRecord(ofLine: 2) == nil)
+            #expect(document.lineEdits.changedLines == [2])
+            // One undo step brings both back.
+            document.undoManager?.undo()
+            #expect(list.expandedLines == [0, 1, 2])
+            #expect(list.expandedRecord(ofLine: 2)?.text == "{\"id\":2}")
+            #expect(document.lineEdits.isEmpty)
+            document.undoManager?.redo()
+            #expect(list.expandedLines == [1])
+            #expect(document.lineEdits.changedLines == [2])
+        }
+
+        @Test func aChangedLineIsCheckedAgain() async throws {
+            let (_, window) = try open()   // lines 3 (blank) and 5 ({bad}) have problems
+            let list = try await list(window)
+            #expect(await waitUntil { !window.status.isChecking && window.status.totalProblems == 2 })
+            window.expandRecord(line: 0)
+            list.expandedRecord(ofLine: 0)!.text = "{\"ok\":true}"
+            window.collapseRecord(line: 0)
+            #expect(list.problems[0] == nil)
+            #expect(window.status.totalProblems == 2)
+            // A duplicate key is valid, so it collapses, with a warning.
+            window.expandRecord(line: 1)
+            list.expandedRecord(ofLine: 1)!.text = "{\"a\":1,\"a\":2}"
+            window.collapseRecord(line: 1)
+            #expect(list.expandedRecord(ofLine: 1) == nil)
+            #expect(list.problems[1]?.severity == .warning)
+            #expect(list.problems[1]?.message.hasPrefix("Line 2:") == true)
+            #expect(window.status.totalProblems == 3)
+            #expect(window.status.diagnostics?.count == 3)
+        }
+
+        @Test func anInvalidRecordSavedIsCheckedAgain() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            #expect(await waitUntil { !window.status.isChecking })
+            #expect(window.status.totalProblems == 0)
+            window.expandRecord(line: 6)
+            list.expandedRecord(ofLine: 6)!.text = "{\n\"id\":"
+            await saved(document)
+            #expect(try savedLine(document, 6) == "{ \"id\":")
+            #expect(window.status.totalProblems == 1)
+            #expect(window.status.diagnostics?.first?.message.hasPrefix("Line 7:") == true)
+            // It stays changed, so collapsing reports its problem, but the document has nothing left to save.
+            #expect(list.expandedRecord(ofLine: 6)?.isChanged == true)
+            #expect(!document.hasUnautosavedChanges)
+        }
+
+        @Test func choosingPlainTextSavesAChangedRecordFirst() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.expandRecord(line: 0)
+            list.expandedRecord(ofLine: 0)!.text = "{\n  \"id\": 0\n}"
+            document.chooseType(Document.plainTextID)
+            #expect(await waitUntil { window.surface is LargeTextView })
+            #expect(window.surface.textView.string.hasPrefix("{\"id\":0}\n" + Self.record(1) + "\n"))
+        }
+
+        @Test func closingSavesAChangedRecord() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.expandRecord(line: 0)
+            list.expandedRecord(ofLine: 0)!.text = "{\n  \"id\": 0\n}"
+            var closed = false
+            let delegate = CloseDelegate { closed = $0 }
+            // As the window's close button asks first: the document saves, then closes with its windows.
+            document.canClose(withDelegate: delegate,
+                              shouldClose: #selector(CloseDelegate.document(_:shouldClose:contextInfo:)), contextInfo: nil)
+            #expect(await waitUntil { closed })
+            #expect(try savedLine(document, 0) == "{\"id\":0}")
+            #expect(list.expandedRecord(ofLine: 0) != nil)   // the window hasn't closed yet
+        }
+
+        @Test func aDraftsTitleFollowsItsFirstLine() async throws {
+            let document = try testController.openDraft(text: Self.contents(clean: true), type: "jsonl", display: false)
+            documents.append(document)
+            let url = try #require(document.fileURL)
+            defer {
+                try? FileManager.default.removeItem(at: url)
+                try? testController.drafts.setType(nil, of: url)
+            }
+            document.makeWindowControllers()
+            let window = try #require(document.windowControllers.first as? DocumentWindowController)
+            let list = try await list(window)
+            window.expandRecord(line: 0)
+            list.expandedRecord(ofLine: 0)!.text = "{\"first\":true}"
+            window.collapseRecord(line: 0)
+            #expect(document.displayName == DraftStore.name(for: "{\"first\":true}"))
+            #expect(window.window?.title == document.displayName)
+        }
     }
+}
+
+/// Hears whether a document can close.
+private final class CloseDelegate: NSObject {
+    let done: (Bool) -> Void
+
+    init(_ done: @escaping (Bool) -> Void) { self.done = done }
+
+    @objc func document(_ document: NSDocument, shouldClose: Bool, contextInfo: UnsafeMutableRawPointer?) { done(shouldClose) }
 }

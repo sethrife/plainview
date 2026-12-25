@@ -41,6 +41,14 @@ public final class DocumentWindowController: NSWindowController {
     private var listType: String?
     /// Whether the window has closed. A save that ends afterwards, or a change of type, then changes nothing.
     private var isClosed = false
+    /// Whether the window is expanding, collapsing or restoring records in the list, rather than the user typing in one.
+    private var isChangingRecords = false
+    /// Problems the list reported while collapsing several records, of which only the first is shown.
+    private var heldProblems: [Diagnostic]?
+    /// Lines of the list checked again since they changed, which a check of the file still under way doesn't know of.
+    private var recheckedLines: Set<Int> = []
+    /// After typing in a record, whether the document matches the disk again, worked out once typing pauses.
+    private var diskComparison: Task<Void, Never>?
 
     /// The file text, when records are expanded.
     private var expandedFileText: FileText? {
@@ -218,7 +226,10 @@ public final class DocumentWindowController: NSWindowController {
         (surface as? RecordListView)?.close()
         validation?.cancel()
         validation = nil
+        diskComparison?.cancel()
+        diskComparison = nil
         lineProblems = []
+        recheckedLines = []
         status.isChecking = false
         status.goingToLine = nil
     }
@@ -260,20 +271,13 @@ public final class DocumentWindowController: NSWindowController {
                 }
                 go(to: problem)
             }
-            records.onNotice = { [weak self] notice in
-                guard let self else { return }
-                // A save problem matters more than a notice, so it stays.
-                switch source.problem {
-                case nil, .notice: source.show(notice: notice)
-                default: NSSound.beep()
-                }
-            }
+            records.onNotice = { [weak self] in self?.show(notice: $0) }
             recordEditor = records
         } else {
             recordEditor = nil
         }
         if let list = surface as? RecordListView {
-            list.edits = source.lineEdits
+            connectRecords(of: list)
             list.onSelectLine = { [weak self] _ in self?.refreshPosition() }
             list.onPendingLineChange = { [weak self] line in self?.status.goingToLine = line.map { $0 + 1 } }
             list.onScanned = { [weak self] lines in
@@ -289,6 +293,7 @@ public final class DocumentWindowController: NSWindowController {
             listType = source.chosenTypeID
         } else {
             source.onLinesSaved = nil
+            source.expandedLinesSource = nil
             source.textSource = { [unowned textView, weak self] in self?.recordEditor?.savedText ?? textView.string }
             source.textPrefixSource = { [unowned textView, weak self] length in
                 self?.recordEditor?.savedPrefix(length) ?? String(textView.string.prefix(length))
@@ -306,6 +311,29 @@ public final class DocumentWindowController: NSWindowController {
         applySettings()
         window?.initialFirstResponder = surface.focusView
         window?.makeFirstResponder(surface.focusView)
+    }
+
+    /// Shows a notice from expanding records. A save problem matters more than a notice, so it stays.
+    private func show(notice: String) {
+        switch source.problem {
+        case nil, .notice: source.show(notice: notice)
+        default: NSSound.beep()
+        }
+    }
+
+    /// Expanding and collapsing in the list go through the window, as undo steps; the document saves the changed
+    /// records' lines.
+    private func connectRecords(of list: RecordListView) {
+        list.expander = typeBundle?.recordExpander
+        list.options = { [settings] in FormatOptions(tabWidth: settings.tabWidth) }
+        list.edits = source.lineEdits
+        list.onProblem = { [weak self] in self?.showRecordProblem($0) }
+        list.onNotice = { [weak self] in self?.show(notice: $0) }
+        list.onLineChange = { [weak self] line, text in self?.lineChanged(line, to: text) }
+        list.onRecordsChange = { [weak self] in self?.recordsChanged() }
+        list.onExpandRequest = { [weak self] in self?.expandRecord(line: $0) }
+        list.onCollapseRequest = { [weak self] in self?.collapseRecord(line: $0) }
+        source.expandedLinesSource = { [weak list] in list?.expandedSavedLines() ?? [:] }
     }
 
     /// Replaces the text after the file was reloaded, keeping the caret where possible.
@@ -457,15 +485,20 @@ public final class DocumentWindowController: NSWindowController {
     }
 
     /// After a save in line mode: the list shows the new file and the changes left. The new file may have one line
-    /// fewer, whose problems go.
+    /// fewer, whose problems go. The lines written from expanded records, such as an invalid one's joined line, are
+    /// checked again.
     private func linesSaved() {
         guard !isClosed, let list = surface as? RecordListView, let lines = source.lines else { return }
         list.replaceLines(lines, edits: source.lineEdits)
         let removed = lineProblems.count { $0.line >= lines.count }
-        guard removed > 0 else { return }
-        lineProblems.removeAll { $0.line >= lines.count }
-        status.diagnostics = lineProblems.map(\.diagnostic)
-        status.totalProblems = status.totalProblems.map { max(0, $0 - removed) }
+        if removed > 0 {
+            lineProblems.removeAll { $0.line >= lines.count }
+            recheckedLines = recheckedLines.filter { $0 < lines.count }
+            status.diagnostics = lineProblems.map(\.diagnostic)
+            status.totalProblems = status.totalProblems.map { max(0, $0 - removed) }
+        }
+        recheck(lines: list.expandedLines)
+        if source.isPlainviewDraft { synchronizeWindowTitleWithDocumentName() }
     }
 
     /// Saves unsaved edits so the record list, which reads the file, can show them. Once only: a save that fails,
@@ -554,6 +587,43 @@ public final class DocumentWindowController: NSWindowController {
         list.problems = byLine
         status.diagnostics = result.problems.map(\.diagnostic)
         status.totalProblems = result.errors + result.warnings
+        // The check reads the file: lines changed since, or saved from records after it started, are checked again.
+        recheck(lines: recheckedLines.union(source.lineEdits.changedLines).sorted())
+    }
+
+    /// Checks changed lines of the list again, as they are now, replacing their problems and adjusting the count.
+    /// Blank lines are left as the check of the file found them: whether one warns depends on the lines after it.
+    private func recheck(lines changed: [Int]) {
+        guard !changed.isEmpty, let expander = typeBundle?.recordExpander, let list = surface as? RecordListView,
+              let lines = source.lines else { return }
+        recheckedLines.formUnion(changed)
+        // Until the check has counted, its result brings these in (`show(_:in:)`).
+        guard let total = status.totalProblems else { return }
+        var problems = lineProblems
+        var count = total
+        var byLine = list.problems
+        for line in changed where line < lines.count && line < list.lines.count {
+            let text = source.lineEdits.text(ofLine: line, in: lines)
+            guard !text.utf8.allSatisfy({ $0 == 0x20 || $0 == 0x09 || $0 == 0x0D }) else { continue }
+            let found = expander.validate(text).map {
+                LineProblem(line: line, diagnostic: Diagnostic(range: $0.range, severity: $0.severity,
+                                                               message: "Line \(line + 1): \($0.message)"))
+            }
+            // The problems are in line order.
+            var start = 0, end = problems.count
+            while start < end {
+                let middle = (start + end) / 2
+                if problems[middle].line < line { start = middle + 1 } else { end = middle }
+            }
+            end = problems[start...].firstIndex { $0.line > line } ?? problems.endIndex
+            count += found.count - (end - start)
+            problems.replaceSubrange(start..<end, with: found)
+            byLine[line] = found.first { $0.diagnostic.severity == .error }?.diagnostic ?? found.first?.diagnostic
+        }
+        lineProblems = problems
+        list.problems = byLine
+        status.diagnostics = problems.map(\.diagnostic)
+        status.totalProblems = max(0, count)
     }
 
     private func show(_ diagnostics: [Diagnostic]) {
@@ -593,6 +663,10 @@ public final class DocumentWindowController: NSWindowController {
     @objc func formatDocument(_ sender: Any?) { Task { await format() } }
 
     @objc func collapseAll(_ sender: Any?) {
+        if let list = surface as? RecordListView {
+            collapseRecords(list.expandedLines, actionName: "Collapse All Records")
+            return
+        }
         // An invalid record stays expanded with its problem shown, so collapsing code would hide it.
         guard recordEditor?.collapseAll() != false else { return }
         (surface as? EditorView)?.controller.collapseAll()
@@ -600,11 +674,21 @@ public final class DocumentWindowController: NSWindowController {
 
     @objc func expandAll(_ sender: Any?) { (surface as? EditorView)?.controller.expandAll() }
 
+    /// Expands the record at the caret, or in the list, the selected line's.
     @objc func expandRecord(_ sender: Any?) {
+        if let list = surface as? RecordListView {
+            if let line = list.selectedLine { expandRecord(line: line) }
+            return
+        }
         recordEditor?.expandRecord(at: surface.textView.selectedRange().location)
     }
 
+    /// Collapses the record at the caret, or in the list, the selected line's.
     @objc func collapseRecord(_ sender: Any?) {
+        if let list = surface as? RecordListView {
+            if let line = list.selectedLine { collapseRecord(line: line) }
+            return
+        }
         recordEditor?.collapseRecord(at: surface.textView.selectedRange().location)
     }
 
@@ -614,15 +698,174 @@ public final class DocumentWindowController: NSWindowController {
     }
 
     func isAvailable(_ action: Selector?) -> Bool {
+        if let list = surface as? RecordListView { return isAvailable(action, in: list) }
         switch action {
-        case #selector(formatDocument(_:)): bundle?.formatter != nil
-        case #selector(collapseAll(_:)): bundle?.grammar != nil || recordEditor?.records.isEmpty == false
-        case #selector(expandAll(_:)): bundle?.grammar != nil
-        case #selector(expandRecord(_:)): bundle?.recordExpander != nil && !caretIsInRecord
-        case #selector(collapseRecord(_:)): caretIsInRecord
-        case #selector(goToLine(_:)): !(surface is LargeTextView) && window?.attachedSheet == nil
-        default: true
+        case #selector(formatDocument(_:)): return bundle?.formatter != nil
+        case #selector(collapseAll(_:)): return bundle?.grammar != nil || recordEditor?.records.isEmpty == false
+        case #selector(expandAll(_:)): return bundle?.grammar != nil
+        case #selector(expandRecord(_:)): return bundle?.recordExpander != nil && !caretIsInRecord
+        case #selector(collapseRecord(_:)): return caretIsInRecord
+        case #selector(goToLine(_:)): return !(surface is LargeTextView) && window?.attachedSheet == nil
+        default: return true
         }
+    }
+
+    /// In the list, the record commands work on the selected line when they would do something. Format and Expand All
+    /// are off, as there is no `bundle`, and so are the bundle's commands (`MainMenu`).
+    private func isAvailable(_ action: Selector?, in list: RecordListView) -> Bool {
+        switch action {
+        case #selector(formatDocument(_:)), #selector(expandAll(_:)): return false
+        case #selector(collapseAll(_:)): return !list.expandedLines.isEmpty
+        case #selector(expandRecord(_:)):
+            guard list.expander != nil, let line = list.selectedLine, list.expandedRecord(ofLine: line) == nil,
+                  let lines = source.lines, line < lines.count else { return false }
+            return !source.lineEdits.text(ofLine: line, in: lines).allSatisfy(\.isWhitespace)
+        case #selector(collapseRecord(_:)): return list.selectedLine.flatMap(list.expandedRecord(ofLine:)) != nil
+        case #selector(goToLine(_:)): return window?.attachedSheet == nil
+        default: return true
+        }
+    }
+
+    // MARK: Records in the list
+
+    /// A record collapsed in the list: its line's text before, and the record as it was, to undo the collapse.
+    private struct CollapsedRecord {
+        let line: Int
+        let lineText: String
+        let original: String
+        let text: String
+        let isChanged: Bool
+    }
+
+    /// Expands a record in the list, as one undo step that collapses it again.
+    func expandRecord(line: Int) {
+        guard let list = surface as? RecordListView, changingRecords({ list.expand(line: line) }) else { return }
+        source.undoManager?.registerUndo(withTarget: self) { $0.collapseRecords([line], actionName: "Expand Record") }
+        source.undoManager?.setActionName("Expand Record")
+        source.linesMayMatchDisk()
+    }
+
+    /// Collapses a record in the list, as one undo step that restores it, and the line's text before.
+    func collapseRecord(line: Int) {
+        collapseRecords([line], actionName: "Collapse Record")
+    }
+
+    /// Collapses the records that can, as one undo step that restores them, with their lines' text before. An invalid
+    /// record stays expanded, and the first one's problem shows. Nothing collapsed makes no undo step.
+    @discardableResult
+    private func collapseRecords(_ lines: [Int], actionName: String) -> Bool {
+        guard let list = surface as? RecordListView, let fileLines = source.lines else { return false }
+        var collapsed: [CollapsedRecord] = []
+        heldProblems = []
+        for line in lines {
+            guard let record = list.expandedRecord(ofLine: line), line < fileLines.count else { continue }
+            let before = CollapsedRecord(line: line, lineText: source.lineEdits.text(ofLine: line, in: fileLines),
+                                         original: record.original, text: record.text, isChanged: record.isChanged)
+            if changingRecords({ list.collapse(line: line) }) { collapsed.append(before) }
+        }
+        let problem = heldProblems?.first
+        heldProblems = nil
+        if !collapsed.isEmpty {
+            let undo = source.undoManager
+            undo?.beginUndoGrouping()
+            undo?.registerUndo(withTarget: self) { $0.restoreRecords(collapsed, actionName: actionName) }
+            undo?.setActionName(actionName)
+            undo?.endUndoGrouping()
+            source.linesMayMatchDisk()
+        }
+        if let problem { showRecordProblem(problem) }
+        return !collapsed.isEmpty
+    }
+
+    /// Undoes collapsing records: each line gets its text from before again, set against the file mapped now, which a
+    /// save may have replaced since, and each record comes back as it was. Its undo collapses them again.
+    private func restoreRecords(_ collapsed: [CollapsedRecord], actionName: String) {
+        guard let list = surface as? RecordListView, let lines = source.lines else { return }
+        var restored: [Int] = []
+        var changed = false
+        for record in collapsed where record.line < lines.count {
+            if source.lineEdits.text(ofLine: record.line, in: lines) != record.lineText {
+                source.replaceLine(record.line, with: record.lineText)
+                changed = true
+            }
+            if changingRecords({ list.restore(line: record.line, original: record.original, text: record.text,
+                                              isChanged: record.isChanged) }) {
+                restored.append(record.line)
+                changed = changed || record.isChanged
+            }
+        }
+        list.edits = source.lineEdits
+        recheck(lines: collapsed.map(\.line))
+        if !restored.isEmpty {
+            let undo = source.undoManager
+            undo?.beginUndoGrouping()
+            undo?.registerUndo(withTarget: self) { $0.collapseRecords(restored, actionName: actionName) }
+            undo?.setActionName(actionName)
+            undo?.endUndoGrouping()
+        }
+        // A restored record that was changed is a change to save, unless it would be saved as its line is.
+        if changed { source.textDidChange() }
+        source.linesMayMatchDisk()
+        if source.isPlainviewDraft { synchronizeWindowTitleWithDocumentName() }
+    }
+
+    /// Runs the window's own expanding, collapsing or restoring, which isn't typing (`recordsChanged()`).
+    private func changingRecords(_ change: () -> Bool) -> Bool {
+        isChangingRecords = true
+        defer { isChangingRecords = false }
+        return change()
+    }
+
+    /// A record was expanded, collapsed or restored, or its text changed. Only typing is an edit: expanding and
+    /// collapsing an unchanged record leave the document as it was, and a collapse that changes the line is an edit
+    /// through `lineChanged(_:to:)`. Typing that leaves every record to be saved as its line is no change to save,
+    /// which is worked out once typing pauses, as it collapses every changed record.
+    private func recordsChanged() {
+        guard !isChangingRecords else { return }
+        source.textDidChange()
+        diskComparison?.cancel()
+        diskComparison = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            self?.source.linesMayMatchDisk()
+        }
+    }
+
+    /// A collapse changed a line: the document keeps the change, and the line is checked again.
+    private func lineChanged(_ line: Int, to text: String) {
+        source.replaceLine(line, with: text)
+        (surface as? RecordListView)?.edits = source.lineEdits
+        recheck(lines: [line])
+        if source.isPlainviewDraft { synchronizeWindowTitleWithDocumentName() }
+    }
+
+    /// A problem from expanding or collapsing a record in the list: held while collapsing several, otherwise shown
+    /// on its line, or in its record when it is expanded.
+    private func showRecordProblem(_ problem: Diagnostic) {
+        if heldProblems != nil {
+            heldProblems?.append(problem)
+            return
+        }
+        NSSound.beep()
+        guard let list = surface as? RecordListView, let number = Self.lineNumber(in: problem.message) else { return }
+        list.select(line: number - 1)
+        guard let record = list.expandedRecord(ofLine: number - 1) else {
+            window?.makeFirstResponder(list.focusView)
+            return
+        }
+        let textView = record.editor.textView
+        let length = (textView.string as NSString).length
+        let start = min(problem.range.location, length)
+        let range = NSRange(location: start, length: min(problem.range.length, length - start))
+        window?.makeFirstResponder(textView)
+        textView.setSelectedRange(range)
+        textView.scrollRangeToVisible(range)
+    }
+
+    /// The one-based line a problem from the list names ("Line 4: …").
+    private static func lineNumber(in message: String) -> Int? {
+        guard message.hasPrefix("Line "), let colon = message.firstIndex(of: ":") else { return nil }
+        return Int(message[message.index(message.startIndex, offsetBy: 5)..<colon])
     }
 
     func run(_ command: BundleCommand) async {
