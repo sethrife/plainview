@@ -12,6 +12,12 @@ private func context(_ header: String, _ original: String) -> RecordContext {
     return context
 }
 
+/// The row back from expanding `row` with `header`, collapsed unchanged.
+private func roundTrip(_ row: String, header: String) throws -> String {
+    let ctx = context(header, row)
+    return try expander.collapse(try expander.expand(row, context: ctx, options: options), context: ctx)
+}
+
 @Suite struct CSVRecordExpanderTests {
     @Test func expandsWithValuesLinedUp() throws {
         let row = "42,Ada Lovelace,\"London, UK\",ada@example.com"
@@ -112,6 +118,88 @@ private func context(_ header: String, _ original: String) -> RecordContext {
         #expect(try expander.collapse("1: a\n2: b", context: .none) == "a,b")
         #expect(try expander.expand("a,b", options: options) == "1: a\n2: b")
         #expect(try expander.collapse("1: a\n2: b") == "a,b")
+    }
+
+    @Test func quotesAndLineBreaksBeforeACombiningMarkSurviveARoundTrip() throws {
+        #expect(CSVRecordExpander.shown("\"\u{301}x") == "\"\"\"\u{301}x\"")
+        #expect(try CSVRecordExpander.unquoted("\"\"\"\u{301}x\"", at: 0) == "\"\u{301}x")
+        #expect(CSVRecordExpander.lines(of: "a\n\u{301}b\r\n\u{301}c") == ["a", "\u{301}b", "\u{301}c"])
+        #expect(CSVRecordExpander.label(0, in: ["a\n\u{301}b"]) == "a \u{301}b")
+        for row in ["1,\"a\"\"\u{301}b\"", "1,\"\"\"\u{301}x\"", "1,\"x\n\u{301}y\""] {
+            #expect(try roundTrip(row, header: "a,b") == row, "\(row.debugDescription)")
+        }
+        let ctx = context("a,b", "1,2")
+        #expect(try expander.collapse("a: 1\nb: a\"\u{301}b", context: ctx) == "1,\"a\"\"\u{301}b\"")
+    }
+
+    @Test func emptyingTheOnlyFieldGivesTwoQuotes() throws {
+        #expect(try expander.collapse("name:", context: context("name", "Ada")) == "\"\"")
+    }
+
+    @Test func unchangedFieldsKeepTheirLineBreaks() throws {
+        let row = "1,\"x\r\ny\""
+        let ctx = context("a,b", row)
+        let expanded = try expander.expand(row, context: ctx, options: options)
+        #expect(expanded == "a: 1\nb: x\n   y")
+        let edited = expanded.replacingOccurrences(of: "a: 1", with: "a: 2")
+        #expect(try expander.collapse(edited, context: ctx) == "2,\"x\r\ny\"")
+        #expect(try expander.collapse(edited, context: context("a,b", "1,\"x\ry\"")) == "2,\"x\ry\"")
+    }
+
+    @Test func valuesStartingWithACombiningMarkSurviveARoundTrip() throws {
+        for row in ["1,\u{301}x", "1,\"\u{FE0F}\"", "1,\"x\n\u{301}y\"", "1,\u{200D}", "\u{301},\"\n\u{301}\""] {
+            #expect(try roundTrip(row, header: "a,b") == row, "\(row.debugDescription)")
+        }
+        #expect(try roundTrip("1,2", header: "a,\u{301}") == "1,2")
+        #expect(try expander.collapse("a: 1\nb: \u{301}x", context: context("a,b", "1,2")) == "1,\u{301}x")
+    }
+
+    @Test func problemOffsetsCountCRLF() {
+        #expect(throws: Diagnostic(range: NSRange(location: 12, length: 2), message: "This row has only 2 fields.")) {
+            try expander.collapse("a: 1\r\nb: 2\r\nzz", context: context("a,b", "1,2"))
+        }
+    }
+
+    @Test func shortBlankLinesMustBeFollowedByAContinuationLine() throws {
+        let ctx = context("a,b", "1,2")
+        #expect(throws: Diagnostic(range: NSRange(location: 5, length: 0), message: "This line should start with \"b:\".")) {
+            try expander.collapse("a: 1\n\nb: 2", context: ctx)
+        }
+        #expect(throws: Diagnostic(range: NSRange(location: 10, length: 1), message: "This row has only 2 fields.")) {
+            try expander.collapse("a: 1\nb: 2\n ", context: ctx)
+        }
+        #expect(try expander.collapse("a: x\n\n   y\nb: 2", context: ctx) == "\"x\n\ny\",2")
+        #expect(try expander.collapse("a: x\n \n\n   y\nb: 2", context: ctx) == "\"x\n\n\ny\",2")
+        #expect(try expander.collapse("a: 1\nb: x\n   \n   y", context: ctx) == "1,\"x\n\ny\"")
+    }
+
+    @Test func continuationLinesNeverLookLikeALabelStartingWithSpaces() throws {
+        // A label of 26 spaces and ":x" would put values at column 26, where a continuation line ":x: 2" reads as that
+        // label. Values start one past the label's spaces instead, so each line reads one way only.
+        let spaces = String(repeating: " ", count: 26)
+        let header = "a,\"\(spaces):x\""
+        let row = "\"1\n:x: 2\",3"
+        let expanded = try expander.expand(row, context: context(header, row), options: options)
+        #expect(expanded == "a:" + String(repeating: " ", count: 25) + "1\n " + spaces + ":x: 2\n" + spaces + ":x: 3")
+        #expect(try roundTrip(row, header: header) == row)
+    }
+
+    @Test func labelsStartingWithManySpacesStillCollapse() throws {
+        let spaces = String(repeating: " ", count: 30)
+        for row in ["1,2", "\"1\n:z\",2", "1,\"2\n3\""] {
+            #expect(try roundTrip(row, header: "a,\"\(spaces)\"") == row, "\(row.debugDescription)")
+            #expect(try roundTrip(row, header: "a,\"\(spaces)z\"") == row, "\(row.debugDescription)")
+        }
+    }
+
+    @Test func valuesTooLongForOneFieldAreRefused() throws {
+        let ctx = context("a,b", "1,2")
+        let fits = "a: 1\nb: x" + String(repeating: "\n   y", count: CSVParser.quotedLineLimit)
+        #expect(try expander.collapse(fits, context: ctx).hasPrefix("1,\"x\n"))
+        let tooMany = "a: 1\nb: x" + String(repeating: "\n   y", count: CSVParser.quotedLineLimit + 1)
+        #expect(throws: Diagnostic(range: NSRange(location: 8, length: 1), message: "This value is too long to save in one field.")) {
+            try expander.collapse(tooMany, context: ctx)
+        }
     }
 
     @Test func validatingAnExpandedRowReportsWhatCollapsingWould() {

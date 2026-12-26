@@ -45,26 +45,40 @@ struct CSVRecordExpander: RecordExpander {
     /// The label of field `index`: its name in `labels` with line breaks as spaces, or its number when it has none.
     static func label(_ index: Int, in labels: [String]?) -> String {
         guard let labels, index < labels.count else { return "\(index + 1)" }
-        let name = labels[index].replacingOccurrences(of: "\r\n", with: " ")
-            .replacingOccurrences(of: "\r", with: " ").replacingOccurrences(of: "\n", with: " ")
+        let name = normalizedBreaks(labels[index]).replacingOccurrences(of: "\n", with: " ", options: .literal)
         return name.isEmpty ? "\(index + 1)" : name
     }
 
-    /// Where values start: after the longest label, up to `longLabel` characters, its colon and one space.
-    static func valueColumn(_ labels: [String]) -> Int { min(labels.map(\.count).max() ?? 0, longLabel) + 2 }
+    /// Where values start: after the longest label, up to `longLabel` characters, its colon and one space. Always past
+    /// the spaces a label starts with, so a label's line never starts like a continuation line.
+    static func valueColumn(_ labels: [String]) -> Int {
+        let column = min(labels.map(\.count).max() ?? 0, longLabel) + 2
+        let leadingSpaces = labels.map { $0.unicodeScalars.prefix { $0 == " " }.count }.max() ?? 0
+        return max(column, leadingSpaces + 1)
+    }
+
+    /// The spaces between a label's colon and its value.
+    static func padding(_ label: String, column: Int) -> Int { max(1, column - label.count - 1) }
 
     /// A value as shown: in quotes when spaces at its edges or a quote at its start would otherwise be lost.
     static func shown(_ value: String) -> String {
         let units = value.utf16
         let needsQuotes = units.first == 0x22 || units.first == 0x20 || units.first == 0x09
             || units.last == 0x20 || units.last == 0x09
-        return needsQuotes ? "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\"" : value
+        guard needsQuotes else { return value }
+        return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"", options: .literal) + "\""
     }
 
-    /// The lines of a value, split at `\r\n`, `\r` and `\n`.
+    /// `text` with `\r\n` and `\r` made `\n`.
+    static func normalizedBreaks(_ text: String) -> String {
+        text.replacingOccurrences(of: "\r\n", with: "\n", options: .literal)
+            .replacingOccurrences(of: "\r", with: "\n", options: .literal)
+    }
+
+    /// The lines of a value, split at `\r\n`, `\r` and `\n`, even where a combining mark follows the break.
     static func lines(of value: String) -> [String] {
-        value.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-            .components(separatedBy: "\n")
+        normalizedBreaks(value).unicodeScalars.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { String(String.UnicodeScalarView($0)) }
     }
 
     func expand(_ record: String, context: RecordContext, options: FormatOptions) throws -> String {
@@ -77,69 +91,108 @@ struct CSVRecordExpander: RecordExpander {
             let prefix = label + ":"
             let shown = Self.shown(field.value)
             guard !shown.isEmpty else { return prefix }
-            let pad = String(repeating: " ", count: max(1, column - prefix.count))
+            let pad = String(repeating: " ", count: Self.padding(label, column: column))
             return prefix + pad + Self.lines(of: shown).joined(separator: "\n" + indent)
         }.joined(separator: "\n")
     }
 
     // MARK: Collapsing
 
+    /// A line of an expanded row, matched by Unicode scalars so a combining mark after a space or a line break doesn't
+    /// hide it, and how many UTF-16 units its line break takes.
+    typealias Line = (scalars: String.UnicodeScalarView, breakLength: Int)
+
     func collapse(_ text: String, context: RecordContext) throws -> String {
-        let lines = text.components(separatedBy: "\n").map { $0.hasSuffix("\r") ? String($0.dropLast()) : $0 }
-        let count = context.original.map { parser.firstRow(in: $0).fields.count }
-            ?? context.labels?.count
-            ?? Self.numberedFieldCount(lines)
+        let lines: [Line] = text.unicodeScalars.split(separator: "\n", omittingEmptySubsequences: false).map { piece in
+            piece.last == "\r" ? (String.UnicodeScalarView(piece.dropLast()), 2) : (String.UnicodeScalarView(piece), 1)
+        }
+        let originalFields = context.original.map { parser.firstRow(in: $0).fields }
+        let count = originalFields?.count ?? context.labels?.count ?? Self.numberedFieldCount(lines)
         let labels = (0..<count).map { Self.label($0, in: context.labels) }
         let column = Self.valueColumn(labels)
-        let indent = String(repeating: " ", count: column)
 
-        var values: [(lines: [String], location: Int)] = []
+        var values: [(lines: [String], location: Int, firstLineLength: Int)] = []
         var offset = 0
-        for line in lines {
-            let length = line.utf16.count
-            defer { offset += length + 1 }
+        for (index, line) in lines.enumerated() {
+            let lineStart = offset
+            let length = String(line.scalars).utf16.count
+            offset += length + line.breakLength
             let next = values.count
-            if next < labels.count, line.hasPrefix(labels[next] + ":") {
-                let prefix = labels[next] + ":"
-                var rest = Substring(line.dropFirst(prefix.count))
-                var spaces = max(1, column - prefix.count)
+            if !values.isEmpty, Self.isContinuation(line.scalars, column: column) {
+                values[values.count - 1].lines.append(String(String.UnicodeScalarView(line.scalars.dropFirst(column))))
+            } else if next < labels.count, line.scalars.starts(with: (labels[next] + ":").unicodeScalars) {
+                var rest = line.scalars.dropFirst((labels[next] + ":").unicodeScalars.count)
+                var spaces = Self.padding(labels[next], column: column)
                 while spaces > 0, rest.first == " " {
                     rest = rest.dropFirst()
                     spaces -= 1
                 }
-                values.append(([String(rest)], offset + (line.utf16.count - rest.utf16.count)))
-            } else if !values.isEmpty, line.hasPrefix(indent) {
-                values[values.count - 1].lines.append(String(line.dropFirst(column)))
-            } else if !values.isEmpty, line.allSatisfy({ $0 == " " }) {
+                let value = String(String.UnicodeScalarView(rest))
+                let valueLength = value.utf16.count
+                values.append(([value], lineStart + length - valueLength, valueLength))
+            } else if !values.isEmpty, Self.isShortBlank(line.scalars, column: column),
+                      Self.continuationFollows(lines, after: index, column: column) {
                 values[values.count - 1].lines.append("")
             } else {
                 let message = next < labels.count ? "This line should start with \"\(labels[next]):\"."
                     : "This row has only \(labels.count) field\(labels.count == 1 ? "" : "s")."
-                throw Diagnostic(range: NSRange(location: offset, length: length), message: message)
+                throw Diagnostic(range: NSRange(location: lineStart, length: length), message: message)
             }
         }
         if values.count < labels.count {
             throw Diagnostic(range: NSRange(location: text.utf16.count, length: 0),
                              message: "The field \"\(labels[values.count])\" is missing.")
         }
-        let read = try values.map { value in try Self.unquoted(value.lines.joined(separator: "\n"), at: value.location) }
-        return parser.line(values: read, original: context.original)
+        let read = try values.enumerated().map { index, value in
+            let read = try Self.unquoted(value.lines.joined(separator: "\n"), at: value.location)
+            // A field left unchanged keeps the line breaks it had, which show as \n here.
+            if let originalFields, index < originalFields.count,
+               Self.normalizedBreaks(originalFields[index].value) == read {
+                return originalFields[index].value
+            }
+            return read
+        }
+        let fields = parser.fields(values: read, original: context.original)
+        if let index = fields.firstIndex(where: { !parser.fitsInOneField($0) }) {
+            throw Diagnostic(range: NSRange(location: values[index].location, length: values[index].firstLineLength),
+                             message: CSVParser.tooLongForOneField)
+        }
+        return CSVParser.joined(fields, separator: parser.separator)
+    }
+
+    /// A line continuing a value: it starts with `column` spaces.
+    static func isContinuation(_ line: String.UnicodeScalarView, column: Int) -> Bool {
+        line.count >= column && line.prefix(column).allSatisfy { $0 == " " }
+    }
+
+    /// An empty or spaces-only line shorter than the value column.
+    static func isShortBlank(_ line: String.UnicodeScalarView, column: Int) -> Bool {
+        line.count < column && line.allSatisfy { $0 == " " }
+    }
+
+    /// Whether a continuation line follows line `index`, after any more short blank lines.
+    static func continuationFollows(_ lines: [Line], after index: Int, column: Int) -> Bool {
+        var next = index + 1
+        while next < lines.count, isShortBlank(lines[next].scalars, column: column) { next += 1 }
+        return next < lines.count && isContinuation(lines[next].scalars, column: column)
     }
 
     /// How many fields lines labeled `1:`, `2:` and so on give, for a record without labels or its original.
-    static func numberedFieldCount(_ lines: [String]) -> Int {
+    static func numberedFieldCount(_ lines: [Line]) -> Int {
         var count = 0
-        for line in lines where line.hasPrefix("\(count + 1):") { count += 1 }
+        for line in lines where line.scalars.starts(with: "\(count + 1):".unicodeScalars) { count += 1 }
         return count
     }
 
     /// A value as typed: one in quotes loses them, with doubled quotes made single.
     static func unquoted(_ value: String, at location: Int) throws -> String {
-        guard value.hasPrefix("\"") else { return value }
-        guard value.count >= 2, value.hasSuffix("\"") else {
+        let units = value.utf16
+        guard units.first == 0x22 else { return value }
+        guard units.count >= 2, units.last == 0x22 else {
             throw Diagnostic(range: NSRange(location: location, length: 1),
                              message: "This value starts with a quote, so it must end with one.")
         }
-        return String(value.dropFirst().dropLast()).replacingOccurrences(of: "\"\"", with: "\"")
+        return String(decoding: Array(units.dropFirst().dropLast()), as: UTF16.self)
+            .replacingOccurrences(of: "\"\"", with: "\"", options: .literal)
     }
 }

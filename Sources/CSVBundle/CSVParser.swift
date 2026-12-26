@@ -11,6 +11,7 @@ public struct CSVParser: RecordFinder {
     static let unclosedQuote = "This quote is never closed."
     static let strayQuote = "A quote inside a field that doesn't start with one is kept as part of the value."
     static let textAfterQuote = "Text after a closing quote is kept as part of the value."
+    static let tooLongForOneField = "This value is too long to save in one field."
 
     static let quote: UInt16 = 0x22
     static let lf: UInt16 = 0x0A
