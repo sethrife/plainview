@@ -106,23 +106,31 @@ struct CSVFormatter: TextFormatter {
 
 enum CSVRewriter {
     /// Every row of `text` read with `reading` and written with `writing`, quoting only what needs it. A final line
-    /// break stays. Throws the first unclosed quote, naming its line.
+    /// break stays when there is a row to end. Throws the first unclosed quote, or the first value whose written form
+    /// would read back as an unclosed quote, naming its line.
     static func rewrite(_ text: String, reading: CSVParser, writing: CSVParser, keepsBlankRows: Bool) throws -> String {
         let rows = reading.rows(in: text)
         let lineIndex = LineIndex(text)
+        func problem(at range: NSRange, _ message: String) -> Diagnostic {
+            Diagnostic(range: range, message: "Line \(lineIndex.line(at: range.location) + 1): \(message)")
+        }
         var output: [String] = []
         for row in rows {
-            if let problem = row.problems.first(where: { $0.severity == .error }) {
-                throw Diagnostic(range: problem.range,
-                                 message: "Line \(lineIndex.line(at: problem.range.location) + 1): \(problem.message)")
+            if let error = row.problems.first(where: { $0.severity == .error }) {
+                throw problem(at: error.range, error.message)
             }
             if row.isBlank {
                 if keepsBlankRows { output.append("") }
                 continue
             }
-            output.append(row.fields.map { writing.written($0.value) }.joined(separator: String(writing.separator)))
+            let fields = row.fields.map { writing.written($0.value) }
+            if let index = fields.firstIndex(where: { !writing.fitsInOneField($0) }) {
+                throw problem(at: row.fields[index].range, CSVParser.tooLongForOneField)
+            }
+            output.append(CSVParser.joined(fields, separator: writing.separator))
         }
-        let ending = text.hasSuffix("\n") || text.hasSuffix("\r") ? "\n" : ""
+        let last = text.utf16.last
+        let ending = !output.isEmpty && (last == CSVParser.lf || last == CSVParser.cr) ? "\n" : ""
         return output.joined(separator: "\n") + ending
     }
 }

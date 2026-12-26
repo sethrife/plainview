@@ -79,6 +79,46 @@ private func format(_ text: String) throws -> String {
         }
     }
 
+    @Test func formatKeepsQuotesBeforeACombiningMark() throws {
+        let text = "a,b\n\"x\"\"\u{301}y\",\"\"\"\u{301}\"\n"
+        #expect(try format(text) == text)
+        let values = CSVParser(separator: ",").rows(in: try format(text)).map { $0.fields.map(\.value) }
+        #expect(values == [["a", "b"], ["x\"\u{301}y", "\"\u{301}"]])
+    }
+
+    @Test func aRowOfOneEmptyFieldStaysARow() throws {
+        #expect(try format("a\n\"\"\n") == "a\n\"\"\n")
+        #expect(try format("name\n\"\"\nBob\n") == "name\n\"\"\nBob\n")
+        let choice = try #require(CSVLanguage.csv.separatorChoice)
+        #expect(try choice.converting("a\n\"\"\n", to: ";") == "a\n\"\"\n")
+    }
+
+    @Test func theFinalLineBreakIsFoundAfterCRLFAndOnlyKeptAfterARow() throws {
+        #expect(try format("a,b\r\n") == "a,b\n")
+        #expect(try format("a,b\r") == "a,b\n")
+        #expect(try format("\n\n") == "")
+        #expect(try format("") == "")
+        let choice = try #require(CSVLanguage.csv.separatorChoice)
+        #expect(try choice.converting("a,b\r\n", to: ";") == "a;b\n")
+        #expect(try choice.converting("\n\n", to: ";") == "\n\n")
+    }
+
+    @Test func valuesTooLongForOneFieldStopFormatAndConvert() throws {
+        let long = "x\"" + String(repeating: "y", count: CSVParser.quotedLengthLimit - 2)
+        #expect(throws: Diagnostic(range: NSRange(location: 2, length: CSVParser.quotedLengthLimit),
+                                   message: "Line 2: This value is too long to save in one field.")) {
+            try format("a\n" + long + "\n")
+        }
+        let choice = try #require(CSVLanguage.csv.separatorChoice)
+        let wide = "x;" + String(repeating: "y", count: CSVParser.quotedLengthLimit - 2)
+        #expect(throws: Diagnostic(range: NSRange(location: 6, length: CSVParser.quotedLengthLimit),
+                                   message: "Line 2: This value is too long to save in one field.")) {
+            try choice.converting("a,b\n1," + wide + "\n", to: ";")
+        }
+        let fits = "x;" + String(repeating: "y", count: CSVParser.quotedLengthLimit - 3)
+        #expect(try choice.converting("a\n" + fits + "\n", to: ";") == "a\n\"" + fits + "\"\n")
+    }
+
     @Test func convertingTheSeparatorRequotesAndKeepsBlankRows() throws {
         let choice = try #require(CSVLanguage.csv.separatorChoice)
         #expect(try choice.converting("a,\"b;c\"\n\n\"1,2\",3\n", to: ";") == "a;\"b;c\"\n\n1,2;3\n")
@@ -87,7 +127,7 @@ private func format(_ text: String) throws -> String {
 
     @Test func tokensColorTheHeaderNumbersSeparatorsAndQuotes() throws {
         let tokenizer = try #require(CSVLanguage.csv.tokenizer)
-        let tokens = tokenizer.tokens(in: "id,name\n42,\"Ada\"\n", expanded: [])
+        let tokens = tokenizer.tokens(in: "id,name\n42,\"7\"\n", expanded: [])
         #expect(tokens == [
             Token(range: NSRange(location: 0, length: 2), kind: .key),
             Token(range: NSRange(location: 2, length: 1), kind: .comment),
@@ -95,8 +135,52 @@ private func format(_ text: String) throws -> String {
             Token(range: NSRange(location: 8, length: 2), kind: .number),
             Token(range: NSRange(location: 10, length: 1), kind: .comment),
             Token(range: NSRange(location: 11, length: 1), kind: .comment),
-            Token(range: NSRange(location: 15, length: 1), kind: .comment),
+            Token(range: NSRange(location: 13, length: 1), kind: .comment),
         ])
+    }
+
+    @Test func quotedHeaderNamesAreKeysAndUnclosedQuotesHaveNoClosingQuote() throws {
+        let tokenizer = try #require(CSVLanguage.csv.tokenizer)
+        let tokens = tokenizer.tokens(in: "\"id\",name\n\"x\"y,2\n\"7\",8,\"ab\"\"\n", expanded: [])
+        #expect(tokens == [
+            Token(range: NSRange(location: 0, length: 1), kind: .comment),
+            Token(range: NSRange(location: 1, length: 2), kind: .key),
+            Token(range: NSRange(location: 3, length: 1), kind: .comment),
+            Token(range: NSRange(location: 4, length: 1), kind: .comment),
+            Token(range: NSRange(location: 5, length: 4), kind: .key),
+            Token(range: NSRange(location: 10, length: 1), kind: .comment),
+            Token(range: NSRange(location: 12, length: 1), kind: .comment),
+            Token(range: NSRange(location: 14, length: 1), kind: .comment),
+            Token(range: NSRange(location: 15, length: 1), kind: .number),
+            Token(range: NSRange(location: 17, length: 1), kind: .comment),
+            Token(range: NSRange(location: 19, length: 1), kind: .comment),
+            Token(range: NSRange(location: 20, length: 1), kind: .comment),
+            Token(range: NSRange(location: 21, length: 1), kind: .number),
+            Token(range: NSRange(location: 22, length: 1), kind: .comment),
+            Token(range: NSRange(location: 23, length: 1), kind: .comment),
+        ])
+        let unclosedHeader = tokenizer.tokens(in: "\"ab", expanded: [])
+        #expect(unclosedHeader == [Token(range: NSRange(location: 0, length: 1), kind: .comment),
+                                   Token(range: NSRange(location: 1, length: 2), kind: .key)])
+    }
+
+    @Test func staleExpandedRangesDontCrash() throws {
+        let tokenizer = try #require(CSVLanguage.csv.tokenizer)
+        let header = [Token(range: NSRange(location: 0, length: 1), kind: .key),
+                      Token(range: NSRange(location: 1, length: 1), kind: .comment),
+                      Token(range: NSRange(location: 2, length: 1), kind: .key)]
+        #expect(tokenizer.tokens(in: "a,b", expanded: [NSRange(location: 10, length: 2)]) == header)
+        #expect(tokenizer.tokens(in: "a,b", expanded: [NSRange(location: NSNotFound, length: 0)]) == header)
+        let text = "a,b\na: 1\nb: 2"
+        let past = tokenizer.tokens(in: text, expanded: [NSRange(location: 4, length: 40)])
+        #expect(past == header + [Token(range: NSRange(location: 4, length: 2), kind: .key),
+                                  Token(range: NSRange(location: 7, length: 1), kind: .number),
+                                  Token(range: NSRange(location: 9, length: 2), kind: .key),
+                                  Token(range: NSRange(location: 12, length: 1), kind: .number)])
+        let overlapping = tokenizer.tokens(in: text, expanded: [NSRange(location: 4, length: 4), NSRange(location: 5, length: 2),
+                                                                 NSRange(location: 2, length: 1)])
+        #expect(overlapping.first == header.first)
+        #expect(zip(overlapping, overlapping.dropFirst()).allSatisfy { NSMaxRange($0.range) <= $1.range.location })
     }
 
     @Test func tokensColorExpandedRowsAsLabelsAndValues() throws {

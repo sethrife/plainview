@@ -1,22 +1,30 @@
 import Foundation
 import PlainviewKit
 
-/// Colors CSV: header names as keys, separators and quotes dimmed, numbers as numbers. Expanded rows show labels as keys
-/// and numeric values as numbers.
+/// Colors CSV: header names as keys, separators and quotes dimmed, unquoted numbers as numbers; quoted values keep the
+/// normal text color. Expanded rows show labels as keys and numeric values as numbers.
 struct CSVTokenizer: Tokenizer {
     let parser: CSVParser
     let firstRowIsHeader: Bool
 
+    /// Expanded ranges that start before where coloring has reached, or past the text, are skipped, and ranges running
+    /// past the text are cut at its end, so stale ranges never crash.
     func tokens(in text: String, expanded: [NSRange]) -> [Token] {
         let units = Array(text.utf16)
         var tokens: [Token] = []
         var start = 0
         var nextExpanded = 0
         while start < units.count {
-            if nextExpanded < expanded.count, start >= expanded[nextExpanded].location {
+            while nextExpanded < expanded.count,
+                  expanded[nextExpanded].location < start || expanded[nextExpanded].location >= units.count {
+                nextExpanded += 1
+            }
+            if nextExpanded < expanded.count, expanded[nextExpanded].location == start {
                 let range = expanded[nextExpanded]
-                tokens += layoutTokens(units, in: range)
-                start = CSVParser.pastLineBreak(in: units, at: NSMaxRange(range), end: units.count)
+                let end = range.length > units.count - start ? units.count : start + max(range.length, 0)
+                tokens += layoutTokens(units, from: start, to: end)
+                let atBreak = end < units.count && (units[end] == CSVParser.lf || units[end] == CSVParser.cr)
+                start = atBreak ? CSVParser.pastLineBreak(in: units, at: end, end: units.count) : end
                 nextExpanded += 1
                 continue
             }
@@ -30,34 +38,53 @@ struct CSVTokenizer: Tokenizer {
 
     private func rowTokens(_ row: CSVParser.Row, _ units: [UInt16], isHeader: Bool) -> [Token] {
         guard !row.isBlank else { return [] }
+        let unclosed = Set(row.problems.filter { $0.severity == .error }.map(\.range.location))
         var tokens: [Token] = []
+        func add(_ start: Int, _ end: Int, _ kind: TokenKind) {
+            if end > start { tokens.append(Token(range: NSRange(location: start, length: end - start), kind: kind)) }
+        }
         for (index, field) in row.fields.enumerated() {
-            if isHeader {
-                if field.range.length > 0 { tokens.append(Token(range: field.range, kind: .key)) }
-            } else if field.isQuoted {
-                tokens.append(Token(range: NSRange(location: field.range.location, length: 1), kind: .comment))
-                let closing = NSMaxRange(field.range) - 1
-                let isClosed = field.range.length >= 2 && units[closing] == CSVParser.quote
-                if isClosed, Self.isNumber(field.value) {
-                    tokens.append(Token(range: NSRange(location: field.range.location + 1, length: field.range.length - 2),
-                                        kind: .number))
+            let open = field.range.location
+            let fieldEnd = NSMaxRange(field.range)
+            if field.isQuoted {
+                let closing = unclosed.contains(open) ? nil : Self.closingQuote(units, after: open, end: fieldEnd)
+                add(open, open + 1, .comment)
+                if isHeader { add(open + 1, closing ?? fieldEnd, .key) }
+                if let closing {
+                    add(closing, closing + 1, .comment)
+                    if isHeader { add(closing + 1, fieldEnd, .key) }
                 }
-                if isClosed { tokens.append(Token(range: NSRange(location: closing, length: 1), kind: .comment)) }
+            } else if isHeader {
+                add(open, fieldEnd, .key)
             } else if Self.isNumber(field.value) {
-                tokens.append(Token(range: field.range, kind: .number))
+                add(open, fieldEnd, .number)
             }
-            if index < row.fields.count - 1 {
-                tokens.append(Token(range: NSRange(location: NSMaxRange(field.range), length: 1), kind: .comment))
-            }
+            if index < row.fields.count - 1 { add(fieldEnd, fieldEnd + 1, .comment) }
         }
         return tokens
     }
 
+    /// The quote closing the quoted field opened at `open`, skipping doubled quotes, or nil before `end`.
+    static func closingQuote(_ units: [UInt16], after open: Int, end: Int) -> Int? {
+        var i = open + 1
+        while i < end {
+            if units[i] == CSVParser.quote {
+                if i + 1 < end, units[i + 1] == CSVParser.quote {
+                    i += 2
+                    continue
+                }
+                return i
+            }
+            i += 1
+        }
+        return nil
+    }
+
     /// An expanded row: each line not starting with a space is `label: value`; lines starting with one continue a value.
-    private func layoutTokens(_ units: [UInt16], in range: NSRange) -> [Token] {
+    private func layoutTokens(_ units: [UInt16], from start: Int, to end: Int) -> [Token] {
         var tokens: [Token] = []
-        var lineStart = range.location
-        let end = NSMaxRange(range)
+        var lineStart = start
+        let end = min(end, units.count)
         while lineStart < end {
             var lineEnd = lineStart
             while lineEnd < end, units[lineEnd] != CSVParser.lf, units[lineEnd] != CSVParser.cr { lineEnd += 1 }
