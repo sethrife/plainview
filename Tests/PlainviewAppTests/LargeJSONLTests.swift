@@ -817,6 +817,48 @@ extension AppTests {
             #expect(!document.hasUnautosavedChanges)
         }
 
+        @Test func aRecordTypedBackIsNoChangeToSave() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            let list = try await list(window)
+            let data = try Data(contentsOf: try #require(document.fileURL))
+            window.expandRecord(line: 3)
+            endEvent()
+            let record = try #require(list.expandedRecord(ofLine: 3))
+            let opened = record.text
+            record.text = opened + " "
+            #expect(document.hasUnautosavedChanges)
+            record.text = opened
+            // Checked once typing pauses.
+            #expect(await waitUntil { !document.hasUnautosavedChanges })
+            window.collapseRecord(line: 3)
+            endEvent()
+            #expect(document.lineEdits.isEmpty)
+            #expect(list.rowTextForTesting(3) == Self.spaced(3))
+            #expect(!document.hasUnautosavedChanges)
+            #expect(try Data(contentsOf: try #require(document.fileURL)) == data)
+        }
+
+        @Test func aRecordTypedBackAfterASaveGetsItsOriginalLineBack() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            let list = try await list(window)
+            let data = try Data(contentsOf: try #require(document.fileURL))
+            window.expandRecord(line: 3)
+            endEvent()
+            let record = try #require(list.expandedRecord(ofLine: 3))
+            let opened = record.text
+            record.text = opened.replacingOccurrences(of: "\"row 3\",", with: "\"row 3\"x,")   // invalid
+            await saved(document)
+            #expect(try savedLine(document, 3) != Self.spaced(3))
+            record.text = opened
+            #expect(record.isChanged)   // the file has the other line now
+            await saved(document)
+            #expect(try Data(contentsOf: try #require(document.fileURL)) == data)
+            window.collapseRecord(line: 3)
+            endEvent()
+            #expect(list.rowTextForTesting(3) == Self.spaced(3))
+            #expect(document.lineEdits.isEmpty)
+        }
+
         @Test func collapsingAChangedRecordChangesTheLineAndUndoes() async throws {
             let (document, window) = try open(Self.contents(clean: true))
             let list = try await list(window)
@@ -2672,6 +2714,108 @@ extension AppTests {
             #expect(list.rowTextForTesting(1) == Self.spaced(1))
             await window.undoNoticeCheckForTesting?.value
             #expect(document.problem == nil)
+        }
+
+        /// A whole-file step whose change adds `suffix` to every line, then a save.
+        func step(_ window: DocumentWindowController, _ document: Document, _ name: String, adding suffix: String) async {
+            await window.changeEveryLineForTesting(actionName: name) { $0 + suffix }
+            endEvent()
+            await saved(document)
+        }
+
+        @Test func onlyTheLastThreeWholeFileStepsCanBeUndone() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            for (n, suffix) in [" ", "  ", "   ", "    "].enumerated() {
+                await step(window, document, "Step \(n + 1)", adding: suffix)
+            }
+            #expect(window.heldFileStepsForTesting == 3)
+            #expect(window.releasedFileStepsForTesting == 1)
+            // Each step added to what the one before left.
+            let last = list.rowTextForTesting(0)   // 1 + 2 + 3 + 4 spaces added
+            for spaces in [6, 3, 1] {
+                document.undoManager?.undo()
+                endEvent()
+                #expect(list.rowTextForTesting(0) == String(last.dropLast(10 - spaces)))
+            }
+            let before = list.rowTextForTesting(0)
+            #expect(document.undoManager?.undoActionName == "Step 1")
+            document.undoManager?.undo()
+            endEvent()
+            #expect(list.rowTextForTesting(0) == before)
+            #expect(document.problem == .notice("Can't undo Step 1: Plainview keeps only the last 3 large changes, to save disk space."))
+            #expect(await waitUntil { document.undoManager?.canUndo == false && document.undoManager?.canRedo == false })
+        }
+
+        @Test func smallStepsDontCountTowardTheLimit() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            await step(window, document, "Step 1", adding: " ")
+            window.deleteLines([1, 2])
+            endEvent()
+            await step(window, document, "Step 2", adding: " ")
+            window.deleteLines([1])
+            endEvent()
+            await step(window, document, "Step 3", adding: " ")
+            #expect(window.heldFileStepsForTesting == 3)
+            #expect(window.releasedFileStepsForTesting == 0)
+            for _ in 0..<5 {
+                document.undoManager?.undo()
+                endEvent()
+            }
+            #expect(list.rowTextForTesting(1) == Self.record(1))
+            #expect(list.lineCount == Self.recordCount)
+            #expect(document.problem == nil)
+        }
+
+        @Test func undoingAndRedoingNeverHoldsMoreThanThreeSteps() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            for n in 1...5 { await step(window, document, "Step \(n)", adding: " ") }
+            #expect(window.releasedFileStepsForTesting == 2)
+            let last = list.rowTextForTesting(0)
+            for _ in 0..<3 {
+                document.undoManager?.undo()
+                endEvent()
+                #expect(window.heldFileStepsForTesting <= 3)
+            }
+            for _ in 0..<3 {
+                document.undoManager?.redo()
+                endEvent()
+                #expect(window.heldFileStepsForTesting <= 3)
+            }
+            #expect(list.rowTextForTesting(0) == last)
+            #expect(window.releasedFileStepsForTesting == 2)
+            #expect(document.problem == nil)
+        }
+
+        @Test func redoingAReleasedStepSaysSo() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            await step(window, document, "Step 1", adding: " ")
+            document.undoManager?.undo()
+            endEvent()
+            let undone = list.rowTextForTesting(0)
+            // Three other steps can't be made without clearing redo, so release it as the limit would.
+            window.releaseFileStepsForTesting()
+            document.undoManager?.redo()
+            endEvent()
+            #expect(list.rowTextForTesting(0) == undone)
+            #expect(document.problem == .notice("Can't redo Step 1: Plainview keeps only the last 3 large changes, to save disk space."))
+            #expect(await waitUntil { document.undoManager?.canUndo == false && document.undoManager?.canRedo == false })
+        }
+
+        @Test func aNoticeKeepsTheSelectedRowInView() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            let table = try #require(list.scrollView.documentView as? NSTableView)
+            window.window?.contentView?.layoutSubtreeIfNeeded()
+            list.select(line: list.lineCount - 1)
+            let row = table.selectedRow
+            #expect(table.visibleRect.contains(table.rect(ofRow: row)))
+            document.show(notice: "Line \(list.lineCount): Expected a key in double quotes.")
+            window.window?.contentView?.layoutSubtreeIfNeeded()
+            #expect(table.visibleRect.contains(table.rect(ofRow: row)))
         }
 
         @Test func formatAndCommandsAreInTheListsMenus() async throws {

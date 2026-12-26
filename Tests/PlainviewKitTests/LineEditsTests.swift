@@ -19,8 +19,6 @@ struct LineEditsTests {
         edits.delete(1..<3)
         #expect(texts(edits, file) == ["a", "d"])
         #expect(edits.baseLine(ofLine: 1) == 3)
-        #expect(edits.line(ofBaseLine: 3) == 1)
-        #expect(edits.line(ofBaseLine: 1) == nil)
         #expect(edits.changedLines.isEmpty)
         #expect(!edits.isEmpty)
     }
@@ -205,9 +203,7 @@ struct LineEditsTests {
         edits.replace(line: 1, with: "y", original: edits.original(ofLine: 1, in: file))
         #expect(edits == all)
         edits.set(line: 2, to: "z")
-        #expect(edits.isChanged(2) && edits.origin(ofLine: 2) == .list(other, 2))
-        edits.removeChange(line: 2)
-        #expect(edits == all)
+        #expect(edits.replacement(ofLine: 2) == "z" && edits.origin(ofLine: 2) == .list(other, 2))
     }
 
     @Test func anotherFilesLineKeepsItsCarriageReturnAndEnding() throws {
@@ -412,7 +408,7 @@ struct LineEditsTests {
         edits.replace(line: 1, with: "B", original: "b")
         #expect(edits.text(ofLine: 1, in: file) == "B")
         #expect(edits.text(ofLine: 2, in: file) == "c")
-        #expect(edits.isChanged(1) && !edits.isChanged(0))
+        #expect(edits.replacement(ofLine: 1) == "B" && edits.replacement(ofLine: 0) == nil)
         #expect(edits.changedLines == [1])
     }
 
@@ -423,20 +419,9 @@ struct LineEditsTests {
         #expect(edits.isEmpty)
     }
 
-    @Test func aChangeCanBeRemoved() throws {
-        var edits = LineEdits()
-        edits.replace(line: 0, with: "x", original: "a")
-        edits.set(line: 2, to: "c")
-        edits.removeChange(line: 0)
-        edits.removeChange(line: 2)
-        edits.removeChange(line: 5)   // nothing to remove
-        #expect(edits.isEmpty)
-    }
-
     @Test func setRecordsTextEqualToTheFile() {
         var edits = LineEdits()
         edits.set(line: 3, to: "same")
-        #expect(edits.isChanged(3))
         #expect(edits.changedLines == [3] && edits.replacement(ofLine: 3) == "same")
         edits.set(line: 3, to: "other")
         #expect(edits.changedLines == [3] && edits.replacement(ofLine: 3) == "other")

@@ -18,8 +18,13 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
     /// line as saved (`RecordListView.replaceLines(_:edits:)`).
     public internal(set) var original: String
     public let editor: EditorView
-    /// Whether the text was changed since the record was expanded, or since the last save that wrote it.
+    /// Whether the record would be saved as something other than `original`: its text was changed since it was
+    /// expanded, or since the last save that wrote it. Text typed back to what it was expanded with is saved as the
+    /// line it was expanded from (`opened`), which is a change only if a save wrote another line since.
     public internal(set) var isChanged: Bool
+    /// The text the record was expanded with, and the line it was expanded from, kept across saves. Nil for a record
+    /// that came back changed, as from undo, whose line before is not known.
+    public private(set) var opened: (text: String, line: String)?
     /// The record's first problem, named with its line ("Line 4: …"), or nil when it has none.
     public internal(set) var problem: Diagnostic?
     private let ownUndo = BlockableUndoManager()
@@ -49,6 +54,7 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
         self.line = line
         self.original = original
         self.isChanged = isChanged
+        opened = isChanged ? nil : (text, original)
         editor = EditorView(text: text, grammar: grammar, textView: RecordTextView(usingTextLayoutManager: true))
         super.init(frame: NSRect(x: 0, y: 0, width: 400, height: 100))
         let textView = editor.textView
@@ -162,8 +168,17 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
     public func undoManager(for view: NSTextView) -> UndoManager? { ownUndo }
 
     public func textDidChange(_ notification: Notification) {
-        isChanged = true
+        if let opened = openedLineForText { isChanged = opened != original } else { isChanged = true }
         onTextChange?()
+    }
+
+    /// The line the record was expanded from, when its text is what it was expanded with again; otherwise nil.
+    public var openedLineForText: String? {
+        guard let opened else { return nil }
+        let text = editor.textView.string
+        // Lengths first, which is cheap, as typing usually changes it.
+        guard (text as NSString).length == (opened.text as NSString).length, text == opened.text else { return nil }
+        return opened.line
     }
 
     // The editor's controller is the text view's delegate elsewhere: ask it as it would be asked.

@@ -46,6 +46,8 @@ extension RecordListView {
         let text: String
         if !record.isChanged {
             text = record.original
+        } else if let line = record.openedLineForText {
+            text = line
         } else if Self.isEmptyRecord(record.text) {
             text = ""
         } else if let expander {
@@ -295,7 +297,8 @@ extension RecordListView {
     }
 
     private func savedLine(of record: ExpandedRecordView) -> String {
-        ExpandedRecords.savedLine(text: record.text, original: record.original, isChanged: record.isChanged) { text in
+        if record.isChanged, let line = record.openedLineForText { return line }
+        return ExpandedRecords.savedLine(text: record.text, original: record.original, isChanged: record.isChanged) { text in
             if Self.isEmptyRecord(text) { return "" }
             guard let expander else { return ExpandedRecords.joined(text) }
             return try expander.collapse(text)
