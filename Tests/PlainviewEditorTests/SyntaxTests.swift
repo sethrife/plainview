@@ -1,4 +1,5 @@
 import AppKit
+import CSVBundle
 import JSONBundle
 import Testing
 import PlainviewKit
@@ -14,6 +15,12 @@ import PlainviewKit
         guard let storage = editor.textView.textContentStorage,
               let display = controller.textContentStorage(storage, textParagraphWith: paragraph) else { return nil }
         return display.attributedString.attribute(key, at: target.location - paragraph.location, effectiveRange: nil)
+    }
+
+    /// Whether `string` shows in the normal text color.
+    func isPlain(_ string: String, _ editor: EditorView) -> Bool {
+        let color = shown(.foregroundColor, string, editor)
+        return color == nil || color as? NSColor == .textColor
     }
 
     func waitUntil(_ condition: () -> Bool) async -> Bool {
@@ -86,5 +93,126 @@ import PlainviewKit
         #expect(editor.controller.diagnostics.map(\.range.location) == [7])
         editor.textView.insertText("", replacementRange: NSRange(location: 7, length: 1))
         #expect(editor.controller.diagnostics.isEmpty)
+    }
+
+    @Test func aTokenizerColorsTextWithoutAGrammar() {
+        let editor = EditorView(text: "name,age\nAda,36\n")
+        editor.controller.tokenizer = CSVLanguage.csv.tokenizer
+        #expect(shown(.foregroundColor, "name", editor) as? NSColor == TokenColors.color(for: .key))
+        #expect(shown(.foregroundColor, ",", editor) as? NSColor == TokenColors.color(for: .comment))
+        #expect(shown(.foregroundColor, "36", editor) as? NSColor == TokenColors.color(for: .number))
+        #expect(isPlain("Ada", editor))
+    }
+
+    @Test func tokenizerColorsFollowEdits() {
+        let editor = EditorView(text: "name,age\nAda,36\n")
+        editor.controller.tokenizer = CSVLanguage.csv.tokenizer
+        editor.textView.insertText("x", replacementRange: NSRange(location: ("name,age\nAda,36" as NSString).length, length: 0))
+        #expect(isPlain("36x", editor))
+        editor.controller.tokenizer = nil
+        #expect(shown(.foregroundColor, "name", editor) == nil)
+    }
+
+    @Test func expandedRangesAreColoredAsExpandedRows() {
+        let editor = EditorView(text: "id\nid: 7\n")
+        editor.controller.expandedRanges = { [NSRange(location: 3, length: 5)] }
+        editor.controller.tokenizer = CSVLanguage.csv.tokenizer
+        #expect(shown(.foregroundColor, "id:", editor) as? NSColor == TokenColors.color(for: .key))
+        #expect(shown(.foregroundColor, "7", editor) as? NSColor == TokenColors.color(for: .number))
+    }
+
+    @Test func longTextsTokenizeInTheBackground() async {
+        let editor = EditorView(text: "")
+        editor.controller.immediateParseLimit = 10
+        editor.textView.string = "name,age\nAda,36\n"
+        editor.controller.tokenizer = CSVLanguage.csv.tokenizer
+        #expect(await waitUntil { shown(.foregroundColor, "36", editor) as? NSColor == TokenColors.color(for: .number) })
+    }
+
+    @Test func tokensMoveWithEditsUntilTheBackgroundRunCatchesUp() async {
+        let editor = EditorView(text: "")
+        editor.controller.immediateParseLimit = 10
+        editor.textView.string = "name,age\nAda,36\n"
+        editor.controller.tokenizer = CSVLanguage.csv.tokenizer
+        #expect(await waitUntil { shown(.foregroundColor, "36", editor) as? NSColor == TokenColors.color(for: .number) })
+        editor.textView.insertText("Bo,1\n", replacementRange: NSRange(location: 9, length: 0))
+        // Before the new run: tokens after the edit moved, the header kept its place.
+        #expect(shown(.foregroundColor, "36", editor) as? NSColor == TokenColors.color(for: .number))
+        #expect(shown(.foregroundColor, "name", editor) as? NSColor == TokenColors.color(for: .key))
+        #expect(isPlain("1", editor))
+        #expect(await waitUntil { shown(.foregroundColor, "1", editor) as? NSColor == TokenColors.color(for: .number) })
+        #expect(shown(.foregroundColor, "36", editor) as? NSColor == TokenColors.color(for: .number))
+    }
+
+    @Test func changingTheTokenizerRecolors() {
+        let editor = EditorView(text: "a\tb,c\n1\t2,3\n")
+        editor.controller.tokenizer = CSVLanguage.csv.tokenizer
+        #expect(shown(.foregroundColor, ",", editor) as? NSColor == TokenColors.color(for: .comment))
+        #expect(isPlain("2,3", editor))
+        editor.controller.tokenizer = CSVLanguage.tsv.tokenizer
+        #expect(shown(.foregroundColor, "\t", editor) as? NSColor == TokenColors.color(for: .comment))
+        #expect(isPlain("2,3", editor))
+        #expect(shown(.foregroundColor, "1", editor) as? NSColor == TokenColors.color(for: .number))
+    }
+
+    @Test func aGrammarWinsOverATokenizer() {
+        let editor = EditorView(text: "[1, true]")
+        editor.controller.tokenizer = CSVLanguage.csv.tokenizer
+        #expect(shown(.foregroundColor, "[1", editor) as? NSColor == TokenColors.color(for: .key))
+        #expect(shown(.foregroundColor, "true", editor) as? NSColor == TokenColors.color(for: .key))
+        editor.controller.grammar = JSONLanguage().grammar
+        #expect(shown(.foregroundColor, "true", editor) as? NSColor == TokenColors.color(for: .literal))
+        #expect(isPlain(",", editor))
+        editor.textView.insertText(" ", replacementRange: NSRange(location: 1, length: 0))
+        #expect(shown(.foregroundColor, "true", editor) as? NSColor == TokenColors.color(for: .literal))
+        editor.controller.grammar = nil
+        #expect(shown(.foregroundColor, "true", editor) as? NSColor == TokenColors.color(for: .key))
+        #expect(shown(.foregroundColor, ",", editor) as? NSColor == TokenColors.color(for: .comment))
+    }
+
+    @Test func tokensFollowEditsOrGoWhenTouched() {
+        let token = Token(range: NSRange(location: 10, length: 4), kind: .number)
+        // Before the token: moves.
+        #expect(token.moved(by: NSRange(location: 2, length: 3), delta: 3)?.range == NSRange(location: 13, length: 4))
+        #expect(token.moved(by: NSRange(location: 2, length: 0), delta: -8)?.range == NSRange(location: 2, length: 4))
+        // Right before or after it: moves or stays.
+        #expect(token.moved(by: NSRange(location: 10, length: 1), delta: 1)?.range == NSRange(location: 11, length: 4))
+        #expect(token.moved(by: NSRange(location: 14, length: 1), delta: 1) == token)
+        // Inside or across it: gone.
+        #expect(token.moved(by: NSRange(location: 11, length: 1), delta: 1) == nil)
+        #expect(token.moved(by: NSRange(location: 9, length: 0), delta: -2) == nil)
+    }
+
+    @Test func editsKeepTokensSortedAndInTheText() async {
+        var generator = SystemRandomNumberGenerator()
+        let editor = EditorView(text: "")
+        editor.controller.immediateParseLimit = 0
+        editor.textView.string = String(repeating: "name,\"a\nb\",3\n1,2,3.5\n", count: 20)
+        editor.controller.tokenizer = CSVLanguage.csv.tokenizer
+        #expect(await waitUntil { !editor.controller.plainTokens.isEmpty })
+        // With no pause between them, every edit only moves the tokens.
+        for _ in 0..<200 {
+            let length = (editor.textView.string as NSString).length
+            let location = Int.random(in: 0...length, using: &generator)
+            let range = NSRange(location: location, length: Int.random(in: 0...min(3, length - location), using: &generator))
+            let insert = ["", "x", ",", "\"", "\n", "12"].randomElement(using: &generator)!
+            editor.textView.insertText(insert, replacementRange: range)
+            let tokens = editor.controller.plainTokens
+            let newLength = (editor.textView.string as NSString).length
+            #expect(zip(tokens, tokens.dropFirst()).allSatisfy { NSMaxRange($0.range) <= $1.range.location })
+            #expect(tokens.allSatisfy { $0.range.location >= 0 && NSMaxRange($0.range) <= newLength })
+        }
+    }
+
+    @Test func changedRangeCoversOnlyDifferingTokens() {
+        func token(_ location: Int, _ length: Int, _ kind: TokenKind = .number) -> Token {
+            Token(range: NSRange(location: location, length: length), kind: kind)
+        }
+        let old = [token(0, 2, .key), token(5, 1), token(9, 2)]
+        #expect(FoldingController.changedRange(from: old, to: old) == nil)
+        #expect(FoldingController.changedRange(from: old, to: [token(0, 2, .key), token(5, 2), token(9, 2)])
+                == NSRange(location: 5, length: 2))
+        #expect(FoldingController.changedRange(from: old, to: [token(0, 2, .key), token(9, 2)]) == NSRange(location: 5, length: 1))
+        #expect(FoldingController.changedRange(from: [], to: old) == NSRange(location: 0, length: 11))
     }
 }

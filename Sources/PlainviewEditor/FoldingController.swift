@@ -44,11 +44,28 @@ public final class FoldingController: NSObject {
     /// The language used for coloring and collapsing. Nil for plain text.
     public var grammar: Grammar? {
         didSet {
+            // Without a grammar, the tokenizer's colors replace the old tree's everywhere.
+            if tree != nil, grammar == nil, tokenizer != nil { refresh(NSRange(location: 0, length: lines.length)) }
             tree = nil
+            plainTokens = []
             state.setFolds([])
             parse(text: textView.string, afterEdit: false)
         }
     }
+
+    /// Colors a type without a grammar, such as CSV. Ignored while `grammar` is set.
+    public var tokenizer: (any Tokenizer)? {
+        didSet {
+            guard grammar == nil else { return }
+            parse(text: textView.string, afterEdit: false)
+        }
+    }
+
+    /// The ranges of expanded records, sorted, which `tokenizer` colors as such. Read each time it runs.
+    public var expandedRanges: () -> [NSRange] = { [] }
+
+    /// The tokenizer's tokens for the whole text, sorted. Moved by edits until it runs again.
+    private(set) var plainTokens: [Token] = []
 
     /// Problems to underline. They move with edits until new ones are set.
     public var diagnostics: [Diagnostic] = [] {
@@ -127,7 +144,12 @@ public final class FoldingController: NSObject {
     private func parse(text: String, afterEdit: Bool) {
         parseTask?.cancel()
         guard let grammar else {
-            if !afterEdit { refresh(NSRange(location: 0, length: lines.length)) }
+            if let tokenizer {
+                tokenize(text, with: tokenizer, afterEdit: afterEdit)
+            } else {
+                plainTokens = []
+                if !afterEdit { refresh(NSRange(location: 0, length: lines.length)) }
+            }
             return
         }
         if lines.length <= immediateParseLimit {
@@ -158,6 +180,60 @@ public final class FoldingController: NSObject {
         if let changed { refresh(changed) }
         if state.hiddenRanges != hiddenBefore { refresh(NSRange(location: 0, length: lines.length)) }
         onChange?()
+    }
+
+    /// `text` is the whole text when it is short enough to color at once.
+    private func tokenize(_ text: String, with tokenizer: any Tokenizer, afterEdit: Bool) {
+        if lines.length <= immediateParseLimit {
+            installTokens(tokenizer.tokens(in: text, expanded: expandedRanges()))
+            return
+        }
+        parseTask = Task { [weak self] in
+            // Waits for a pause in typing.
+            if afterEdit { try? await Task.sleep(for: .milliseconds(50)) }
+            guard !Task.isCancelled, let self else { return }
+            let (text, expanded, count) = (self.textView.string, self.expandedRanges(), self.editCount)
+            let found = await Task.detached(priority: .userInitiated) { tokenizer.tokens(in: text, expanded: expanded) }.value
+            // If the text changed meanwhile, a newer run is already waiting.
+            guard !Task.isCancelled, count == self.editCount else { return }
+            self.installTokens(found)
+        }
+    }
+
+    private func installTokens(_ new: [Token]) {
+        let changed = Self.changedRange(from: plainTokens, to: new)
+        plainTokens = new
+        if let changed { refresh(changed) }
+    }
+
+    /// The text covered by tokens that differ between `old` and `new`, or nil when none do.
+    static func changedRange(from old: [Token], to new: [Token]) -> NSRange? {
+        var start = 0
+        while start < old.count, start < new.count, old[start] == new[start] { start += 1 }
+        var oldEnd = old.count, newEnd = new.count
+        while oldEnd > start, newEnd > start, old[oldEnd - 1] == new[newEnd - 1] {
+            oldEnd -= 1
+            newEnd -= 1
+        }
+        let changed = old[start..<oldEnd] + new[start..<newEnd]
+        guard let first = changed.map(\.range.location).min(), let last = changed.map({ NSMaxRange($0.range) }).max()
+        else { return nil }
+        return NSRange(location: first, length: last - first)
+    }
+
+    /// The tokenizer's tokens that overlap `range`.
+    private func plainTokens(in range: NSRange) -> [Token] {
+        var low = 0, high = plainTokens.count
+        while low < high {
+            let middle = (low + high) / 2
+            if NSMaxRange(plainTokens[middle].range) <= range.location { low = middle + 1 } else { high = middle }
+        }
+        var found: [Token] = []
+        while low < plainTokens.count, plainTokens[low].range.location < NSMaxRange(range) {
+            found.append(plainTokens[low])
+            low += 1
+        }
+        return found
     }
 
     /// Redraws a range once the current edit has finished.
@@ -231,7 +307,7 @@ extension FoldingController: @MainActor NSTextContentStorageDelegate {
         _ textContentStorage: NSTextContentStorage, textParagraphWith range: NSRange
     ) -> NSTextParagraph? {
         guard let storage = textContentStorage.textStorage, range.length > 0 else { return nil }
-        let tokens = tree?.tokens(in: range) ?? []
+        let tokens = tree?.tokens(in: range) ?? plainTokens(in: range)
         let problems = diagnostics.filter { NSIntersectionRange($0.range, range).length > 0 }
         guard !tokens.isEmpty || !problems.isEmpty else { return nil }
 
@@ -298,11 +374,40 @@ extension FoldingController: @MainActor NSTextStorageDelegate {
         state.applyEdit(editedRange: editedRange, delta: delta, lineDelta: lines.count - linesBefore)
         if !hiddenBefore.isEmpty { refresh(NSRange(location: 0, length: lines.length)) }
         tree = tree?.edited(editedRange, delta: delta)
-        if grammar != nil {
+        if !plainTokens.isEmpty { movePlainTokens(by: editedRange, delta: delta, in: textStorage.string as NSString) }
+        if grammar != nil || tokenizer != nil {
             let text = lines.length <= immediateParseLimit ? textStorage.string : ""
             parse(text: text, afterEdit: true)
         }
         onChange?()
+    }
+}
+
+extension FoldingController {
+    /// Tokens the edit touched are dropped. TextKit redraws the edited lines itself; the rest of a dropped token that
+    /// spans lines, such as a quoted CSV header name, is redrawn here.
+    private func movePlainTokens(by editedRange: NSRange, delta: Int, in text: NSString) {
+        var lost: NSRange?
+        plainTokens = plainTokens.compactMap { token in
+            if let moved = token.moved(by: editedRange, delta: delta) { return moved }
+            let start = min(token.range.location, editedRange.location)
+            let end = max(NSMaxRange(editedRange), NSMaxRange(token.range) + delta)
+            let range = NSRange(location: start, length: end - start)
+            lost = lost.map { NSUnionRange($0, range) } ?? range
+            return nil
+        }
+        guard let lost else { return }
+        let edited = text.paragraphRange(for: editedRange)
+        if lost.location < edited.location || NSMaxRange(lost) > NSMaxRange(edited) { refresh(lost) }
+    }
+}
+
+extension Token {
+    /// Follows an edit. Nil when the edit touched the token itself.
+    func moved(by editedRange: NSRange, delta: Int) -> Token? {
+        if editedRange.location >= NSMaxRange(range) { return self }
+        guard NSMaxRange(editedRange) - delta <= range.location else { return nil }
+        return Token(range: NSRange(location: range.location + delta, length: range.length), kind: kind)
     }
 }
 
