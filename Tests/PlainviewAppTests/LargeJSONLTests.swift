@@ -1797,6 +1797,29 @@ extension AppTests {
             #expect(list.expandedRecord(ofLine: last)?.text == "{\"x\":1}")
         }
 
+        @Test func undoingADeleteAfterTheLinesChangedBehindItClearsUndoAndSaysWhy() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.expandRecord(line: 0)
+            endEvent()
+            window.deleteLines([3])
+            endEvent()
+            let lines = try #require(document.lines)
+            // As when another program writes the file while a save reads it back: the document has a line fewer
+            // than the step left, which no undo step did.
+            var edits = document.lineEdits
+            edits.delete(0..<1)
+            document.setLineEdits(edits)
+            list.replaceLines(lines, edits: document.lineEdits)
+            let count = list.lineCount
+            #expect(document.undoManager?.undoActionName == "Delete Record")
+            document.undoManager?.undo()
+            #expect(await waitUntil { document.undoManager?.canUndo == false })
+            #expect(document.undoManager?.canRedo == false)
+            #expect(document.problem == .notice("Undo isn't available because the file changed."))
+            #expect(list.lineCount == count)
+        }
+
         @Test func redoingADeleteKeepsTypingSavedSinceInARecordThatMoved() async throws {
             let (document, window) = try open(Self.contents(clean: true))
             let list = try await list(window)

@@ -1000,7 +1000,8 @@ public final class DocumentWindowController: NSWindowController {
     /// Undo takes out the lines that came and puts back those that went, kept apart from the mapped file, which a save
     /// may replace before then, with their records; every other line stays as it is then, with what was typed or
     /// collapsed into it since. Its redo does the same the other way. Undo steps run in order, so the lines are where
-    /// the step left them. `undoNotice`, asked just before the undo, gives a notice to show after it, such as when it
+    /// the step left them; if something else moved them, the undo does nothing and every undo step goes, with a notice
+    /// (`undoUnavailable()`). `undoNotice`, asked just before the undo, gives a notice to show after it, such as when it
     /// takes out changes made since; `redoNotice` the same for its redo.
     @discardableResult
     private func changeLines(_ move: LineMove, actionName: String, restoring: [RemovedRecord] = [],
@@ -1044,10 +1045,9 @@ public final class DocumentWindowController: NSWindowController {
                 return edits
             }
             guard changed else {
-                // Undo runs in order, so the lines are as the step left them; a step that can't be undone is a bug,
-                // which shouldn't go unnoticed.
-                NSSound.beep()
-                assertionFailure("\(actionName) couldn't be undone or redone: the lines aren't as it left them.")
+                // Undo steps run in order, so only a change outside them leaves the lines otherwise, such as another
+                // program writing the file while a save reads it back. No step kept can be trusted then.
+                window.undoUnavailable()
                 return
             }
             if let list = window.surface as? RecordListView { window.select(after: move.inverse, in: list, keeping: selected) }
@@ -1055,6 +1055,13 @@ public final class DocumentWindowController: NSWindowController {
         }
         undo?.setActionName(actionName)
         return true
+    }
+
+    /// An undo or redo found the lines other than its step left them: every undo step goes, and a notice says why. The
+    /// steps are cleared once the undo or redo running now has finished, as the undo manager is in the middle of it.
+    private func undoUnavailable() {
+        show(notice: "Undo isn't available because the file changed.")
+        Task { [weak self] in self?.source.undoManager?.removeAllActions() }
     }
 
     /// Asked before undoing or redoing a change to the list's lines: a notice to show afterwards, or nil.
