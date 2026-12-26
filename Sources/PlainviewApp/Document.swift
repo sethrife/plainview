@@ -1,4 +1,5 @@
 import AppKit
+import PlainviewEditor
 import PlainviewKit
 import Synchronization
 
@@ -59,6 +60,16 @@ public final class Document: NSDocument {
     /// as after keeping this version over a change on disk or trying a failed save again, until a save works: having no
     /// changes left then says nothing.
     private var isDiskUnknown = false
+
+    public override init() {
+        super.init()
+        // The window blocks it while Format runs on every line of the record list.
+        undoManager = BlockableUndoManager()
+    }
+
+    /// Changes made so far, counted as edits: the count goes up with every change to the text or the lines, undo
+    /// included, but not with a save, which leaves the text as it was, nor with a reload.
+    var editCount: Int { counts.withLock { $0.edits } }
 
     public nonisolated override var hasUnautosavedChanges: Bool { counts.withLock { $0.edits != $0.saved } }
     public nonisolated override var isDocumentEdited: Bool { hasUnautosavedChanges }

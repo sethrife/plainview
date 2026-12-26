@@ -2,6 +2,7 @@ import AppKit
 import Testing
 import PlainviewEditor
 import PlainviewKit
+import Synchronization
 @testable import PlainviewApp
 
 extension AppTests {
@@ -487,9 +488,10 @@ extension AppTests {
 
         // MARK: The window's other features
 
-        @Test func languageFeaturesAreOffForTheList() throws {
+        @Test func languageFeaturesAreOffForTheListUntilItsScanned() throws {
             let (_, window) = try open()
             #expect(window.surface is RecordListView)
+            // Format waits for every line; Expand All never works in the list.
             for action in [#selector(DocumentWindowController.formatDocument(_:)),
                            #selector(DocumentWindowController.collapseAll(_:)),
                            #selector(DocumentWindowController.expandAll(_:)),
@@ -500,7 +502,7 @@ extension AppTests {
             let menu = MainMenu(controller: testController)
             menu.updateLanguageMenu(for: window)
             #expect(menu.languageMenu.title == "JSONL")
-            #expect(menu.languageMenu.items.map(\.title) == ["Format"])
+            #expect(menu.languageMenu.items.map(\.title) == ["Format", "", "Sort Keys"])
         }
 
         @Test func languageFeaturesDoNothingIfInvokedAnyway() async throws {
@@ -508,6 +510,7 @@ extension AppTests {
             let list = try #require(window.surface as? RecordListView)
             #expect(await waitUntil { list.lines.isComplete })
             let text = list.textView.string
+            // Line 5 is invalid, so Format and Sort Keys change nothing; nothing is selected to expand or collapse.
             await window.format()
             window.collapseAll(nil)
             window.expandAll(nil)
@@ -1079,11 +1082,9 @@ extension AppTests {
             #expect(window.validateMenuItem(collapseAll))
             window.collapseRecord(collapse)
             #expect(list.expandedRecord(ofLine: 4) == nil)
-            // Format, Expand All and the commands stay off.
-            for action in [#selector(DocumentWindowController.formatDocument(_:)),
-                           #selector(DocumentWindowController.expandAll(_:))] {
-                #expect(!window.isAvailable(action), "\(action)")
-            }
+            // Expand All stays off; Format is on once the list is scanned.
+            #expect(!window.isAvailable(#selector(DocumentWindowController.expandAll(_:))))
+            #expect(window.isAvailable(#selector(DocumentWindowController.formatDocument(_:))))
         }
 
         @Test func theListsButtonsAndKeysExpandAndCollapseAsUndoSteps() async throws {
@@ -1938,6 +1939,351 @@ extension AppTests {
         @Test func addRecordBelowIsOffInTheEditor() throws {
             let (_, window) = try open("{\"a\":1}\n", name: "small.jsonl")
             #expect(!window.isAvailable(#selector(DocumentWindowController.addRecordBelow(_:))))
+        }
+
+        // MARK: Format and Sort Keys
+
+        static func spaced(_ n: Int) -> String {
+            "{ \"name\": \"row \(n)\", \"id\": \(n), \"pad\": \"" + String(repeating: "x", count: 60) + "\" }"
+        }
+
+        static func formatted(_ n: Int) -> String {
+            "{\"name\":\"row \(n)\",\"id\":\(n),\"pad\":\"" + String(repeating: "x", count: 60) + "\"}"
+        }
+
+        static func spacedContents() -> String {
+            (0..<recordCount).map(spaced).joined(separator: "\n") + "\n"
+        }
+
+        static let formatNotice = "Undoing Format also removed changes made after it. Choose Redo to bring them back."
+
+        /// Holds a change to every line at its first line until the test opens it; later lines go through.
+        final class LineGate: Sendable {
+            private let state = Mutex((started: false, isOpen: false))
+            private let gate = DispatchSemaphore(value: 0)
+
+            var hasStarted: Bool { state.withLock { $0.started } }
+
+            func open() {
+                let wasOpen = state.withLock { state in
+                    defer { state.isOpen = true }
+                    return state.isOpen
+                }
+                if !wasOpen { gate.signal() }
+            }
+
+            func pass(_ line: String) -> String {
+                let isOpen = state.withLock { state in
+                    state.started = true
+                    return state.isOpen
+                }
+                if !isOpen {
+                    gate.wait()
+                    gate.signal()   // for any other line waiting
+                }
+                return line
+            }
+
+            /// Format's change, held.
+            var format: @Sendable (String) throws -> String {
+                let expander = BundleRegistry.builtIn.bundle(id: "jsonl")!.recordExpander!
+                return { [self] line in try expander.collapse(pass(line)) }
+            }
+        }
+
+        /// Starts Format with its change held at the first line, and waits until it gets there.
+        func startHeldFormat(_ window: DocumentWindowController, gate: LineGate) async -> Task<Void, Never> {
+            let running = Task { await window.changeEveryLineForTesting(actionName: "Format", gate.format) }
+            #expect(await waitUntil { gate.hasStarted })
+            return running
+        }
+
+        @Test func formatRewritesEveryLineAsOneUndoStep() async throws {
+            var lines = (0..<Self.recordCount).map(Self.spaced)
+            lines.insert("", at: 3)
+            let (document, window) = try open(lines.joined(separator: "\n") + "\n")
+            let list = try await list(window)
+            #expect(window.isAvailable(#selector(DocumentWindowController.formatDocument(_:))))
+            await window.format()
+            endEvent()
+            #expect(list.lineCount == Self.recordCount)
+            #expect(list.rowTextForTesting(0) == Self.formatted(0))
+            #expect(await waitUntil { !window.status.isChecking })
+            #expect(window.status.totalProblems == 0)
+            #expect(window.status.work == nil)
+            #expect(document.undoManager?.undoActionName == "Format")
+            await saved(document)
+            let text = try String(contentsOf: try #require(document.fileURL), encoding: .utf8)
+            #expect(!text.contains(" \"id\"") && !text.contains("\n\n"))
+            #expect(text.hasPrefix(Self.formatted(0) + "\n"))
+            document.undoManager?.undo()
+            #expect(list.rowTextForTesting(0) == Self.spaced(0))
+            #expect(list.lineCount == Self.recordCount + 1)
+            #expect(document.problem == nil)   // nothing made after Format went
+            await saved(document)
+            #expect(try String(contentsOf: try #require(document.fileURL), encoding: .utf8) == lines.joined(separator: "\n") + "\n")
+            document.undoManager?.redo()
+            #expect(list.rowTextForTesting(0) == Self.formatted(0))
+            #expect(list.lineCount == Self.recordCount)
+        }
+
+        @Test func undoingFormatBeforeASaveReadsTheFileAgain() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            let list = try await list(window)
+            await window.format()
+            endEvent()
+            #expect(!document.lineEdits.isEmpty)
+            #expect(document.hasUnautosavedChanges)
+            document.undoManager?.undo()
+            #expect(document.lineEdits.isEmpty)
+            #expect(!document.hasUnautosavedChanges)
+            #expect(list.rowTextForTesting(5) == Self.spaced(5))
+        }
+
+        @Test func formatChangesNothingWhileALineIsInvalid() async throws {
+            let (document, window) = try open(Self.contents())   // "{bad}" on line 5
+            let list = try await list(window)
+            await window.format()
+            #expect(document.lineEdits.isEmpty)
+            #expect(list.selectedLine == 4)
+            #expect(document.undoManager?.canUndo == false)
+            #expect(!list.isReadOnly)
+            #expect(window.status.work == nil)
+        }
+
+        @Test func formatChangesNothingWhileALineIsNotValidUTF8() async throws {
+            var data = Data(Self.contents(clean: true).utf8)
+            data.append(contentsOf: [0x7B, 0x22, 0x61, 0x22, 0x3A, 0x22, 0xFF, 0x22, 0x7D, 0x0A])   // {"a":"\xFF"}
+            let (document, window) = try open(data)
+            let list = try await list(window)
+            #expect(list.lineCount == Self.recordCount + 1)
+            await window.format()
+            #expect(document.lineEdits.isEmpty)
+            #expect(list.selectedLine == Self.recordCount)
+            #expect(document.undoManager?.canUndo == false)
+        }
+
+        @Test func sortKeysRunsOnTheList() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            let list = try await list(window)
+            let command = try #require(window.commands.first { $0.id == "jsonl.sortKeys" })
+            await window.run(command)
+            endEvent()
+            #expect(list.rowTextForTesting(0).hasPrefix("{\"id\":0,\"name\":\"row 0\""))
+            #expect(document.undoManager?.undoActionName == "Sort Keys")
+        }
+
+        @Test func theListOffersOnlyCommandsThatWorkALineAtATime() async throws {
+            let (_, window) = try open(Self.contents(clean: true))
+            _ = try await list(window)
+            #expect(window.commands.map(\.id) == ["jsonl.sortKeys"])
+            let (_, small) = try open("{\"a\":1}\n", name: "small.json")
+            #expect(small.commands.count == small.bundle?.commands.count)
+            #expect(small.commands.count > 1)
+        }
+
+        @Test func formatIncludesWhatWasTypedInExpandedRecords() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.expandRecord(line: 0)
+            endEvent()
+            let record = try #require(list.expandedRecord(ofLine: 0))
+            record.editor.textView.string = "{ \"typed\" : 1 }"
+            record.editor.textView.didChangeText()
+            await window.format()
+            endEvent()
+            #expect(list.expandedLines.isEmpty)
+            #expect(list.rowTextForTesting(0) == "{\"typed\":1}")
+            // Undo brings the record back as it was, with what was typed in it.
+            document.undoManager?.undo()
+            let back = try #require(list.expandedRecord(ofLine: 0))
+            #expect(back.text == "{ \"typed\" : 1 }")
+            #expect(back.isChanged)
+            #expect(list.rowTextForTesting(1) == Self.record(1))
+            #expect(document.problem == nil)
+        }
+
+        @Test func anInvalidExpandedRecordStopsFormat() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.expandRecord(line: 2)
+            endEvent()
+            let record = try #require(list.expandedRecord(ofLine: 2))
+            record.editor.textView.string = "{\"typed\": }"
+            record.editor.textView.didChangeText()
+            await window.format()
+            #expect(list.expandedRecord(ofLine: 2) != nil)
+            #expect(list.selectedLine == 2)
+            #expect(window.window?.firstResponder === record.editor.textView)
+            #expect(document.lineEdits.isEmpty)
+            #expect(document.undoManager?.undoActionName == "Expand Record")
+        }
+
+        @Test func theListIsReadOnlyWhileFormatRuns() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            let list = try await list(window)
+            window.expandRecord(line: 1)
+            endEvent()
+            list.select(line: 1)
+            let gate = LineGate()
+            let running = await startHeldFormat(window, gate: gate)
+            #expect(window.isFormattingForTesting)
+            #expect(list.isReadOnly)
+            #expect(window.status.work?.hasPrefix("Format…") == true)
+            for action in [#selector(DocumentWindowController.delete(_:)),
+                           #selector(DocumentWindowController.addRecordBelow(_:)),
+                           #selector(DocumentWindowController.formatDocument(_:)),
+                           #selector(DocumentWindowController.expandRecord(_:)),
+                           #selector(DocumentWindowController.collapseRecord(_:)),
+                           #selector(DocumentWindowController.collapseAll(_:))] {
+                #expect(!window.isAvailable(action), "\(action)")
+            }
+            // Undo is off, so no step changes the lines under the work.
+            #expect(document.undoManager?.canUndo == false)
+            document.undoManager?.undo()
+            #expect(list.expandedRecord(ofLine: 1) != nil)
+            window.collapseRecord(line: 1)
+            #expect(list.expandedRecord(ofLine: 1) != nil)
+            gate.open()
+            await running.value
+            endEvent()
+            #expect(!window.isFormattingForTesting)
+            #expect(!list.isReadOnly)
+            #expect(window.status.work == nil)
+            #expect(list.rowTextForTesting(1) == Self.formatted(1))
+            #expect(document.undoManager?.canUndo == true)
+            #expect(window.isAvailable(#selector(DocumentWindowController.formatDocument(_:))))
+        }
+
+        @Test func reloadingWhileFormatRunsDropsIt() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            _ = try await list(window)
+            let gate = LineGate()
+            let running = await startHeldFormat(window, gate: gate)
+            try document.read(from: try #require(document.fileURL), ofType: "public.data")
+            #expect(!window.isFormattingForTesting)
+            #expect(window.status.work == nil)
+            gate.open()
+            await running.value
+            let list = try await list(window)
+            #expect(document.lineEdits.isEmpty)
+            #expect(list.rowTextForTesting(0) == Self.spaced(0))
+            #expect(!list.isReadOnly)
+            #expect(document.undoManager?.canUndo == false)
+            #expect(document.undoManager?.canRedo == false)
+        }
+
+        @Test func closingWhileFormatRunsDropsItAndItsFile() async throws {
+            let temporary = FileManager.default.temporaryDirectory
+            func formatFiles() throws -> Set<String> {
+                Set(try FileManager.default.contentsOfDirectory(atPath: temporary.path).filter {
+                    $0.hasPrefix("plainview-") && $0.hasSuffix(".jsonl")
+                })
+            }
+            let before = try formatFiles()
+            let (document, window) = try open(Self.spacedContents())
+            _ = try await list(window)
+            let gate = LineGate()
+            let running = await startHeldFormat(window, gate: gate)
+            #expect(try formatFiles().count == before.count + 1)
+            document.close()
+            gate.open()
+            await running.value
+            #expect(document.lineEdits.isEmpty)
+            #expect(try formatFiles() == before)
+        }
+
+        @Test func formatStillAppliesAfterASaveDuringIt() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            let list = try await list(window)
+            window.deleteLines([0])
+            endEvent()
+            let gate = LineGate()
+            let running = await startHeldFormat(window, gate: gate)
+            await saved(document)
+            #expect(try savedLine(document, 0) == Self.spaced(1))
+            #expect(document.lineEdits.isEmpty)
+            gate.open()
+            await running.value
+            endEvent()
+            #expect(list.rowTextForTesting(0) == Self.formatted(1))
+            #expect(document.undoManager?.undoActionName == "Format")
+            document.undoManager?.undo()
+            #expect(list.rowTextForTesting(0) == Self.spaced(1))
+            document.undoManager?.undo()
+            #expect(list.rowTextForTesting(0) == Self.spaced(0))
+        }
+
+        @Test func formatsProgressIsDroppedOnceItEnds() async throws {
+            let (_, window) = try open(Self.spacedContents())
+            _ = try await list(window)
+            await window.format()
+            // Progress hops that arrive late change nothing.
+            for _ in 0..<5 { await Task.yield() }
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(window.status.work == nil)
+        }
+
+        @Test func undoingFormatSaysWhenItRemovesChangesMadeAfterIt() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            let list = try await list(window)
+            await window.format()
+            endEvent()
+            window.expandRecord(line: 0)
+            endEvent()
+            list.expandedRecord(ofLine: 0)!.text = "{\"typed\":1}"
+            endEvent()
+            document.undoManager?.undo()   // the expand: what was typed stays in the line
+            endEvent()
+            #expect(list.rowTextForTesting(0) == "{\"typed\":1}")
+            #expect(document.undoManager?.undoActionName == "Format")
+            document.undoManager?.undo()
+            #expect(list.rowTextForTesting(0) == Self.spaced(0))
+            #expect(document.problem == .notice(Self.formatNotice))
+            document.undoManager?.redo()
+            #expect(list.rowTextForTesting(0) == "{\"typed\":1}")
+        }
+
+        @Test func undoingFormatSaysWhenItRemovesAnOpenRecordsChanges() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            let list = try await list(window)
+            await window.format()
+            endEvent()
+            window.expandRecord(line: 0)
+            endEvent()
+            list.expandedRecord(ofLine: 0)!.text = "{bad"
+            endEvent()
+            document.undoManager?.undo()   // the expand, which can't collapse an invalid record
+            endEvent()
+            #expect(list.expandedRecord(ofLine: 0) != nil)
+            document.dismissNotice()
+            #expect(document.undoManager?.undoActionName == "Format")
+            document.undoManager?.undo()
+            #expect(list.rowTextForTesting(1) == Self.spaced(1))
+            #expect(document.problem == .notice(Self.formatNotice))
+        }
+
+        @Test func undoingFormatAfterUndoingADeleteSaysNothing() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            let list = try await list(window)
+            await window.format()
+            endEvent()
+            window.deleteLines([1, 2])
+            endEvent()
+            document.undoManager?.undo()
+            endEvent()
+            document.undoManager?.undo()
+            #expect(list.rowTextForTesting(1) == Self.spaced(1))
+            #expect(document.problem == nil)
+        }
+
+        @Test func formatAndCommandsAreInTheListsMenus() async throws {
+            _ = NSApplication.shared
+            let (_, window) = try open(Self.contents(clean: true))
+            _ = try await list(window)
+            let menu = MainMenu(controller: testController)
+            menu.updateLanguageMenu(for: window)
+            #expect(menu.languageMenu.items.map(\.title) == ["Format", "", "Sort Keys"])
         }
     }
 }

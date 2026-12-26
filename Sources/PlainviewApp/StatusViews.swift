@@ -30,6 +30,9 @@ final class WindowStatus {
     var diagnostics: [Diagnostic]?
     /// Whether the record list is still checking its lines. `diagnostics` then holds the problems found so far.
     var isChecking = false
+    /// Work under way on every line, such as Format, with how far it has got ("Format… 42%"). Shown in place of
+    /// `validity`.
+    var work: String?
 
     var validity: String? {
         guard diagnostics != nil || isChecking else { return nil }
@@ -50,7 +53,12 @@ struct StatusBar: View {
 
     var body: some View {
         HStack(spacing: 14) {
-            if let validity = status.validity {
+            if let work = status.work {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text(work).lineLimit(1)
+                }
+            } else if let validity = status.validity {
                 let noProblems = status.diagnostics?.isEmpty != false
                 let isValid = noProblems && !status.isChecking
                 let hasError = status.diagnostics?.contains { $0.severity == .error } == true

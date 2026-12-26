@@ -193,3 +193,53 @@ struct LineTransformTests {
         #expect(try run(document(text), { $0 == "a" ? huge : $0 }) == "\(huge)\n\(huge)\nb\n")
     }
 }
+
+extension LineTransformTests {
+    @Test func aLineThatIsNotValidUTF8StopsItNamingTheLine() throws {
+        var data = Data("ok\nb".utf8)
+        data.append(contentsOf: [0xFF, 0xFE])
+        data.append(contentsOf: Data("d\nok\n".utf8))
+        var lines = LineList(file: try LineFile(data: data))
+        lines.scanAll()
+        let url = FileManager.default.temporaryDirectory.appending(path: "plainview-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let failure = #expect(throws: LineTransform.Failure.self) {
+            try LineTransform.write(LineDocument(lines: lines), to: url, change: { $0 })
+        }
+        #expect(failure?.line == 1)
+        #expect(failure?.diagnostic.message == "Line 2: Not valid UTF-8.")
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+        // New text is always valid, and a line of another file is checked as one of the document's file.
+        var edits = LineEdits()
+        edits.replace(line: 1, with: "fixed", original: lines.text(ofLine: 1))
+        #expect(try run(LineDocument(lines: lines, edits: edits), { $0 }) == "ok\nfixed\nok\n")
+        let other = try document("x\n").lines
+        #expect(throws: LineTransform.Failure.self) {
+            try LineTransform.write(LineDocument(lines: other, edits: .lines(of: lines, replacing: other)), to: url,
+                                    change: { $0 })
+        }
+    }
+
+    @Test func aDocumentKnowsWhetherItReadsAnotherFilesLines() throws {
+        let format = try document("a\nb\nc\n").lines
+        let same = LineDocument(lines: try document("x\n").lines, edits: .lines(of: format, replacing: try document("x\n").lines))
+        #expect(same.reads(format))
+        // Saved from it: another file with the same bytes.
+        #expect(try document("a\nb\nc\n").reads(format))
+        #expect(try document("a\nb\nc").reads(format))   // the last line's ending doesn't count
+        #expect(try !document("a\nB\nc\n").reads(format))
+        #expect(try !document("a\nb\n").reads(format))
+        // Lines deleted and put back as text.
+        var edits = same.edits
+        edits.delete(1..<2)
+        edits.insert(["b"], at: 1)
+        #expect(LineDocument(lines: same.lines, edits: edits).reads(format))
+        edits.replace(line: 1, with: "B", original: nil)
+        #expect(!LineDocument(lines: same.lines, edits: edits).reads(format))
+        // Lines of the file, but moved.
+        var moved = same.edits
+        moved.delete(0..<1)
+        moved.insert(["a"], at: 2)
+        #expect(!LineDocument(lines: same.lines, edits: moved).reads(format))
+    }
+}

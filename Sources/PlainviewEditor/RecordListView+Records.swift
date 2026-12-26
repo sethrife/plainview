@@ -99,7 +99,7 @@ extension RecordListView {
 
     /// Whether a record's text holds nothing but whitespace, line breaks included: an empty record, which collapses to
     /// a blank line ("") and has no problem.
-    nonisolated static func isEmptyRecord(_ text: String) -> Bool {
+    public nonisolated static func isEmptyRecord(_ text: String) -> Bool {
         text.utf8.allSatisfy { $0 == 0x20 || $0 == 0x09 || $0 == 0x0D || $0 == 0x0A }
     }
 

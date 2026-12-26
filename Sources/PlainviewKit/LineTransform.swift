@@ -26,7 +26,8 @@ public enum LineTransform {
     /// second has passed since it last did, but no more than a hundred times a second. Callers that update the window
     /// hop to the main actor themselves.
     ///
-    /// Throws `Failure` for the first line `change` throws a `Diagnostic` for or returns with a line feed,
+    /// Throws `Failure` for the first line that isn't valid UTF-8 ("Line N: Not valid UTF-8."), or that `change` throws
+    /// a `Diagnostic` for or returns with a line feed,
     /// `CancellationError` once `isCancelled` says so, `LineFile.Failure.tooLarge` past 4 GB, and any other error
     /// `change` throws as it is. A write that fails or is cancelled deletes what it wrote to `url`.
     public static func write(_ document: LineDocument, to url: URL, every: Int = 20_000,
@@ -139,7 +140,12 @@ public enum LineTransform {
                    change: (String) throws -> String) throws -> Int {
             for line in range {
                 if line > range.lowerBound, ContinuousClock.now >= deadline { return line }
-                let text = document.text(ofLine: line)
+                // Changing a line whose bytes aren't valid UTF-8 would replace them with U+FFFD.
+                guard let text = document.validText(ofLine: line) else {
+                    throw Failure(line: line, diagnostic: Diagnostic(
+                        range: NSRange(location: 0, length: document.text(ofLine: line).utf16.count),
+                        message: "Line \(line + 1): Not valid UTF-8."))
+                }
                 guard !LineChecker.isBlank(text) else { continue }
                 var new: String
                 do {

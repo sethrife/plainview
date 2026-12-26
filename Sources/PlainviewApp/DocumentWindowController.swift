@@ -51,6 +51,8 @@ public final class DocumentWindowController: NSWindowController {
     private var diskComparison: Task<Void, Never>?
     /// Work under way on every line of the list, such as Format, which gives the lines to read instead.
     private var lineWork: Task<Result<LineList, any Error>, Never>?
+    /// Tells the run of `lineWork` under way apart from any before it, whose results and progress are dropped.
+    private var lineWorkRun: UUID?
 
     /// The file text, when records are expanded.
     private var expandedFileText: FileText? {
@@ -239,8 +241,7 @@ public final class DocumentWindowController: NSWindowController {
         validation = nil
         diskComparison?.cancel()
         diskComparison = nil
-        lineWork?.cancel()
-        lineWork = nil
+        endLineWork()
         lineProblems = []
         recheckedLines = []
         status.isChecking = false
@@ -695,8 +696,14 @@ public final class DocumentWindowController: NSWindowController {
         window?.makeFirstResponder(surface.focusView)
     }
 
-    /// Formats the document. Does nothing if the type has no formatter.
+    /// Formats the document, or in the record list every line. Does nothing if the type has no formatter, or in the list,
+    /// no records.
     func format() async {
+        if surface is RecordListView {
+            guard let expander = typeBundle?.recordExpander else { return }
+            await changeEveryLine(actionName: "Format") { try expander.collapse($0) }
+            return
+        }
         guard let formatter = bundle?.formatter else { return }
         await transform(actionName: "Format", keepsCharacters: true) { .replace(try formatter.format($0, options: $1)) }
     }
@@ -753,17 +760,22 @@ public final class DocumentWindowController: NSWindowController {
         }
     }
 
-    /// In the list, the record commands work on the selected line when they would do something. Format and Expand All
-    /// are off, as there is no `bundle`, and so are the bundle's commands (`MainMenu`).
+    /// In the list, the record commands work on the selected line when they would do something. Format, like the
+    /// commands that work a line at a time (`canRun(_:)`), works on every line once they can all change. Expand All is
+    /// off, as there is no `bundle`.
     private func isAvailable(_ action: Selector?, in list: RecordListView) -> Bool {
         switch action {
-        case #selector(formatDocument(_:)), #selector(expandAll(_:)): return false
-        case #selector(collapseAll(_:)): return !list.expandedLines.isEmpty
+        case #selector(formatDocument(_:)): return canChangeLines(in: list) && typeBundle?.recordExpander != nil
+        case #selector(expandAll(_:)): return false
+        // Records don't change while work runs on every line.
+        case #selector(collapseAll(_:)): return lineWork == nil && !list.expandedLines.isEmpty
         case #selector(expandRecord(_:)):
             // A blank line expands as an empty record.
-            guard list.expander != nil, let line = list.selectedLine, list.expandedRecord(ofLine: line) == nil else { return false }
+            guard lineWork == nil, list.expander != nil, let line = list.selectedLine,
+                  list.expandedRecord(ofLine: line) == nil else { return false }
             return hasLine(line, in: list)
-        case #selector(collapseRecord(_:)): return list.selectedLine.flatMap(list.expandedRecord(ofLine:)) != nil
+        case #selector(collapseRecord(_:)):
+            return lineWork == nil && list.selectedLine.flatMap(list.expandedRecord(ofLine:)) != nil
         case #selector(delete(_:)):
             return canChangeLines(in: list) && !list.tableView.selectedRowIndexes.isEmpty && window?.attachedSheet == nil
         case #selector(addRecordBelow(_:)):
@@ -804,7 +816,7 @@ public final class DocumentWindowController: NSWindowController {
     /// Undoing it collapses the record as it is then, typing included: what was typed in it becomes the line's text,
     /// rather than going, and redo brings the record back as it was. Typing in a record has its own undo, in the record.
     func expandRecord(line: Int) {
-        guard let list = surface as? RecordListView, changingRecords({ list.expand(line: line) }) else { return }
+        guard lineWork == nil, let list = surface as? RecordListView, changingRecords({ list.expand(line: line) }) else { return }
         source.undoManager?.registerUndo(withTarget: self) { $0.collapseRecords([line], actionName: "Expand Record") }
         source.undoManager?.setActionName("Expand Record")
         source.linesMayMatchDisk()
@@ -819,7 +831,7 @@ public final class DocumentWindowController: NSWindowController {
     /// record stays expanded, and the first one's problem shows. Nothing collapsed makes no undo step.
     @discardableResult
     private func collapseRecords(_ lines: [Int], actionName: String) -> Bool {
-        guard let list = surface as? RecordListView else { return false }
+        guard lineWork == nil, let list = surface as? RecordListView else { return false }
         var collapsed: [CollapsedRecord] = []
         heldProblems = []
         for line in lines {
@@ -967,9 +979,11 @@ public final class DocumentWindowController: NSWindowController {
     /// Undo takes out the lines that came and puts back those that went, kept apart from the mapped file, which a save
     /// may replace before then, with their records; every other line stays as it is then, with what was typed or
     /// collapsed into it since. Its redo does the same the other way. Undo steps run in order, so the lines are where
-    /// the step left them.
+    /// the step left them. `undoNotice`, asked just before the undo, gives a notice to show after it, such as when it
+    /// takes out changes made since; `redoNotice` the same for its redo.
     @discardableResult
     private func changeLines(_ move: LineMove, actionName: String, restoring: [RemovedRecord] = [],
+                             undoNotice: LineChangeNotice? = nil, redoNotice: LineChangeNotice? = nil,
                              make: (LineEdits) -> LineEdits?) -> Bool {
         guard let list = surface as? RecordListView, let lines = source.lines, lines.isComplete,
               list.lines.file.id == lines.file.id else { return false }
@@ -994,7 +1008,9 @@ public final class DocumentWindowController: NSWindowController {
         restore(restored, in: list, notice: restored.count < restoring.count)
         let undo = source.undoManager
         undo?.registerUndo(withTarget: self) { window in
-            let changed = window.changeLines(move.inverse, actionName: actionName, restoring: removed) { edits in
+            let notice = undoNotice?(window)
+            let changed = window.changeLines(move.inverse, actionName: actionName, restoring: removed,
+                                             undoNotice: redoNotice, redoNotice: undoNotice) { edits in
                 // The lines are as the step left them, but for lines changed in place.
                 guard let lines = window.source.lines, edits.count(in: lines) == count else { return nil }
                 var edits = edits
@@ -1010,10 +1026,14 @@ public final class DocumentWindowController: NSWindowController {
                 return
             }
             if let list = window.surface as? RecordListView { window.select(after: move.inverse, in: list) }
+            if let notice { window.show(notice: notice) }
         }
         undo?.setActionName(actionName)
         return true
     }
+
+    /// Asked before undoing or redoing a change to the list's lines: a notice to show afterwards, or nil.
+    private typealias LineChangeNotice = @MainActor (DocumentWindowController) -> String?
 
     /// After lines were deleted, the line now where the first one was; after lines came back or were added, those lines.
     /// Otherwise the selection moved with its lines.
@@ -1135,13 +1155,154 @@ public final class DocumentWindowController: NSWindowController {
         if let record = list.expandedRecord(ofLine: line) { window?.makeFirstResponder(record.editor.textView) }
     }
 
+    // MARK: Format and commands in the list
+
+    var isFormattingForTesting: Bool { lineWork != nil }
+
+    /// Changes every line as Format would, with `change`, which a test may hold up.
+    func changeEveryLineForTesting(actionName: String, _ change: @escaping @Sendable (String) throws -> String) async {
+        await changeEveryLine(actionName: actionName, change)
+    }
+
+    /// Rewrites every line of the list with `change` in the background, without blank lines, into a new file, which
+    /// the document then reads every line from, as one undo step (`changeLines`). Expanded records go in as they would
+    /// be saved, and go, kept in the undo step. While it runs the list is read-only, undo is off, and the status bar
+    /// shows how far it has got. The first line `change` refuses, or that isn't valid UTF-8, is selected and its problem
+    /// shown, and nothing changes; an expanded record that is changed and invalid stops it before it starts.
+    ///
+    /// The new file is mapped from a clone and deleted at once, so nothing is left on disk and its space is freed once
+    /// neither the document nor undo reads it. Closing the window or reloading stops the work (`stopWork()`), and a
+    /// result for a document changed since it started, or for an earlier run, is dropped.
+    private func changeEveryLine(actionName: String, _ change: @escaping @Sendable (String) throws -> String) async {
+        guard let list = surface as? RecordListView, canChangeLines(in: list), let lines = source.lines else { return }
+        if let problem = firstRecordProblem(in: list) {
+            showRecordProblem(problem)
+            return
+        }
+        let before = source.lineEdits
+        var edits = before
+        for (line, saved) in list.expandedSavedLines() { edits.set(line: line, to: saved) }
+        let document = LineDocument(lines: lines, edits: edits)
+        let edited = source.editCount
+        let url = FileManager.default.temporaryDirectory.appending(path: "plainview-\(UUID().uuidString).jsonl")
+        let run = UUID()
+        lineWorkRun = run
+        list.isReadOnly = true
+        (source.undoManager as? BlockableUndoManager)?.isBlocked = true
+        status.work = "\(actionName)…"
+        window?.toolbar?.validateVisibleItems()
+        let task = Task.detached(priority: .userInitiated) { [weak self] () -> Result<LineList, any Error> in
+            defer { try? FileManager.default.removeItem(at: url) }
+            return Result {
+                // Blocks this thread, which calls `progress` and `isCancelled`.
+                let output = try LineTransform.write(document, to: url, progress: { share in
+                    let text = "\(actionName)… \(Int(share * 100))%"
+                    Task { @MainActor in self?.showProgress(text, of: run) }
+                }, isCancelled: { Task.isCancelled }, change: change)
+                // Mapped from a clone, which is deleted, as `url` is, so the lines live only as long as they are read.
+                let file = try LineFile(cloneOf: url)
+                guard file.data.count == output.size, Int(output.starts[0]) == file.bodyStart else {
+                    throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: url.path])
+                }
+                return LineList(file: file, starts: output.starts, endings: output.endings)
+            }
+        }
+        lineWork = task
+        let result = await task.value
+        // Stopped since, as by closing the window or reloading, which ended the run.
+        guard lineWorkRun == run else { return }
+        endLineWork()
+        // The document must be as it was: only a save may have happened since, which leaves the text as it was and
+        // makes its changes relative to the file it wrote.
+        guard !isClosed, surface === list, let now = source.lines, now.isComplete, list.lines.file.id == now.file.id,
+              source.editCount == edited, now.file.id != lines.file.id || source.lineEdits == before else { return }
+        switch result {
+        case .success(let new):
+            let count = source.lineEdits.count(in: now)
+            let selected = list.selectedLine
+            let notice = "Undoing \(actionName) also removed changes made after it. Choose Redo to bring them back."
+            let changed = changeLines(LineMove(removed: [0..<count], inserted: [0..<new.count]), actionName: actionName,
+                                      undoNotice: { $0.removesChanges(toEveryLine: new) ? notice : nil }) { _ in
+                LineEdits.lines(of: new, replacing: now)
+            }
+            if changed, let selected, new.count > 0 { list.select(line: min(selected, new.count - 1)) }
+        case .failure(let failure as LineTransform.Failure):
+            showRecordProblem(failure.diagnostic)
+        case .failure(is CancellationError):
+            break
+        case .failure(let error):
+            NSDocumentController.shared.presentError(error)
+        }
+    }
+
+    /// Shows how far the work on every line has got, unless it is no longer the run under way: a report can arrive
+    /// after the work ended.
+    private func showProgress(_ text: String, of run: UUID) {
+        guard lineWorkRun == run else { return }
+        status.work = text
+    }
+
+    /// Stops the work on every line, if any, and makes the list and undo work again.
+    private func endLineWork() {
+        guard lineWork != nil || lineWorkRun != nil else { return }
+        lineWork?.cancel()
+        lineWork = nil
+        lineWorkRun = nil
+        status.work = nil
+        (source.undoManager as? BlockableUndoManager)?.isBlocked = false
+        (surface as? RecordListView)?.isReadOnly = false
+        window?.toolbar?.validateVisibleItems()
+    }
+
+    /// The problem of the first expanded record that was changed and can't be collapsed, named with its line, as
+    /// collapsing it would show it.
+    private func firstRecordProblem(in list: RecordListView) -> Diagnostic? {
+        guard let expander = list.expander else { return nil }
+        for line in list.expandedLines {
+            guard let record = list.expandedRecord(ofLine: line), record.isChanged,
+                  !RecordListView.isEmptyRecord(record.text) else { continue }
+            do {
+                _ = try expander.collapse(record.text)
+            } catch let problem as Diagnostic {
+                return Diagnostic(range: problem.range, severity: problem.severity, message: "Line \(line + 1): \(problem.message)")
+            } catch {
+                return Diagnostic(range: NSRange(location: 0, length: (record.text as NSString).length),
+                                  message: "Line \(line + 1): \(error.localizedDescription)")
+            }
+        }
+        return nil
+    }
+
+    /// Whether undoing a change that made every line read `new` would take out changes made since: the lines don't all
+    /// read as `new`'s, or an expanded record on them is changed.
+    private func removesChanges(toEveryLine new: LineList) -> Bool {
+        guard let list = surface as? RecordListView, let lines = source.lines else { return false }
+        return !list.expandedSavedLines().isEmpty || !LineDocument(lines: lines, edits: source.lineEdits).reads(new)
+    }
+
     /// The one-based line a problem from the list names ("Line 4: …").
     private static func lineNumber(in message: String) -> Int? {
         guard message.hasPrefix("Line "), let colon = message.firstIndex(of: ":") else { return nil }
         return Int(message[message.index(message.startIndex, offsetBy: 5)..<colon])
     }
 
+    /// The commands the window offers: the bundle's, or in the record list, those that work a line at a time.
+    var commands: [BundleCommand] {
+        if surface is RecordListView { return typeBundle?.commands.filter { $0.lineChange != nil } ?? [] }
+        return bundle?.commands ?? []
+    }
+
+    /// Whether a command can run now: in the record list, while its lines can all be changed.
+    func canRun(_ command: BundleCommand) -> Bool {
+        if let list = surface as? RecordListView { return command.lineChange != nil && canChangeLines(in: list) }
+        return true
+    }
+
     func run(_ command: BundleCommand) async {
+        if surface is RecordListView {
+            if let change = command.lineChange { await changeEveryLine(actionName: command.title, change) }
+            return
+        }
         await transform(actionName: command.title, selectionOnly: command.scope == .selection, command.run)
     }
 

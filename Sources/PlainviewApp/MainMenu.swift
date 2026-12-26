@@ -139,12 +139,13 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
 
     func updateLanguageMenu(for window: DocumentWindowController? = nil) {
         let window = window ?? currentWindow
-        // Named after the type shown, such as JSONL for the record list, which has no Format or commands yet.
+        // Named after the type shown, such as JSONL for the record list, which has Format and the commands that work a
+        // line at a time.
         languageMenu.title = window?.typeBundle?.info.name ?? "Plain Text"
         languageItem.title = languageMenu.title
         languageMenu.removeAllItems()
         item(languageMenu, "Format", #selector(format(_:)), "F", target: self)
-        guard let commands = window?.bundle?.commands, !commands.isEmpty else { return }
+        guard let commands = window?.commands, !commands.isEmpty else { return }
         languageMenu.addItem(.separator())
         for command in commands {
             item(languageMenu, command.title, #selector(runCommand(_:)), target: self).representedObject = command.id
@@ -158,7 +159,7 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
 
     @objc private func runCommand(_ item: NSMenuItem) {
         guard let window = currentWindow, let id = item.representedObject as? String,
-              let command = window.bundle?.commands.first(where: { $0.id == id }) else { return }
+              let command = window.commands.first(where: { $0.id == id }) else { return }
         Task { await window.run(command) }
     }
 
@@ -190,7 +191,12 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
         case #selector(deleteDraft(_:)): currentDraft != nil
-        case #selector(format(_:)): currentWindow?.bundle?.formatter != nil
+        case #selector(format(_:)): currentWindow?.isAvailable(#selector(DocumentWindowController.formatDocument(_:))) == true
+        case #selector(runCommand(_:)):
+            // The palette, which lists only the items on, leaves out commands that can't run now too.
+            currentWindow.flatMap { window in
+                window.commands.first { $0.id == item.representedObject as? String }.map(window.canRun)
+            } ?? false
         case #selector(restoreDraft(_:)): controller.canRestoreDraft
         default: true
         }

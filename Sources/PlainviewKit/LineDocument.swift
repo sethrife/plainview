@@ -12,6 +12,38 @@ public struct LineDocument: Sendable {
 
     public func text(ofLine line: Int) -> String { edits.text(ofLine: line, in: lines) }
 
+    /// The text of a line, as `text(ofLine:)`, or nil when it is read from a file whose bytes there aren't valid UTF-8,
+    /// which `text(ofLine:)` would read as U+FFFD. New text is always valid.
+    public func validText(ofLine line: Int) -> String? {
+        if let text = edits.replacement(ofLine: line) { return text }
+        let (list, at) = edits.place(ofLine: line, in: lines)!
+        return String(validating: list.file.data[list.byteRange(ofLine: at)], as: UTF8.self)
+    }
+
+    /// Whether every line reads the same bytes as the line of `other`, a complete list, of the same number, and there
+    /// are as many: lines of `other` itself in place, lines of another file with the same bytes, such as the file a
+    /// save wrote from it, and new text that is the same. Line endings count, but for the last line's. Reads every
+    /// line not of `other` itself, comparing runs of a file's lines a block at a time.
+    public func reads(_ other: LineList) -> Bool {
+        precondition(other.isComplete, "Compare with a complete list.")
+        guard count == other.count else { return false }
+        var line = 0
+        for segment in edits.segments(in: lines) {
+            switch segment {
+            case .lines(let list, let range):
+                defer { line += range.count }
+                guard !range.isEmpty, list.file.id != other.file.id || range.lowerBound != line else { continue }
+                let mine = Int(list.starts[range.lowerBound])..<list.byteRange(ofLine: range.upperBound - 1).upperBound
+                let theirs = Int(other.starts[line])..<other.byteRange(ofLine: line + range.count - 1).upperBound
+                guard list.file.data[mine] == other.file.data[theirs] else { return false }
+            case .text(let text, _):
+                defer { line += 1 }
+                guard text.utf8.elementsEqual(other.file.data[other.byteRange(ofLine: line)]) else { return false }
+            }
+        }
+        return true
+    }
+
     /// Whether the document written out ends with a line break, as `LineFileWriter` writes it, for a complete list:
     /// when its last line is a file's line that has one, a line of new text that replaced one that has one, or an added
     /// line, which gets the file's ending, even after a last line that had none. False with no lines.

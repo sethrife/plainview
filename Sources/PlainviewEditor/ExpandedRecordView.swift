@@ -22,7 +22,7 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
     public internal(set) var isChanged: Bool
     /// The record's first problem, named with its line ("Line 4: …"), or nil when it has none.
     public internal(set) var problem: Diagnostic?
-    private let ownUndo = RecordUndoManager()
+    private let ownUndo = BlockableUndoManager()
     private var focusObservation: NSKeyValueObservation?
     /// The check of the text waiting for a pause in typing, or running (`RecordListView`).
     var validation: Task<Void, Never>?
@@ -210,24 +210,25 @@ final class RecordTextView: NSTextView {
     }
 }
 
-/// A record's own undo, which does nothing, and offers nothing, while the record is read-only.
-final class RecordUndoManager: UndoManager {
-    var isBlocked = false
+/// Undo that does nothing, and offers nothing, while blocked: a record's own while it is read-only, and the document's
+/// while work runs on every line of the record list (Format).
+public final class BlockableUndoManager: UndoManager {
+    public var isBlocked = false
 
-    override var canUndo: Bool { !isBlocked && super.canUndo }
-    override var canRedo: Bool { !isBlocked && super.canRedo }
+    public override var canUndo: Bool { !isBlocked && super.canUndo }
+    public override var canRedo: Bool { !isBlocked && super.canRedo }
 
-    override func undo() {
+    public override func undo() {
         guard !isBlocked else { return }
         super.undo()
     }
 
-    override func redo() {
+    public override func redo() {
         guard !isBlocked else { return }
         super.redo()
     }
 
-    override func undoNestedGroup() {
+    public override func undoNestedGroup() {
         guard !isBlocked else { return }
         super.undoNestedGroup()
     }
