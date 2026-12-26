@@ -277,7 +277,7 @@ public final class Document: NSDocument {
         let registry = BundleRegistry.builtIn
         let found = if let chosenType { registry.bundle(id: chosenType) } else { registry.bundle(forExtension: url.pathExtension) }
         let bundle = found.flatMap { AppSettings.shared.disabledBundles.contains($0.info.id) ? nil : $0 }
-        return bundle?.recordExpander != nil && size > DocumentWindowController.largeFileLimit
+        return bundle?.canUseRecordList == true && size > DocumentWindowController.largeFileLimit
     }
 
     /// A file's size as it is now, or `Int.max` when it can't be read, leaving the file itself to say. A symbolic

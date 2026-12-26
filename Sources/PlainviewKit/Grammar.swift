@@ -9,6 +9,11 @@ public enum TokenKind: String, Sendable, CaseIterable {
 public struct Token: Sendable, Equatable {
     public let range: NSRange
     public let kind: TokenKind
+
+    public init(range: NSRange, kind: TokenKind) {
+        self.range = range
+        self.kind = kind
+    }
 }
 
 /// A Tree-sitter parser with its coloring rules and the node types that can collapse.

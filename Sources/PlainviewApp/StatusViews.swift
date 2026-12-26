@@ -19,7 +19,7 @@ final class WindowStatus {
     var onlyListTypes = false
     /// The types in the type menu, after Plain Text.
     var typeChoices: [BundleInfo] {
-        BundleRegistry.builtIn.bundles.filter { !onlyListTypes || $0.recordExpander != nil }.map(\.info)
+        BundleRegistry.builtIn.bundles.filter { !onlyListTypes || $0.canUseRecordList }.map(\.info)
     }
     var encoding = ""
     var lineEnding = ""

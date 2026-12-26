@@ -192,7 +192,7 @@ public final class DocumentWindowController: NSWindowController {
     /// change no longer turns a simplified view whose text has shrunk below the large file limit into the editor:
     /// it stays the simplified view until the file is opened again.
     private static func wantsList(_ document: Document, unmappable: FileVersion?, ignoringEdits: Bool = false) -> Bool {
-        guard !document.isLineMode, document.bundle?.recordExpander != nil, canUseList(document),
+        guard !document.isLineMode, document.bundle?.canUseRecordList == true, canUseList(document),
               unmappable != FileVersion(document) else { return false }
         return ignoringEdits || (!document.hasUnautosavedChanges && document.problem != .changedOnDisk)
     }
@@ -205,7 +205,7 @@ public final class DocumentWindowController: NSWindowController {
     /// Whether the record list should give way to the simplified view: the type has no records any more, and the file
     /// hasn't already failed to decode.
     private var wantsToLeaveList: Bool {
-        currentKind == .list && source.bundle?.recordExpander == nil && source.lines?.file.id != undecodableFile
+        currentKind == .list && source.bundle?.canUseRecordList != true && source.lines?.file.id != undecodableFile
     }
 
     /// Whether the file can be read as a record list: saved, in UTF-8 or ASCII, with LF or CRLF line endings.
@@ -483,7 +483,7 @@ public final class DocumentWindowController: NSWindowController {
 
     /// Whether the record list's type has no records but its file was found not to decode, so the list stays.
     private var isStuckInList: Bool {
-        currentKind == .list && source.bundle?.recordExpander == nil && source.lines?.file.id == undecodableFile
+        currentKind == .list && source.bundle?.canUseRecordList != true && source.lines?.file.id == undecodableFile
     }
 
     /// Takes the document out of line mode for a type without records, decoding the file into the simplified view.

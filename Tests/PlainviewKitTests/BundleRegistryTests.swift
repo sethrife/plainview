@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 import PlainviewKit
 
@@ -19,4 +20,63 @@ private struct Minimal: LanguageBundle {
 
 @Test func bundlesHaveNoRecordExpanderByDefault() {
     #expect(Minimal().recordExpander == nil)
+}
+
+private struct PlainBundle: LanguageBundle {
+    let info = BundleInfo(id: "plain-test", name: "Plain", fileExtensions: ["pt"])
+    let grammar: Grammar? = nil
+    let formatter: (any TextFormatter)? = nil
+    let validator: (any TextValidator)? = nil
+    let commands: [BundleCommand] = []
+}
+
+private struct LineExpander: RecordExpander {
+    func expand(_ line: String, options: FormatOptions) throws -> String { "[" + line + "]" }
+    func collapse(_ text: String) throws -> String { String(text.dropFirst().dropLast()) }
+    func validate(_ text: String) -> [Diagnostic] { text.isEmpty ? [Diagnostic(range: NSRange(), message: "empty")] : [] }
+}
+
+private struct AnyLineFinder: RecordFinder {
+    func recordStarts(in text: NSString, range: NSRange, limit: Int) -> [Int] { [range.location] }
+}
+
+private struct RecordBundle: LanguageBundle {
+    let info = BundleInfo(id: "record-test", name: "Records", fileExtensions: ["rt"])
+    let grammar: Grammar? = nil
+    let formatter: (any TextFormatter)? = nil
+    let validator: (any TextValidator)? = nil
+    let commands: [BundleCommand] = []
+    var recordExpander: (any RecordExpander)? { LineExpander() }
+    var finds: Bool
+    var recordFinder: (any RecordFinder)? { finds ? AnyLineFinder() : nil }
+}
+
+@Suite struct BundleDefaultsTests {
+    @Test func newMembersDefaultToNothing() {
+        let bundle = PlainBundle()
+        #expect(bundle.recordFinder == nil)
+        #expect(bundle.tokenizer == nil)
+        #expect(bundle.separatorChoice == nil)
+        #expect(!bundle.canUseRecordList)
+    }
+
+    @Test func onlyRecordsOnOneLineCanUseTheList() {
+        #expect(RecordBundle(finds: false).canUseRecordList)
+        #expect(!RecordBundle(finds: true).canUseRecordList)
+    }
+
+    @Test func expandersWithoutContextIgnoreIt() throws {
+        let expander = LineExpander()
+        let context = RecordContext(labels: ["a"], original: "x")
+        #expect(expander.context(forHeader: "anything") == .none)
+        #expect(try expander.expand("x", context: context, options: FormatOptions()) == "[x]")
+        #expect(try expander.collapse("[x]", context: context) == "x")
+        #expect(expander.validate("", context: context).count == 1)
+    }
+
+    @Test func tokensCanBeMadeOutsideTheKit() {
+        let token = Token(range: NSRange(location: 1, length: 2), kind: .number)
+        #expect(token.range.length == 2)
+        #expect(token.kind == .number)
+    }
 }
