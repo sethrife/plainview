@@ -1092,8 +1092,10 @@ public final class DocumentWindowController: NSWindowController {
         }
     }
 
+    #if DEBUG
     /// The background check after an undo, if any (`show(_:)`).
     var undoNoticeCheckForTesting: Task<Void, Never>? { undoNoticeCheck }
+    #endif
 
     /// After lines were deleted, the line now where the first one was; after lines came back or were added, those lines.
     /// Otherwise the selection moved with its lines, or when it went with them, as when every line was replaced, the
@@ -1220,12 +1222,14 @@ public final class DocumentWindowController: NSWindowController {
 
     // MARK: Format and commands in the list
 
+    #if DEBUG
     var isFormattingForTesting: Bool { lineWork != nil }
 
     /// Changes every line as Format would, with `change`, which a test may hold up.
     func changeEveryLineForTesting(actionName: String, _ change: @escaping @Sendable (String) throws -> String) async {
         await changeEveryLine(actionName: actionName, change)
     }
+    #endif
 
     /// Rewrites every line of the list with `change` in the background, without blank lines, into a new file, which
     /// the document then reads every line from, as one undo step (`changeLines`). Expanded records go in as they would
@@ -1309,7 +1313,9 @@ public final class DocumentWindowController: NSWindowController {
                                       undoNotice: { $0.notice(ifUndoingRemovesChangesTo: digest, notice) }) { _ in
                 LineEdits.lines(of: new, replacing: now)
             }
+            #if DEBUG
             lastChangeDigest = digest
+            #endif
             if changed, let selected, new.count > 0 { list.select(line: min(selected, new.count - 1)) }
         case .failure(let failure as LineTransform.Failure):
             var problem = failure.diagnostic
@@ -1327,8 +1333,10 @@ public final class DocumentWindowController: NSWindowController {
         }
     }
 
+    #if DEBUG
     /// The digest the last Format or command kept for its undo step. For tests.
     private(set) var lastChangeDigest: LineDigest?
+    #endif
 
     /// Runs `work` on a thread of its own, which it may block for a long time, rather than on one of the few threads
     /// Swift's tasks share. Its `isCancelled` says once the calling task is cancelled.
@@ -1381,7 +1389,9 @@ public final class DocumentWindowController: NSWindowController {
         endLineWork()
     }
 
+    #if DEBUG
     func pressStopButtonForTesting() { statusActions.stopWork?() }
+    #endif
 
     /// Shows how far the work on every line has got, unless it is no longer the run under way: a report can arrive
     /// after the work ended.

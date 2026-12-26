@@ -123,10 +123,12 @@ public final class Document: NSDocument {
     /// Counts an edit in AppKit only, as an undo step or a change typed during a save does. For tests.
     func countAppKitEditForTesting() { super.updateChangeCount(.changeDone) }
 
+    #if DEBUG
     /// Runs `hook` on the thread of the next save in line mode, once it has its snapshot, before it writes: a test can
-    /// hold the save there.
+    /// hold the save there. Debug builds only, so a release save takes no lock for it.
     func beforeNextLineWriteForTesting(_ hook: @escaping @Sendable () -> Void) { writeHook.withLock { $0 = hook } }
     private nonisolated let writeHook = Mutex<(@Sendable () -> Void)?>(nil)
+    #endif
 
     public override class var autosavesInPlace: Bool { true }
     /// Any file opens as text. Without this, AppKit finds no type it can read and turns off File > Open….
@@ -383,8 +385,9 @@ public final class Document: NSDocument {
         return lines
     }
 
-    /// Sets every change at once, such as after deleting or adding lines, Format, or undoing them. The edits are
-    /// relative to `lines`. Counts as a change that moves lines.
+    /// Sets every change at once, as the window's undo steps that delete or add lines, Format, and their undo and redo
+    /// do (`DocumentWindowController.changeLines`). The edits are relative to `lines`. Counts as a change that moves
+    /// lines, even when they only replace lines.
     ///
     /// Edits that delete, add or read lines of another file need every line scanned, as `LineEdits` asks: lines found
     /// later would follow lines added at the end. Before then only replacing lines is allowed (`LineEdits.isAligned`).
@@ -513,10 +516,12 @@ public final class Document: NSDocument {
     public override nonisolated func write(to url: URL, ofType typeName: String) throws {
         guard let snapshot = LineSaveWriting.snapshot else { return try super.write(to: url, ofType: typeName) }
         unblockUserInteraction()
+        #if DEBUG
         writeHook.withLock { hook in
             defer { hook = nil }
             return hook
         }?()
+        #endif
         let output = try LineFileWriter.write(snapshot.lines, edits: snapshot.edits, to: url)
         let date = Self.modificationDate(of: url)
         lineSaves.withLock { saves in
