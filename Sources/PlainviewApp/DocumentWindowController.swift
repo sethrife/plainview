@@ -1383,17 +1383,14 @@ public final class DocumentWindowController: NSWindowController {
     #endif
 
     /// Runs `work` on a thread of its own, which it may block for a long time, rather than on one of the few threads
-    /// Swift's tasks share. Its `isCancelled` says once the calling task is cancelled.
+    /// Swift's tasks share. The thread has a large stack, so `withLargeStack` runs inline on it. Its `isCancelled`
+    /// says once the calling task is cancelled.
     nonisolated static func onOwnThread<Value: Sendable>(
         _ work: @escaping @Sendable (_ isCancelled: @escaping @Sendable () -> Bool) -> Value
     ) async -> Value {
         let cancelled = CancelFlag()
         return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                let thread = Thread { continuation.resume(returning: work { cancelled.isSet }) }
-                thread.qualityOfService = .userInitiated
-                thread.start()
-            }
+            await onLargeStackThread { work { cancelled.isSet } }
         } onCancel: {
             cancelled.set()
         }

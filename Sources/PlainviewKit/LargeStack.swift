@@ -19,6 +19,20 @@ public func withLargeStack<Value: Sendable>(_ work: @escaping @Sendable () throw
     return try box.result!.get()
 }
 
+/// Runs `work` on a new thread with plenty of stack, without blocking the caller, for long work that would otherwise
+/// start a thread for each `withLargeStack` call in it, such as Format's blocks: those run inline there.
+public func onLargeStackThread<Value: Sendable>(_ work: @escaping @Sendable () -> Value) async -> Value {
+    await withCheckedContinuation { continuation in
+        let thread = Thread {
+            Thread.current.threadDictionary[largeStackKey] = true
+            continuation.resume(returning: work())
+        }
+        thread.stackSize = largeStackSize
+        thread.qualityOfService = .userInitiated
+        thread.start()
+    }
+}
+
 private let largeStackSize = 64 << 20
 /// Marks threads started by `withLargeStack`.
 private let largeStackKey = "PlainviewKit.largeStack"
