@@ -36,8 +36,9 @@ public enum LineFileWriter {
     /// (`LineList.defaultEnding`), and so do added lines, the last one included; CRLF where such a line ends in a
     /// carriage return, which an LF would turn into the line's ending, so `x\r` is written as `x\r\r\n` and reads
     /// back as `x\r`, and the same for a changed line ending in one before an LF ending of its own, which
-    /// `LineEdits.set(line:to:)` allows. A changed last line without a break keeps none, so emptying it leaves the file
-    /// one line shorter: "a\nb" with line 1 emptied is written as "a\n".
+    /// `LineEdits.set(line:to:)` allows. A changed last line without a break keeps none, unless it is empty, which
+    /// without an ending would be no line at all: it gets the file's ending, so the file keeps every line of the
+    /// document, and "a\nb" with line 1 emptied is written as "a\n\n".
     public static func write(_ lines: LineList, edits: LineEdits, to url: URL) throws -> Output {
         precondition(lines.isComplete, "Write a list once it has been scanned.")
         guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
@@ -128,7 +129,8 @@ public enum LineFileWriter {
                 isOpen = true
                 openEndsInCR = text.utf8.last == 0x0D
                 if own.isEmpty {
-                    endingAtEnd = origin == nil ? ending : nil
+                    // An empty line needs an ending to be a line at all.
+                    endingAtEnd = origin == nil || text.isEmpty ? ending : nil
                 } else {
                     try close(with: own)
                 }

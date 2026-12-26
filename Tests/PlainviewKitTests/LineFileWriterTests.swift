@@ -86,7 +86,7 @@ final class LineFileWriterTests {
         #expect(elapsed < .seconds(5))
     }
 
-    @Test func emptyingALastLineWithoutABreakLeavesOneLineFewer() throws {
+    @Test func emptyingALastLineWithoutABreakKeepsItAsAnEmptyLine() throws {
         let list = try lines(Array("a\nb".utf8))
         #expect(list.count == 2)
         var edits = LineEdits()
@@ -95,14 +95,26 @@ final class LineFileWriterTests {
         let output = try LineFileWriter.write(list, edits: edits, to: url)
         let starts = output.starts
         let data = try Data(contentsOf: url)
-        #expect(Array(data) == Array("a\n".utf8))
-        #expect(Array(starts) == [0, 2])
-        #expect(output.size == 2)
+        // Without a line ending it would be no line at all: it gets the file's.
+        #expect(Array(data) == Array("a\n\n".utf8))
+        #expect(Array(starts) == [0, 2, 3])
+        #expect(output.size == 3)
         let written = LineList(file: try LineFile(data: data), starts: starts)
-        #expect(written.count == 1)
+        #expect(written.count == 2)
+        #expect(written.text(ofLine: 1) == "")
         var scanned = LineList(file: try LineFile(data: data))
         scanned.scanAll()
         #expect(Array(scanned.starts) == Array(starts))
+        // The file's ending, CRLF here.
+        let crlf = try lines(Array("a\r\nb".utf8))
+        var emptied = LineEdits()
+        emptied.replace(line: 1, with: "", original: "b")
+        #expect(try self.written(crlf, emptied) == "a\r\n\r\n")
+        // The same for a line of another file.
+        let other = try lines(Array("x\ny".utf8))
+        var another = LineEdits.lines(of: other, replacing: list)
+        another.replace(line: 1, with: "", original: "y")
+        #expect(try self.written(list, another) == "x\n\n")
     }
 
     /// Writes and reads back, checking the starts returned are the ones a scan finds.
@@ -335,15 +347,13 @@ final class LineFileWriterTests {
                 scanned.scanAll()
                 #expect(Array(output.starts) == Array(scanned.starts), "\(context)")
                 #expect(output.endings == scanned.endings, "\(context)")
-                // Read back, the lines are the document's, but for an emptied last line without a break, which
-                // leaves nothing.
-                var texts = document.map { line in
+                // Read back, the lines are the document's.
+                let texts = document.map { line in
                     switch line {
                     case .file(let index): String(decoding: pool[index].text, as: UTF8.self)
                     case .text(let text, _): text
                     }
                 }
-                if case .text("", let origin?)? = document.last, pool[origin].ending.isEmpty { texts.removeLast() }
                 #expect((0..<scanned.count).map { scanned.text(ofLine: $0) } == texts, "\(context)")
             }
         }
@@ -374,8 +384,8 @@ final class LineFileWriterTests {
 
     /// Lines of a file keep their ending and replaced lines get the ending of the line they replaced, both from
     /// `pool`. A line left without one gets the file's ending (the first line's, or LF) when a line follows it, and so
-    /// does added text last; CRLF where the line ends in a carriage return, which then reads back as part of it, and
-    /// the same in place of a replaced line's ending.
+    /// do added text and empty text last, which would otherwise be no line at all; CRLF where the line ends in a
+    /// carriage return, which then reads back as part of it, and the same in place of a replaced line's ending.
     func referenceWrite(_ bytes: [UInt8], _ pool: [(text: [UInt8], ending: [UInt8])], _ document: [ReferenceLine]) -> [UInt8] {
         let bom = bytes.starts(with: [0xEF, 0xBB, 0xBF]) ? 3 : 0
         let file = referenceLines(bytes)
@@ -396,7 +406,7 @@ final class LineFileWriterTests {
             case .text(let new, let origin):
                 text = Array(new.utf8)
                 own = origin.map { pool[$0].ending } ?? []
-                isNew = origin == nil
+                isNew = origin == nil || new.isEmpty
             }
             out += text
             out += !own.isEmpty && text.last == 0x0D ? [0x0D, 0x0A] : own

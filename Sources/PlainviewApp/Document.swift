@@ -353,16 +353,15 @@ public final class Document: NSDocument {
     var onLinesSaved: (([Int]) -> Void)?
 
     /// Replaces a line in line mode, as collapsing a changed record does. Going back to the file's text undoes the change.
-    /// "" for a last line without a line break is ignored: saved, it would leave no line at all, the file one line
-    /// shorter, and the list a row short, so typing on that line later would be lost.
+    /// Any line may be emptied: an empty last line is saved with the file's line ending, even where it had none
+    /// (`LineFileWriter`), so it stays a line.
     ///
     /// Text may end in a carriage return, such as undo putting back a line's text from a file where it ended in
     /// `\r\r\n`. It is kept where the ending of the file line the line reads or replaced, in the file mapped now, is
     /// CRLF or there is none, which the writer copies after it, and dropped before a bare LF, which it would turn into
     /// a CRLF ending, and for a line that has no file line.
     func replaceLine(_ line: Int, with text: String) {
-        guard let lines = scannedLines(through: line), line < lineEdits.count(in: lines),
-              !(text.isEmpty && isLastLineWithoutBreak(line, in: lines)) else { return }
+        guard let lines = scannedLines(through: line), line < lineEdits.count(in: lines) else { return }
         var text = text
         let keepsCR = lineEdits.origin(ofLine: line).map { origin in
             let (list, at) = origin.place(in: lines)
@@ -454,25 +453,13 @@ public final class Document: NSDocument {
     private var savesAfterScan: [(() -> Void)?] = []
 
     /// The edits to write: the changed expanded records' saved lines win over older changes to their lines.
-    /// An expanded record emptied on a last line without a line break is left out: writing "" there would leave no
-    /// line at all, and the list a row short. The file keeps the line until the record holds text again.
     private func savedEdits(for lines: LineList) -> (edits: LineEdits, expanded: [Int: String]) {
         var edits = lineEdits
         // Expanded records are on document lines, which deleted and added lines make other than the file's.
         let count = lineEdits.count(in: lines)
-        let expanded = (expandedLinesSource?() ?? [:]).filter { line, text in
-            line < count && !(text.isEmpty && isLastLineWithoutBreak(line, in: lines))
-        }
+        let expanded = (expandedLinesSource?() ?? [:]).filter { line, _ in line < count }
         for (line, text) in expanded { edits.set(line: line, to: text) }
         return (edits, expanded)
-    }
-
-    /// Whether `line` is the document's last line and reads or replaced the last line of a file, this one or another,
-    /// which has no line break.
-    private func isLastLineWithoutBreak(_ line: Int, in lines: LineList) -> Bool {
-        guard lines.isComplete, line == lineEdits.count(in: lines) - 1,
-              let (list, at) = lineEdits.origin(ofLine: line)?.place(in: lines) else { return false }
-        return list.isComplete && !list.endsWithBreak && at == list.count - 1
     }
 
     /// `lines`, scanned to the end on this thread if the window's scan hasn't finished, such as when AppKit saves
@@ -570,8 +557,9 @@ public final class Document: NSDocument {
         let left: LineEdits
         let recordLines: [Int]
         // Lines not changed since the snapshot are as the save wrote them, expanded records' lines included; a line
-        // changed back to the old file's text during the save becomes a change again; lines past the end are dropped.
-        // Only while every line is where the save wrote it: nil otherwise.
+        // changed back to the old file's text during the save becomes a change again. The file written has every line
+        // of the document; lines past the end are dropped only when another program changed it since the write. Only
+        // while every line is where the save wrote it: nil otherwise.
         if lineMoves == snapshot.lineMoves,
            let aligned = lineEdits.left(afterWriting: snapshot.lineEdits, over: snapshot.lines, to: saved) {
             left = aligned

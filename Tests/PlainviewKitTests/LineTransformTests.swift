@@ -176,13 +176,28 @@ struct LineTransformTests {
             try document("a\nb"),
             try document("a\nb\n"),
         ]
-        for document in documents {
+        // An emptied last line that had no break gets the file's ending, which leaves it a line: blank, so Format
+        // leaves it out, but the line before still ends with the break.
+        let emptied: [LineDocument] = [
+            try edited("a\nb") { $0.replace(line: 1, with: "", original: "b") },
+            try edited("a\nb") { $0.replace(line: 1, with: "", original: "b"); $0.insert(["c"], at: 2); $0.delete(2..<3) },
+            try edited("b") { $0.replace(line: 0, with: "", original: "b") },
+        ]
+        for document in documents + emptied {
             let url = FileManager.default.temporaryDirectory.appending(path: "plainview-\(UUID().uuidString)")
             defer { try? FileManager.default.removeItem(at: url) }
             _ = try LineFileWriter.write(document.lines, edits: document.edits, to: url)
             let saved = String(decoding: try Data(contentsOf: url), as: UTF8.self)
-            #expect(try run(document, { $0 }) == saved)
             #expect(document.endsWithBreak == saved.hasSuffix("\n"), "\(saved.debugDescription)")
+            var lines = LineList(file: try LineFile(data: Data(saved.utf8)))
+            lines.scanAll()
+            #expect(lines.count == document.count, "\(saved.debugDescription)")
+            let formatted = try run(document, { $0 })
+            if document.count > 0, document.text(ofLine: document.count - 1).isEmpty {
+                #expect(formatted == String(saved.dropLast()), "\(saved.debugDescription)")
+            } else {
+                #expect(formatted == saved)
+            }
         }
     }
 

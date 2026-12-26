@@ -609,8 +609,8 @@ public final class DocumentWindowController: NSWindowController {
         if let list = surface as? RecordListView { show(result, in: list) }
     }
 
-    /// Shows problems found, without those on lines the list no longer has, as after a save that left one line fewer
-    /// while the check ran.
+    /// Shows problems found, without those on lines the list no longer has, as after a save of a file another program
+    /// changed while the check ran.
     private func show(_ result: LineChecker.Result, in list: RecordListView) {
         let count = source.lineEdits.count(in: list.lines)
         var result = result

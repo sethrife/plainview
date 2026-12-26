@@ -453,7 +453,9 @@ public struct LineEdits: Sendable, Equatable {
     /// `written` is as the save left it, even where the save wrote other text, such as an expanded record's saved line.
     /// Only for a save during which no line was added or deleted: the document's lines are where the save wrote them,
     /// so line N is line N of `new`, and only lines of new text can differ from it. Nil when lines moved during the
-    /// save, which can't be lined up with `new`: keep the document reading `old` instead (`absolute(in:)`).
+    /// save, which can't be lined up with `new`: keep the document reading `old` instead (`absolute(in:)`). The writer
+    /// writes every line, so `new` has as many; changes past its end, which only a file changed since the write can
+    /// leave, are dropped.
     public func left(afterWriting written: LineEdits, over old: LineList, to new: LineList) -> LineEdits? {
         guard pieces(over: old) == written.pieces(over: old) else { return nil }
         var left = LineEdits()

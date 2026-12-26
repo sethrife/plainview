@@ -227,9 +227,9 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     }
 
     /// Swaps in new lines, such as the file a save wrote, with the changes left after it. The document's lines keep
-    /// their numbers, though there may be one fewer (a last line without a line break that was emptied), so the
-    /// selection, the scroll position, the highlight and the problems stay. After a save during which lines moved,
-    /// `edits` reads the file before, and the document's lines may go past the new file's end. A scan still running
+    /// their numbers, so the selection, the scroll position, the highlight and the problems stay; there may be fewer
+    /// when another program changed the file between the save's write and its reading. After a save during which lines
+    /// moved, `edits` reads the file before, and the document's lines may go past the new file's end. A scan still running
     /// stops; the new lines are reported with `onScanned` if the old ones never were. Does nothing once the list is
     /// closed.
     public func replaceLines(_ lines: LineList, edits: LineEdits) {
@@ -242,7 +242,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         withoutUpdates { self.edits = edits }
         // The document's lines, which may go past the file's end.
         let count = lineCount
-        // A record on a line that is gone was emptied, and saved so: it goes, without changing a line.
+        // A record on a line that is gone goes, without changing a line.
         for line in records.keys where line >= count { dropRecord(ofLine: line, updatesTable: false) }
         rebaseRecords()
         if problems.keys.contains(where: { $0 >= count }) { withoutUpdates { problems = problems.filter { $0.key < count } } }
@@ -347,7 +347,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
 
     /// Searches, then selects a match unless `movesSelection` is false, which only updates the matches and the count.
     /// After `movesSelection` false, the highlight moves to the new match on its line, or goes when the line no longer
-    /// matches. Matches on lines the list no longer has, as after a save that left one line fewer, are dropped.
+    /// matches. Matches on lines the list no longer has, as after a save of a file another program changed, are dropped.
     private func find(_ query: String, movesSelection: Bool) async {
         guard !isClosed else { return }
         searchTask?.cancel()

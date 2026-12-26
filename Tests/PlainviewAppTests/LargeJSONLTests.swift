@@ -925,8 +925,8 @@ extension AppTests {
             #expect(window.status.diagnostics?.map(\.message) == ["Line \(end + 6): Bad"])
             #expect(await waitUntil { !document.hasUnautosavedChanges })
             #expect(window.status.diagnostics?.map(\.message) == ["Line \(end + 6): Bad"])
-            let saved = try String(contentsOf: try #require(document.fileURL), encoding: .utf8)
-            #expect(saved == "{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n" + Self.contents(clean: true) + "{\"new\":1}\n\n{bad\n")
+            let written = try String(contentsOf: try #require(document.fileURL), encoding: .utf8)
+            #expect(written == "{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n" + Self.contents(clean: true) + "{\"new\":1}\n\n{bad\n")
         }
 
         @Test func undoingAnExpandCollapsesIt() async throws {
@@ -1731,6 +1731,70 @@ extension AppTests {
             await saved(document)
             #expect(try savedLine(document, 1) == Self.record(1))
             #expect(try savedLine(document, 5) == "{\"typed\":true}")
+        }
+
+        /// Empties the last line of a file without a final line break once a record added below it has made it not the
+        /// last, then deletes that record: the emptied line is last again. Returns the line count before.
+        func emptyALastLineWithoutABreakBehindAnAddedRecord(_ window: DocumentWindowController,
+                                                            _ list: RecordListView) -> Int {
+            let count = list.lineCount
+            list.select(line: count - 1)
+            window.addRecordBelow(nil)
+            endEvent()
+            window.collapseRecord(line: count)
+            endEvent()
+            window.expandRecord(line: count - 1)
+            endEvent()
+            list.expandedRecord(ofLine: count - 1)!.text = ""
+            window.collapseRecord(line: count - 1)
+            endEvent()
+            window.deleteLines([count])
+            endEvent()
+            return count
+        }
+
+        @Test func anEmptiedLastLineWithoutABreakIsSavedAsAnEmptyLineAndUndoes() async throws {
+            var text = Self.contents(clean: true)
+            text.removeLast()   // no final line break
+            let (document, window) = try open(text)
+            let list = try await list(window)
+            let count = emptyALastLineWithoutABreakBehindAnAddedRecord(window, list)
+            #expect(document.lineEdits.replacement(ofLine: count - 1) == "")
+            #expect(list.lineCount == count)
+            await saved(document)
+            // The empty line is written with the file's line ending, so the file has the document's lines.
+            #expect(list.lineCount == count)
+            #expect(document.lines?.count == count)
+            let written = try String(contentsOf: try #require(document.fileURL), encoding: .utf8)
+            #expect(written == String(text.dropLast(Self.record(count - 1).utf8.count)) + "\n")
+            #expect(document.undoManager?.undoActionName == "Delete Record")
+            document.undoManager?.undo()
+            endEvent()
+            #expect(list.lineCount == count + 1)
+            #expect(list.rowTextForTesting(count - 1) == "")
+            document.undoManager?.redo()
+            endEvent()
+            #expect(list.lineCount == count)
+            await saved(document)
+            #expect(try String(contentsOf: try #require(document.fileURL), encoding: .utf8) == written)
+        }
+
+        @Test func undoingACollapseOverAnEmptiedLastLineWithoutABreakEmptiesItAgain() async throws {
+            var text = Self.contents(clean: true)
+            text.removeLast()   // no final line break
+            let (document, window) = try open(text)
+            let list = try await list(window)
+            let last = emptyALastLineWithoutABreakBehindAnAddedRecord(window, list) - 1
+            window.expandRecord(line: last)
+            endEvent()
+            list.expandedRecord(ofLine: last)!.text = "{\"x\":1}"
+            window.collapseRecord(line: last)
+            endEvent()
+            #expect(document.lineEdits.replacement(ofLine: last) == "{\"x\":1}")
+            document.undoManager?.undo()   // Collapse: the line is empty again, its record open with what was typed
+            endEvent()
+            #expect(document.lineEdits.replacement(ofLine: last) == "")
+            #expect(list.expandedRecord(ofLine: last)?.text == "{\"x\":1}")
         }
 
         @Test func redoingADeleteKeepsTypingSavedSinceInARecordThatMoved() async throws {

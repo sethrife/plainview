@@ -789,23 +789,25 @@ extension AppTests {
             #expect(document.lines?.text(ofLine: 4) == "{}")
         }
 
-        @Test func emptyingALastLineWithoutABreakIsIgnored() async throws {
-            let document = try open(String(Self.contents.dropLast()))
+        @Test func emptyingALastLineWithoutABreakSavesAnEmptyLine() async throws {
+            let text = String(Self.contents.dropLast())
+            let document = try open(text)
             scanned(document)
             let last = Self.recordCount - 1
-            // Saving "" there would leave no last line at all, and the list a row short.
             document.replaceLine(last, with: "")
+            #expect(document.lineEdits.replacement(ofLine: last) == "")
+            #expect(document.hasUnautosavedChanges)
+            await saved(document)
+            // Saved with the file's line ending, as without one it would be no line at all.
+            #expect(document.lines?.count == Self.recordCount)
+            #expect(document.lines?.text(ofLine: last) == "")
             #expect(document.lineEdits.isEmpty)
-            #expect(!document.hasUnautosavedChanges)
+            let written = try String(contentsOf: try #require(document.fileURL), encoding: .utf8)
+            #expect(written == String(text.dropLast(Self.record(last).utf8.count)) + "\n")
             document.replaceLine(last, with: "{\"x\":1}")
-            document.replaceLine(last, with: "")
-            #expect(document.lineEdits.replacement(ofLine: last) == "{\"x\":1}")
             await saved(document)
             #expect(document.lines?.count == Self.recordCount)
             #expect(document.lines?.text(ofLine: last) == "{\"x\":1}")
-            // Any other line may be emptied.
-            document.replaceLine(last - 1, with: "")
-            #expect(document.lineEdits.replacement(ofLine: last - 1) == "")
         }
 
         @Test func aLineOfAnotherFileKeepsItsEndingAndGoesBack() throws {
@@ -822,33 +824,37 @@ extension AppTests {
             // Typed back, it is that file's line again.
             document.replaceLine(0, with: "{\"a\":1}")
             #expect(document.lineEdits == all)
-            // Its last line has no line break: emptying it is ignored, as for the file's own last line.
+            // Its last line has no line break: it may be emptied, as the file's own last line may.
             document.replaceLine(2, with: "")
-            #expect(document.lineEdits == all)
+            #expect(document.lineEdits.replacement(ofLine: 2) == "")
+            #expect(document.lineEdits.count(in: lines) == 3)
         }
 
-        @Test func emptyingALastLineWithoutABreakLeavesOneLineFewer() async throws {
+        @Test func anEmptiedLastLineWithoutABreakChangedBackDuringTheSaveIsSavedAgain() async throws {
             let document = try open(String(Self.contents.dropLast()))
             scanned(document)
             let last = Self.recordCount - 1
             let original = document.lines!.text(ofLine: last)
-            // Only as a whole set of changes, such as undo might keep: `replaceLine` ignores it.
-            var edits = LineEdits()
-            edits.replace(line: last, with: "", original: original)
-            document.setLineEdits(edits)
+            document.replaceLine(last, with: "")
             var once = true
-            // Changed back while the snapshot is taken: the line no longer exists once saved, so the change goes.
+            // Changed back while the snapshot is taken: the save writes an empty line, so the change is left to save.
             document.expandedLinesSource = {
                 if once { once = false; document.replaceLine(last, with: original) }
                 return [:]
             }
             await saved(document)
-            #expect(document.lines?.count == Self.recordCount - 1)
+            #expect(document.lines?.count == Self.recordCount)
+            #expect(document.lines?.text(ofLine: last) == "")
+            #expect(document.lineEdits.replacement(ofLine: last) == original)
+            #expect(document.hasUnautosavedChanges)
+            await saved(document)
+            #expect(document.lines?.count == Self.recordCount)
+            #expect(document.lines?.text(ofLine: last) == original)
             #expect(document.lineEdits.isEmpty)
             #expect(!document.hasUnautosavedChanges)
         }
 
-        @Test func anEmptiedRecordOnALastLineWithoutABreakKeepsItsLine() async throws {
+        @Test func anEmptiedRecordOnALastLineWithoutABreakIsSavedAsAnEmptyLine() async throws {
             let document = try open(String(Self.contents.dropLast()))
             scanned(document)
             let last = Self.recordCount - 1
@@ -856,9 +862,9 @@ extension AppTests {
             document.expandedLinesSource = { expanded }
             document.textDidChange()   // every character of the expanded record deleted
             await saved(document)
-            // Saving "" would leave no last line at all, and the list one row short.
+            // Saved with the file's line ending, so it is still a line.
             #expect(document.lines?.count == Self.recordCount)
-            #expect(document.lines?.text(ofLine: last) == Self.record(last))
+            #expect(document.lines?.text(ofLine: last) == "")
             expanded = [last: "{\"x\":1}"]
             document.textDidChange()
             await saved(document)

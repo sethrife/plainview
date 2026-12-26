@@ -312,7 +312,7 @@ import Synchronization
         list.showFind()
         let search = Task { await list.find("bad") }
         #expect(await eventually { gate.hasStarted })
-        // As after a save that left the file a line shorter, while the search was running.
+        // As after a save of a file another program made a line shorter, while the search was running.
         var lines = LineList(file: try LineFile(data: Data("[1]\n[2]\n".utf8)))
         lines.scanAll()
         list.replaceLines(lines, edits: LineEdits())
