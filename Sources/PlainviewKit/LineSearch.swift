@@ -11,9 +11,9 @@ public struct LineMatch: Sendable, Equatable {
     }
 }
 
-/// Finds lines of a `LineList` containing a string, ignoring case.
+/// Finds lines of a `LineList`, read through its `LineEdits`, containing a string, ignoring case.
 public enum LineSearch {
-    /// Matching lines in order, at most `limit` of them, reading changed lines from `edits`.
+    /// Matching lines of the document, `lines` read through `edits`, in order, at most `limit` of them.
     /// `isCancelled` is asked every 1,000 lines.
     public static func lines(containing query: String, in lines: LineList, edits: LineEdits = LineEdits(),
                              limit: Int = 100_000, isCancelled: () -> Bool = { false }) -> [LineMatch] {
@@ -22,42 +22,46 @@ public enum LineSearch {
         // or one of the few letters that fold to ASCII.
         let folded: [UInt8]? = query.utf8.allSatisfy { $0 < 0x80 } ? query.utf8.map(fold) : nil
         var found: [LineMatch] = []
-        // Changed lines in order, walked with a cursor, so unchanged lines pay one comparison.
-        let changed = edits.changedLines
-        var nextChanged = 0
-        var nextChangedLine = changed.first ?? Int.max
-        lines.file.data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-            for line in 0..<lines.count {
-                if line % 1000 == 0, isCancelled() { break }
-                if line == nextChangedLine {
-                    nextChanged += 1
-                    nextChangedLine = nextChanged < changed.count ? changed[nextChanged] : Int.max
-                    let text = edits.replaced[line]!
-                    guard let match = text.range(of: query, options: .caseInsensitive) else { continue }
-                    found.append(LineMatch(line: line, range: NSRange(match, in: text)))
-                    if found.count >= limit { break }
-                    continue
+        var line = 0   // the document's line
+        var isDone = false
+        func add(_ match: LineMatch) {
+            found.append(match)
+            if found.count >= limit { isDone = true }
+        }
+        for segment in edits.segments(in: lines) where !isDone {
+            switch segment {
+            case .text(let text, _):
+                if line % 1000 == 0, isCancelled() { isDone = true; break }
+                if let match = text.range(of: query, options: .caseInsensitive) {
+                    add(LineMatch(line: line, range: NSRange(match, in: text)))
                 }
-                let bytes = UnsafeRawBufferPointer(rebasing: raw[lines.byteRange(ofLine: line)])
-                if let folded {
-                    let start = firstIndex(of: folded, in: bytes)
-                    if isASCII(bytes) {
-                        // In ASCII a byte is a UTF-16 unit and a character, and only A–Z have another case,
-                        // so the first place the bytes match is String's match.
-                        guard let start else { continue }
-                        found.append(LineMatch(line: line, range: NSRange(location: start, length: folded.count)))
-                        if found.count >= limit { break }
-                        continue
+                line += 1
+            case .lines(let list, let range):
+                list.file.data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                    for fileLine in range where !isDone {
+                        let at = line + fileLine - range.lowerBound
+                        if at % 1000 == 0, isCancelled() { isDone = true; return }
+                        let bytes = UnsafeRawBufferPointer(rebasing: raw[list.byteRange(ofLine: fileLine)])
+                        if let folded {
+                            let start = firstIndex(of: folded, in: bytes)
+                            if isASCII(bytes) {
+                                // In ASCII a byte is a UTF-16 unit and a character, and only A–Z have another case,
+                                // so the first place the bytes match is String's match.
+                                if let start { add(LineMatch(line: at, range: NSRange(location: start, length: folded.count))) }
+                                continue
+                            }
+                            if start == nil, !mayFoldToASCII(bytes) { continue }
+                        }
+                        // String's search, not NSString's, though it is several times faster: they differ around marks
+                        // and joiners after ASCII, and for letters that fold to more than one, such as ᾳ, ﬆ and Å, even
+                        // without marks. The prefilter above is exact for String's.
+                        let text = String(decoding: bytes, as: UTF8.self)
+                        if let match = text.range(of: query, options: .caseInsensitive) {
+                            add(LineMatch(line: at, range: NSRange(match, in: text)))
+                        }
                     }
-                    if start == nil, !mayFoldToASCII(bytes) { continue }
                 }
-                // String's search, not NSString's, though it is several times faster: they differ around marks
-                // and joiners after ASCII, and for letters that fold to more than one, such as ᾳ, ﬆ and Å, even
-                // without marks. The prefilter above is exact for String's.
-                let text = String(decoding: bytes, as: UTF8.self)
-                guard let match = text.range(of: query, options: .caseInsensitive) else { continue }
-                found.append(LineMatch(line: line, range: NSRange(match, in: text)))
-                if found.count >= limit { break }
+                line += range.count
             }
         }
         return found

@@ -199,4 +199,30 @@ extension LineFileTests {
         let bom: [UInt8] = [0xEF, 0xBB, 0xBF]
         #expect(try LineFile(data: Data(bom + bytes)).listFormat == TextFormat(encoding: .utf8, byteOrderMark: bom, lineEnding: .crlf))
     }
+
+    @Test func scanningNotesTheLineEndingsAcrossChunks() throws {
+        // The carriage return of the first ending is in the chunk before its line feed.
+        var mixed = LineList(file: try LineFile(data: Data("a\r\nb\nc".utf8)))
+        #expect(mixed.endings == [])
+        mixed.scan(next: 2)
+        mixed.scan(next: 1)
+        #expect(mixed.endings == [.crlf])
+        mixed.scanAll()
+        #expect(mixed.endings == [.lf, .crlf] && !mixed.hasOneLineEnding)
+        var crlf = LineList(file: try LineFile(data: Data("\u{FEFF}\r\na\r\n".utf8)))
+        while crlf.scan(next: 1) {}
+        #expect(crlf.endings == [.crlf] && crlf.hasOneLineEnding)
+        var lf = LineList(file: try LineFile(data: Data("\na\n\n".utf8)))
+        lf.scanAll()
+        #expect(lf.endings == [.lf])
+    }
+
+    @Test func aListMadeWithoutItsEndingsWorksThemOut() throws {
+        let file = try LineFile(data: Data("a\nb\r\n".utf8))
+        let known = LineList(file: file, starts: [0, 2, 5])
+        #expect(known.endings == nil && !known.hasOneLineEnding)
+        var added = LineList(file: try LineFile(data: Data("a\nb\n".utf8)))
+        added.add([2, 4], through: 4)
+        #expect(added.endings == nil && added.hasOneLineEnding)
+    }
 }

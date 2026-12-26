@@ -30,6 +30,18 @@ final class WindowStatus {
     var diagnostics: [Diagnostic]?
     /// Whether the record list is still checking its lines. `diagnostics` then holds the problems found so far.
     var isChecking = false
+    /// The name of the work under way on every line, such as Format.
+    var workAction: String?
+    /// How far it has got, from 0 to 1, once known.
+    var workProgress: Double?
+    /// The work under way, with how far it has got ("Format… 42%"). Shown in place of `validity`.
+    var work: String? {
+        workAction.map { "\($0)…" + (workProgress.map { " \(Int($0 * 100))%" } ?? "") }
+    }
+    /// How far the work has got, for VoiceOver ("42 percent").
+    var workAccessibilityValue: String? { workProgress.map { "\(Int($0 * 100)) percent" } }
+    /// The stop button's and menu item's name: "Stop Format", or "Stop" with no work.
+    var stopTitle: String { "Stop" + (workAction.map { " \($0)" } ?? "") }
 
     var validity: String? {
         guard diagnostics != nil || isChecking else { return nil }
@@ -47,10 +59,29 @@ struct StatusBar: View {
     let status: WindowStatus
     let chooseType: (String) -> Void
     let showFirstProblem: () -> Void
+    let stopWork: () -> Void
 
     var body: some View {
         HStack(spacing: 14) {
-            if let validity = status.validity {
+            if let work = status.work {
+                HStack(spacing: 6) {
+                    Group {
+                        if let progress = status.workProgress {
+                            ProgressView(value: progress).progressViewStyle(.circular)
+                        } else {
+                            ProgressView()
+                        }
+                    }
+                    .controlSize(.small)
+                    .accessibilityLabel(status.workAction ?? "")
+                    .accessibilityValue(status.workAccessibilityValue ?? "")
+                    Text(work).lineLimit(1)
+                    Button(action: stopWork) { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.borderless)
+                        .help(status.stopTitle)
+                        .accessibilityLabel(status.stopTitle)
+                }
+            } else if let validity = status.validity {
                 let noProblems = status.diagnostics?.isEmpty != false
                 let isValid = noProblems && !status.isChecking
                 let hasError = status.diagnostics?.contains { $0.severity == .error } == true

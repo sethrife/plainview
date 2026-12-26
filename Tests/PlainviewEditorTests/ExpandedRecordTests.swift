@@ -77,11 +77,11 @@ import PlainviewKit
         #expect(list.tableView.selectedRow == rows)
     }
 
-    @Test func blankAndInvalidLinesDoNotExpand() async throws {
+    @Test func invalidLinesDoNotExpand() async throws {
         let list = try await makeList()
         var problems: [Diagnostic] = []
         list.onProblem = { problems.append($0) }
-        #expect(!list.expand(line: 2))
+        // A blank line expands as an empty record (`RecordListViewTests`).
         #expect(!list.expand(line: 3))
         #expect(problems.first?.message.hasPrefix("Line 4:") == true)
         #expect(problems.count == 1)

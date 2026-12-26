@@ -143,6 +143,37 @@ extension LineSearchTests {
         #expect(LineSearch.lines(containing: "A", in: list, edits: edits).map(\.range.location) == [0, 1, 0, 0])
     }
 
+    @Test func findsLinesWhereTheyAreNow() throws {
+        var list = LineList(file: try LineFile(data: Data("apple\npear\napple pie\n".utf8)))
+        list.scanAll()
+        var edits = LineEdits()
+        edits.delete(0..<1)
+        edits.insert(["green apple"], at: 0)
+        let found = LineSearch.lines(containing: "apple", in: list, edits: edits)
+        #expect(found == [LineMatch(line: 0, range: NSRange(location: 6, length: 5)),
+                          LineMatch(line: 2, range: NSRange(location: 0, length: 5))])
+    }
+
+    @Test func findsLinesAfterADeleteWhereTheyMoved() throws {
+        var list = LineList(file: try LineFile(data: Data("apple\npear\nplum pie\n".utf8)))
+        list.scanAll()
+        var edits = LineEdits()
+        edits.delete(0..<1)
+        #expect(LineSearch.lines(containing: "pie", in: list, edits: edits)
+                == [LineMatch(line: 1, range: NSRange(location: 5, length: 3))])
+        #expect(LineSearch.lines(containing: "apple", in: list, edits: edits).isEmpty)
+    }
+
+    @Test func findsLinesOfAnotherFile() throws {
+        let list = try lines("apple\npear\n")
+        let other = try lines("kiwi\nfig\nKiwi pie\n")
+        var edits = LineEdits.lines(of: other, replacing: list)
+        edits.delete(0..<1)
+        #expect(LineSearch.lines(containing: "kiwi", in: list, edits: edits)
+                == [LineMatch(line: 1, range: NSRange(location: 0, length: 4))])
+        #expect(LineSearch.lines(containing: "apple", in: list, edits: edits).isEmpty)
+    }
+
     @Test func searchingIsFast() throws {
         let line = Array(#"{"id":12345,"name":"Ada Lovelace","tags":["x","y"],"note":"nothing to see here"}"#.utf8) + [0x0A]
         let data = Data((0..<500_000).flatMap { _ in line })   // 42 MB

@@ -87,13 +87,18 @@ public struct BundleCommand: Sendable, Identifiable {
     public let id: String
     public let title: String
     public let scope: Scope
+    /// The same command on one line of a line-based file, for the record list of a large file, which runs it on every
+    /// line in the background. Nil when the command needs the whole text.
+    public let lineChange: (@Sendable (String) throws -> String)?
     public let run: @Sendable (String, FormatOptions) throws -> Result
 
     public init(id: String, title: String, scope: Scope = .document,
+                lineChange: (@Sendable (String) throws -> String)? = nil,
                 run: @escaping @Sendable (String, FormatOptions) throws -> Result) {
         self.id = id
         self.title = title
         self.scope = scope
+        self.lineChange = lineChange
         self.run = run
     }
 }

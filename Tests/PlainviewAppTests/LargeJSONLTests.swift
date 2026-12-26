@@ -2,6 +2,7 @@ import AppKit
 import Testing
 import PlainviewEditor
 import PlainviewKit
+import Synchronization
 @testable import PlainviewApp
 
 extension AppTests {
@@ -359,6 +360,29 @@ extension AppTests {
             try? testController.drafts.setType(nil, of: url)
         }
 
+        @Test func aLargeDraftIsNamedBeforeItsScanEnds() async throws {
+            let document = try testController.openDraft(text: Self.contents(clean: true), type: "jsonl", display: false)
+            documents.append(document)
+            let url = try #require(document.fileURL)
+            defer {
+                document.close()
+                try? FileManager.default.removeItem(at: url)
+                try? testController.drafts.setType(nil, of: url)
+            }
+            document.makeWindowControllers()
+            #expect(document.isLineMode)
+            #expect(document.lines?.isComplete == false)
+            #expect(document.displayName == DraftStore.name(for: Self.record(0)))
+            // With a change, the name reads the line as the document has it.
+            document.replaceLine(0, with: "{\"renamed\":0}")
+            #expect(document.lines?.isComplete == false)
+            #expect(document.displayName == "{\"renamed\":0}")
+            // A huge changed first line is read only as far as the name needs.
+            let huge = "{\"big\":\"" + String(repeating: "x", count: 5_000_000) + "\"}"
+            document.replaceLine(0, with: huge)
+            #expect(document.displayName == DraftStore.name(for: huge))
+        }
+
         // MARK: Go to Line
 
         @Test func goToLineSelectsTheRow() async throws {
@@ -464,9 +488,10 @@ extension AppTests {
 
         // MARK: The window's other features
 
-        @Test func languageFeaturesAreOffForTheList() throws {
+        @Test func languageFeaturesAreOffForTheListUntilItsScanned() throws {
             let (_, window) = try open()
             #expect(window.surface is RecordListView)
+            // Format waits for every line; Expand All never works in the list.
             for action in [#selector(DocumentWindowController.formatDocument(_:)),
                            #selector(DocumentWindowController.collapseAll(_:)),
                            #selector(DocumentWindowController.expandAll(_:)),
@@ -477,7 +502,7 @@ extension AppTests {
             let menu = MainMenu(controller: testController)
             menu.updateLanguageMenu(for: window)
             #expect(menu.languageMenu.title == "JSONL")
-            #expect(menu.languageMenu.items.map(\.title) == ["Format"])
+            #expect(menu.languageMenu.items.map(\.title) == ["Format", "", "Sort Keys"])
         }
 
         @Test func languageFeaturesDoNothingIfInvokedAnyway() async throws {
@@ -485,6 +510,7 @@ extension AppTests {
             let list = try #require(window.surface as? RecordListView)
             #expect(await waitUntil { list.lines.isComplete })
             let text = list.textView.string
+            // Line 5 is invalid, so Format and Sort Keys change nothing; nothing is selected to expand or collapse.
             await window.format()
             window.collapseAll(nil)
             window.expandAll(nil)
@@ -799,7 +825,7 @@ extension AppTests {
             list.expandedRecord(ofLine: 1)!.text = "{\n  \"id\": 1\n}"
             window.collapseRecord(line: 1)
             endEvent()
-            #expect(document.lineEdits.replaced[1] == "{\"id\":1}")
+            #expect(document.lineEdits.replacement(ofLine: 1) == "{\"id\":1}")
             #expect(list.edits == document.lineEdits)
             #expect(list.expandedRecord(ofLine: 1) == nil)
             #expect(document.undoManager?.undoActionName == "Collapse Record")
@@ -811,7 +837,7 @@ extension AppTests {
             // The restored record still holds a change.
             #expect(document.hasUnautosavedChanges)
             document.undoManager?.redo()
-            #expect(document.lineEdits.replaced[1] == "{\"id\":1}")
+            #expect(document.lineEdits.replacement(ofLine: 1) == "{\"id\":1}")
             #expect(list.expandedRecord(ofLine: 1) == nil)
             #expect(document.undoManager?.undoActionName == "Collapse Record")
         }
@@ -828,13 +854,79 @@ extension AppTests {
             #expect(try savedLine(document, 1) == "{\"id\":1}")
             #expect(document.lineEdits.isEmpty)
             document.undoManager?.undo()   // Collapse Record: the line's text before it, against the new file
-            #expect(document.lineEdits.replaced[1] == Self.record(1))
+            #expect(document.lineEdits.replacement(ofLine: 1) == Self.record(1))
             #expect(list.expandedRecord(ofLine: 1)?.text == "{\n  \"id\": 1\n}")
             document.undoManager?.redo()
             // Collapsed again into what the new file holds: nothing is left to save.
             #expect(document.lineEdits.isEmpty)
             #expect(list.expandedRecord(ofLine: 1) == nil)
             #expect(!document.hasUnautosavedChanges)
+        }
+
+        /// Adds lines to the document and the list, as Add Record Below will, without an undo step.
+        func add(_ texts: [String], at line: Int, _ document: Document, _ list: RecordListView) {
+            var edits = document.lineEdits
+            edits.insert(texts, at: line)
+            document.setLineEdits(edits)
+            list.move(LineMove(inserted: [line..<line + texts.count]), edits: document.lineEdits)
+        }
+
+        @Test func aRecordOnALineAddedPastTheFilesEndCollapsesAndUndoes() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            let line = Self.recordCount
+            add(["{\"x\":1}"], at: line, document, list)
+            list.select(line: line)
+            #expect(window.isAvailable(#selector(DocumentWindowController.expandRecord(_:))))
+            window.expandRecord(line: line)
+            endEvent()
+            list.expandedRecord(ofLine: line)?.text = "{\"x\": 2}"
+            window.collapseRecord(line: line)
+            endEvent()
+            #expect(list.expandedRecord(ofLine: line) == nil)
+            #expect(document.lineEdits.text(ofLine: line, in: document.lines!) == "{\"x\":2}")
+            document.undoManager?.undo()   // Collapse Record
+            #expect(list.expandedRecord(ofLine: line)?.text == "{\"x\": 2}")
+            #expect(document.lineEdits.text(ofLine: line, in: document.lines!) == "{\"x\":1}")
+            document.undoManager?.redo()
+            #expect(list.expandedRecord(ofLine: line) == nil)
+            #expect(document.lineEdits.text(ofLine: line, in: document.lines!) == "{\"x\":2}")
+        }
+
+        @Test func aSaveDuringWhichLinesMovedKeepsARecordAndProblemsPastTheFilesEnd() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            await window.checkingForTesting?.value
+            let end = Self.recordCount
+            add(["", "", "{bad"], at: end, document, list)
+            window.expandRecord(line: end)
+            endEvent()
+            list.expandedRecord(ofLine: end)?.text = "{\"new\":1}"
+            // Lines added at the start while the save writes, which the window's problems follow: the record and the
+            // problem end up past the end of the file the save writes, which the document's lines read after it, as
+            // well as the file before, until the next save.
+            let source = try #require(document.expandedLinesSource)
+            var first = true
+            document.expandedLinesSource = { [unowned self] in
+                if first {
+                    first = false
+                    DispatchQueue.main.async {
+                        self.add(["{\"a\":1}", "{\"b\":2}", "{\"c\":3}"], at: 0, document, list)
+                        window.showForTesting(LineChecker.Result(problems: [
+                            LineProblem(line: end + 5, diagnostic: Diagnostic(range: NSRange(), message: "Line \(end + 6): Bad")),
+                        ], errors: 1))
+                    }
+                }
+                return source()
+            }
+            await saved(document)
+            try #require(document.lines?.count == end + 3)
+            #expect(list.expandedRecord(ofLine: end + 3)?.text == "{\"new\":1}")
+            #expect(window.status.diagnostics?.map(\.message) == ["Line \(end + 6): Bad"])
+            #expect(await waitUntil { !document.hasUnautosavedChanges })
+            #expect(window.status.diagnostics?.map(\.message) == ["Line \(end + 6): Bad"])
+            let written = try String(contentsOf: try #require(document.fileURL), encoding: .utf8)
+            #expect(written == "{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n" + Self.contents(clean: true) + "{\"new\":1}\n\n{bad\n")
         }
 
         @Test func undoingAnExpandCollapsesIt() async throws {
@@ -866,7 +958,7 @@ extension AppTests {
             list.expandedRecord(ofLine: 2)!.text = "{\"id\":2}"
             window.collapseRecord(line: 2)
             endEvent()
-            #expect(document.lineEdits.replaced[2] == "{\"id\":2}")
+            #expect(document.lineEdits.replacement(ofLine: 2) == "{\"id\":2}")
             document.undoManager?.undo()
             #expect(list.expandedRecord(ofLine: 2)?.text == "{\"id\":2}")
             #expect(document.lineEdits.isEmpty)
@@ -990,19 +1082,9 @@ extension AppTests {
             #expect(window.validateMenuItem(collapseAll))
             window.collapseRecord(collapse)
             #expect(list.expandedRecord(ofLine: 4) == nil)
-            // Format, Expand All and the commands stay off.
-            for action in [#selector(DocumentWindowController.formatDocument(_:)),
-                           #selector(DocumentWindowController.expandAll(_:))] {
-                #expect(!window.isAvailable(action), "\(action)")
-            }
-        }
-
-        @Test func expandRecordIsOffForABlankLine() async throws {
-            let (_, window) = try open()   // line 3 is blank
-            let list = try await list(window)
-            let expand = NSMenuItem(title: "", action: #selector(DocumentWindowController.expandRecord(_:)), keyEquivalent: "")
-            list.select(line: 2)
-            #expect(!window.validateMenuItem(expand))
+            // Expand All stays off; Format is on once the list is scanned.
+            #expect(!window.isAvailable(#selector(DocumentWindowController.expandAll(_:))))
+            #expect(window.isAvailable(#selector(DocumentWindowController.formatDocument(_:))))
         }
 
         @Test func theListsButtonsAndKeysExpandAndCollapseAsUndoSteps() async throws {
@@ -1124,8 +1206,8 @@ extension AppTests {
             #expect(written.starts(with: Data("{\"id\":0}\r\n".utf8)))   // its CRLF ending kept
             document.undoManager?.undo()   // Collapse All Records
             endEvent()
-            #expect(document.lineEdits.replaced[0] == "{\"id\":-1}\r")
-            #expect(document.lineEdits.replaced[last] == "{\"id\":-2}\r")
+            #expect(document.lineEdits.replacement(ofLine: 0) == "{\"id\":-1}\r")
+            #expect(document.lineEdits.replacement(ofLine: last) == "{\"id\":-2}\r")
             #expect(list.expandedLines == [0, last])
             #expect(list.expandedRecord(ofLine: 0)?.original == "{\"id\":-1}\r")
             document.undoManager?.redo()
@@ -1144,7 +1226,7 @@ extension AppTests {
             list.expandedRecord(ofLine: 0)!.text = "{\"id\":100}"
             window.collapseRecord(line: 0)
             endEvent()
-            #expect(document.lineEdits.replaced[0] == "{\"id\":100}")
+            #expect(document.lineEdits.replacement(ofLine: 0) == "{\"id\":100}")
             window.expandRecord(line: 10)
             endEvent()
             list.expandedRecord(ofLine: 10)!.text = "{"
@@ -1154,7 +1236,7 @@ extension AppTests {
             document.undoManager?.undo()   // Collapse Record of line 0: ten are open, so it can't come back
             endEvent()
             // The line keeps the record's change, rather than losing it with the record left collapsed.
-            #expect(document.lineEdits.replaced[0] == "{\"id\":100}")
+            #expect(document.lineEdits.replacement(ofLine: 0) == "{\"id\":100}")
             #expect(list.expandedRecord(ofLine: 0) == nil)
             #expect(document.problem == .notice(RecordListView.limitNotice))
             #expect(document.hasUnautosavedChanges)
@@ -1175,12 +1257,12 @@ extension AppTests {
             endEvent()
             document.undoManager?.undo()   // Collapse Record: the line is expanded already
             endEvent()
-            #expect(document.lineEdits.replaced[2] == "{\"id\":2}")
+            #expect(document.lineEdits.replacement(ofLine: 2) == "{\"id\":2}")
             #expect(list.expandedRecord(ofLine: 2)?.original == "{\"id\":2}")
             list.expandedRecord(ofLine: 2)!.text = "{\"id\":2}"
             window.collapseRecord(line: 2)
             endEvent()
-            #expect(document.lineEdits.replaced[2] == "{\"id\":2}")
+            #expect(document.lineEdits.replacement(ofLine: 2) == "{\"id\":2}")
         }
 
         @Test func recordsCollapseAndComeBackBeforeTheScanEnds() async throws {
@@ -1202,7 +1284,7 @@ extension AppTests {
             endEvent()
             let collapsed = list.expandedRecord(ofLine: 3) == nil
             #expect(collapsed)
-            #expect(document.lineEdits.replaced[3] == "{\"id\":3}")
+            #expect(document.lineEdits.replacement(ofLine: 3) == "{\"id\":3}")
             document.undoManager?.undo()
             endEvent()
             let restored = list.expandedRecord(ofLine: 3)?.text
@@ -1274,6 +1356,1331 @@ extension AppTests {
             window.collapseRecord(line: 0)
             #expect(document.displayName == DraftStore.name(for: "{\"first\":true}"))
             #expect(window.window?.title == document.displayName)
+        }
+
+        // MARK: Deleting and adding rows
+
+        @Test func deletingRowsIsOneUndoStep() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            let count = list.lineCount
+            window.deleteLines([1, 2, 5])
+            endEvent()
+            #expect(list.lineCount == count - 3)
+            #expect(list.rowTextForTesting(1) == Self.record(3))
+            #expect(list.selectedLine == 1)
+            #expect(document.hasUnautosavedChanges)
+            #expect(document.undoManager?.undoActionName == "Delete Records")
+            document.undoManager?.undo()
+            endEvent()
+            #expect(list.lineCount == count)
+            #expect(list.rowTextForTesting(1) == Self.record(1))
+            #expect(document.lineEdits.isEmpty)
+            #expect(!document.hasUnautosavedChanges)   // back as saved
+            document.updateChangeCount(.changeUndone)   // what AppKit does after Undo
+            #expect(!document.appKitCountsAnEdit)
+            #expect(document.undoManager?.redoActionName == "Delete Records")
+            document.undoManager?.redo()
+            #expect(list.lineCount == count - 3)
+            #expect(list.rowTextForTesting(2) == Self.record(4))
+            #expect(document.hasUnautosavedChanges)
+            #expect(document.undoManager?.undoActionName == "Delete Records")
+        }
+
+        @Test func deletingOneRowIsNamedForOne() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            _ = try await list(window)
+            window.deleteLines([4])
+            endEvent()
+            #expect(document.undoManager?.undoActionName == "Delete Record")
+        }
+
+        @Test func undoingADeleteAfterTheSaveBringsTheLinesBack() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.deleteLines([0])
+            endEvent()
+            await saved(document)
+            #expect(list.rowTextForTesting(0) == Self.record(1))
+            #expect(try savedLine(document, 0) == Self.record(1))
+            document.undoManager?.undo()
+            #expect(list.rowTextForTesting(0) == Self.record(0))
+            await saved(document)
+            let text = try String(contentsOf: try #require(document.fileURL), encoding: .utf8)
+            #expect(text == Self.contents(clean: true))
+            // Redo after two saves deletes the line again.
+            document.undoManager?.redo()
+            #expect(list.rowTextForTesting(0) == Self.record(1))
+            await saved(document)
+            #expect(try savedLine(document, 0) == Self.record(1))
+        }
+
+        @Test func deletingAnExpandedRecordKeepsItsTextForUndo() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.expandRecord(line: 1)
+            endEvent()
+            let record = try #require(list.expandedRecord(ofLine: 1))
+            record.editor.textView.string = "{\"changed\":true}"
+            record.editor.textView.didChangeText()
+            window.deleteLines([1])
+            endEvent()
+            #expect(list.expandedLines.isEmpty)
+            #expect(list.rowTextForTesting(1) == Self.record(2))
+            document.undoManager?.undo()
+            endEvent()
+            // The record comes back as it was, with what was typed in it, still to save.
+            let back = try #require(list.expandedRecord(ofLine: 1))
+            #expect(back.text == "{\"changed\":true}")
+            #expect(back.isChanged)
+            #expect(back.original == Self.record(1))
+            #expect(document.lineEdits.isEmpty)
+            #expect(document.hasUnautosavedChanges)
+            document.undoManager?.redo()
+            #expect(list.expandedLines.isEmpty)
+            #expect(list.rowTextForTesting(1) == Self.record(2))
+            document.undoManager?.undo()
+            #expect(list.expandedRecord(ofLine: 1)?.text == "{\"changed\":true}")
+            await saved(document)
+            #expect(try savedLine(document, 1) == "{\"changed\":true}")
+        }
+
+        @Test func undoingADeleteOfAnExpandedRecordAfterASaveBringsItBack() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.expandRecord(line: 1)
+            endEvent()
+            list.expandedRecord(ofLine: 1)!.text = "{\"changed\":true}"
+            window.deleteLines([1])
+            endEvent()
+            await saved(document)
+            #expect(try savedLine(document, 1) == Self.record(2))
+            document.undoManager?.undo()
+            #expect(list.expandedRecord(ofLine: 1)?.text == "{\"changed\":true}")
+            #expect(document.hasUnautosavedChanges)
+            await saved(document)
+            #expect(try savedLine(document, 1) == "{\"changed\":true}")
+            #expect(try savedLine(document, 2) == Self.record(2))
+        }
+
+        @Test func undoingADeleteWithTenRecordsOpenKeepsTheRecordsTextInItsLine() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            let count = list.lineCount
+            window.expandRecord(line: 0)
+            endEvent()
+            list.expandedRecord(ofLine: 0)!.text = "{\"id\":100}"
+            window.deleteLines([0])
+            endEvent()
+            for line in 0..<10 { list.expand(line: line) }   // not undo steps, so the delete is undone next
+            document.undoManager?.undo()   // Delete Record: no room for the record
+            #expect(list.lineCount == count)
+            #expect(list.expandedRecord(ofLine: 0) == nil)
+            #expect(list.expandedLines == Array(1...10))
+            // The line keeps what was typed in the record, rather than losing it.
+            #expect(document.lineEdits.replacement(ofLine: 0) == "{\"id\":100}")
+            #expect(document.problem == .notice(RecordListView.limitNotice))
+            #expect(document.hasUnautosavedChanges)
+            await saved(document)
+            #expect(try savedLine(document, 0) == "{\"id\":100}")
+        }
+
+        @Test func problemsMoveWithTheirLines() async throws {
+            let (_, window) = try open(Self.contents())   // blank line 3, invalid line 5
+            let list = try await list(window)
+            #expect(await waitUntil { !window.status.isChecking && window.status.totalProblems == 2 })
+            window.deleteLines([0])
+            endEvent()
+            #expect(list.problems[3]?.message.hasPrefix("Line 4: ") == true)
+            #expect(list.problems[1]?.message.hasPrefix("Line 2: ") == true)
+            #expect(window.status.totalProblems == 2)
+            #expect(window.status.diagnostics?.map(\.message).allSatisfy {
+                $0.hasPrefix("Line 2: ") || $0.hasPrefix("Line 4: ")
+            } == true)
+        }
+
+        @Test func deletingAProblemLineTakesItsProblem() async throws {
+            let (document, window) = try open(Self.contents())
+            let list = try await list(window)
+            #expect(await waitUntil { !window.status.isChecking && window.status.totalProblems == 2 })
+            window.deleteLines([4])
+            endEvent()
+            #expect(window.status.totalProblems == 1)
+            #expect(list.problems[4] == nil)
+            document.undoManager?.undo()
+            #expect(window.status.totalProblems == 2)
+            #expect(list.problems[4]?.severity == .error)
+            #expect(list.problems[4]?.message.hasPrefix("Line 5: ") == true)
+        }
+
+        @Test func aDeleteWhileCheckingShowsProblemsOnTheLinesAsTheyAreNow() async throws {
+            let (_, window) = try open(Self.contents())
+            let list = try await list(window)
+            window.deleteLines([0, 1])
+            endEvent()
+            #expect(await waitUntil { !window.status.isChecking })
+            #expect(window.status.totalProblems == 2)
+            #expect(list.problems[0]?.message.hasPrefix("Line 1: ") == true)   // the blank line, now first
+            #expect(list.problems[2]?.message.hasPrefix("Line 3: ") == true)
+            #expect(window.status.diagnostics?.map { $0.message.prefix(8) } == ["Line 1: ", "Line 3: "])
+        }
+
+        @Test func aLineLeftBlankBeforeTheEndLosesItsWarningWhenTheRecordsAfterItGo() async throws {
+            let (_, window) = try open(Self.contents())
+            let list = try await list(window)
+            #expect(await waitUntil { !window.status.isChecking && window.status.totalProblems == 2 })
+            // Everything after the blank line goes: it ends the file, and isn't before a record any more.
+            window.deleteLines(IndexSet(integersIn: 3..<list.lineCount))
+            endEvent()
+            #expect(list.lineCount == 3)
+            #expect(window.status.totalProblems == 0)
+            #expect(list.problems.isEmpty)
+        }
+
+        @Test func deletingEveryRowAndUndoing() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            let count = list.lineCount
+            list.tableView.selectAll(nil)
+            window.delete(nil)
+            endEvent()
+            #expect(list.lineCount == 0)
+            document.undoManager?.undo()
+            #expect(list.lineCount == count)
+            #expect(document.lineEdits.isEmpty)
+            #expect(list.rowTextForTesting(count - 1) == Self.record(count - 1))
+        }
+
+        @Test func theDeleteKeyDeletesTheSelectedRowsAsAnUndoStep() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            list.select(line: 3)
+            #expect(list.tableView.handle(key: .delete))
+            endEvent()
+            #expect(list.rowTextForTesting(3) == Self.record(4))
+            #expect(document.undoManager?.undoActionName == "Delete Record")
+        }
+
+        @Test func deleteAndAddRecordBelowWaitForTheScan() async throws {
+            let (_, window) = try open(Self.contents(clean: true))
+            let list = try #require(window.surface as? RecordListView)
+            let delete = NSMenuItem(title: "", action: #selector(DocumentWindowController.delete(_:)), keyEquivalent: "")
+            let add = NSMenuItem(title: "", action: #selector(DocumentWindowController.addRecordBelow(_:)), keyEquivalent: "")
+            list.select(line: 0)
+            if !list.lines.isComplete {
+                #expect(!window.validateMenuItem(delete))
+                #expect(!window.validateMenuItem(add))
+                let count = list.lineCount
+                window.deleteLines([0])
+                window.addRecordBelow(nil)
+                #expect(list.lineCount == count)
+            }
+            _ = try await self.list(window)
+            #expect(window.validateMenuItem(delete))
+            #expect(window.validateMenuItem(add))
+            list.tableView.deselectAll(nil)
+            #expect(!window.validateMenuItem(delete))
+            #expect(window.validateMenuItem(add))
+        }
+
+        @Test func addRecordBelowAddsAnEmptyExpandedRecord() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            let count = list.lineCount
+            list.select(line: 2)
+            window.addRecordBelow(nil)
+            endEvent()
+            #expect(list.lineCount == count + 1)
+            let record = try #require(list.expandedRecord(ofLine: 3))
+            #expect(record.text == "")
+            #expect(list.selectedLine == 3)
+            #expect(list.rowTextForTesting(4) == Self.record(3))
+            #expect(document.undoManager?.undoActionName == "Add Record")
+            document.undoManager?.undo()
+            #expect(list.lineCount == count)
+            #expect(list.expandedLines.isEmpty)
+            #expect(document.lineEdits.isEmpty)
+            #expect(!document.hasUnautosavedChanges)
+            #expect(document.undoManager?.redoActionName == "Add Record")
+            document.undoManager?.redo()
+            #expect(list.lineCount == count + 1)
+            #expect(list.expandedRecord(ofLine: 3)?.text == "")
+        }
+
+        @Test func undoingAnAddedRecordWithTextAndRedoingBringsItBack() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            list.select(line: 0)
+            window.addRecordBelow(nil)
+            endEvent()
+            list.expandedRecord(ofLine: 1)!.text = "{\"new\":1}"
+            document.undoManager?.undo()   // Add Record: the row and its record go in one step
+            #expect(list.expandedLines.isEmpty)
+            #expect(list.rowTextForTesting(1) == Self.record(1))
+            #expect(!document.hasUnautosavedChanges)
+            document.undoManager?.redo()
+            #expect(list.expandedRecord(ofLine: 1)?.text == "{\"new\":1}")
+            await saved(document)
+            #expect(try savedLine(document, 1) == "{\"new\":1}")
+            #expect(try savedLine(document, 2) == Self.record(1))
+        }
+
+        @Test func addRecordBelowWithNothingSelectedAddsAtTheEndAndSaves() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            list.tableView.deselectAll(nil)
+            let end = list.lineCount
+            window.addRecordBelow(nil)
+            endEvent()
+            let record = try #require(list.expandedRecord(ofLine: end))
+            record.text = "{\"last\":true}"
+            await saved(document)
+            #expect(list.expandedRecord(ofLine: end) != nil)   // still expanded
+            let text = try String(contentsOf: try #require(document.fileURL), encoding: .utf8)
+            #expect(text == Self.contents(clean: true) + "{\"last\":true}\n")
+        }
+
+        @Test func aRecordAddedAtTheEndCollapsesUndoesAndRedoes() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            let end = list.lineCount
+            list.select(line: end - 1)
+            window.addRecordBelow(nil)
+            endEvent()
+            list.expandedRecord(ofLine: end)!.text = "{\"x\": 2}"
+            window.collapseRecord(line: end)
+            endEvent()
+            #expect(list.expandedRecord(ofLine: end) == nil)
+            #expect(document.lineEdits.text(ofLine: end, in: document.lines!) == "{\"x\":2}")
+            document.undoManager?.undo()   // Collapse Record
+            #expect(list.expandedRecord(ofLine: end)?.text == "{\"x\": 2}")
+            document.undoManager?.redo()
+            #expect(list.expandedRecord(ofLine: end) == nil)
+            #expect(document.lineEdits.text(ofLine: end, in: document.lines!) == "{\"x\":2}")
+            document.undoManager?.undo()   // Collapse Record
+            document.undoManager?.undo()   // Add Record
+            #expect(list.lineCount == end)
+            #expect(list.expandedLines.isEmpty)
+            #expect(document.lineEdits.isEmpty)
+        }
+
+        @Test func addRecordBelowStopsAtTenRecords() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            for line in 0..<10 {
+                window.expandRecord(line: line)
+                endEvent()
+            }
+            let count = list.lineCount
+            let add = NSMenuItem(title: "", action: #selector(DocumentWindowController.addRecordBelow(_:)), keyEquivalent: "")
+            #expect(window.validateMenuItem(add))
+            window.addRecordBelow(nil)
+            #expect(list.lineCount == count)
+            #expect(document.problem == .notice(RecordListView.limitNotice))
+        }
+
+        @Test func addRecordBelowAfterASaveUndoes() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            list.select(line: 4)
+            window.addRecordBelow(nil)
+            endEvent()
+            list.expandedRecord(ofLine: 5)!.text = "{\"new\":5}"
+            await saved(document)
+            #expect(try savedLine(document, 5) == "{\"new\":5}")
+            document.undoManager?.undo()
+            #expect(list.expandedLines.isEmpty)
+            #expect(list.rowTextForTesting(5) == Self.record(5))
+            await saved(document)
+            let text = try String(contentsOf: try #require(document.fileURL), encoding: .utf8)
+            #expect(text == Self.contents(clean: true))
+        }
+
+        @Test func anAddedRecordIsChecked() async throws {
+            let (_, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            #expect(await waitUntil { !window.status.isChecking })
+            list.select(line: 0)
+            window.addRecordBelow(nil)
+            endEvent()
+            list.expandedRecord(ofLine: 1)!.text = "{bad"
+            window.collapseRecord(line: 1)   // invalid: stays expanded
+            list.expandedRecord(ofLine: 1)!.text = ""
+            window.collapseRecord(line: 1)   // an empty record collapses to a blank line, which gets the warning
+            endEvent()
+            #expect(list.expandedLines.isEmpty)
+            #expect(window.status.totalProblems == 1)
+            #expect(list.problems[1]?.severity == .warning)
+        }
+
+        @Test func undoingADeleteKeepsTypingSavedSinceInARecordThatMoved() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.expandRecord(line: 5)
+            endEvent()
+            window.deleteLines([1])
+            endEvent()
+            list.expandedRecord(ofLine: 4)!.text = "{\"typed\":true}"
+            await saved(document)
+            #expect(try savedLine(document, 4) == "{\"typed\":true}")
+            document.undoManager?.undo()   // Delete Record: only line 1 comes back
+            endEvent()
+            #expect(list.expandedRecord(ofLine: 5)?.text == "{\"typed\":true}")
+            #expect(document.lineEdits.text(ofLine: 5, in: document.lines!) == "{\"typed\":true}")
+            #expect(list.rowTextForTesting(1) == Self.record(1))
+            await saved(document)
+            #expect(try savedLine(document, 1) == Self.record(1))
+            #expect(try savedLine(document, 5) == "{\"typed\":true}")
+        }
+
+        /// Empties the last line of a file without a final line break once a record added below it has made it not the
+        /// last, then deletes that record: the emptied line is last again. Returns the line count before.
+        func emptyALastLineWithoutABreakBehindAnAddedRecord(_ window: DocumentWindowController,
+                                                            _ list: RecordListView) -> Int {
+            let count = list.lineCount
+            list.select(line: count - 1)
+            window.addRecordBelow(nil)
+            endEvent()
+            window.collapseRecord(line: count)
+            endEvent()
+            window.expandRecord(line: count - 1)
+            endEvent()
+            list.expandedRecord(ofLine: count - 1)!.text = ""
+            window.collapseRecord(line: count - 1)
+            endEvent()
+            window.deleteLines([count])
+            endEvent()
+            return count
+        }
+
+        @Test func anEmptiedLastLineWithoutABreakIsSavedAsAnEmptyLineAndUndoes() async throws {
+            var text = Self.contents(clean: true)
+            text.removeLast()   // no final line break
+            let (document, window) = try open(text)
+            let list = try await list(window)
+            let count = emptyALastLineWithoutABreakBehindAnAddedRecord(window, list)
+            #expect(document.lineEdits.replacement(ofLine: count - 1) == "")
+            #expect(list.lineCount == count)
+            await saved(document)
+            // The empty line is written with the file's line ending, so the file has the document's lines.
+            #expect(list.lineCount == count)
+            #expect(document.lines?.count == count)
+            let written = try String(contentsOf: try #require(document.fileURL), encoding: .utf8)
+            #expect(written == String(text.dropLast(Self.record(count - 1).utf8.count)) + "\n")
+            #expect(document.undoManager?.undoActionName == "Delete Record")
+            document.undoManager?.undo()
+            endEvent()
+            #expect(list.lineCount == count + 1)
+            #expect(list.rowTextForTesting(count - 1) == "")
+            document.undoManager?.redo()
+            endEvent()
+            #expect(list.lineCount == count)
+            await saved(document)
+            #expect(try String(contentsOf: try #require(document.fileURL), encoding: .utf8) == written)
+        }
+
+        @Test func undoingACollapseOverAnEmptiedLastLineWithoutABreakEmptiesItAgain() async throws {
+            var text = Self.contents(clean: true)
+            text.removeLast()   // no final line break
+            let (document, window) = try open(text)
+            let list = try await list(window)
+            let last = emptyALastLineWithoutABreakBehindAnAddedRecord(window, list) - 1
+            window.expandRecord(line: last)
+            endEvent()
+            list.expandedRecord(ofLine: last)!.text = "{\"x\":1}"
+            window.collapseRecord(line: last)
+            endEvent()
+            #expect(document.lineEdits.replacement(ofLine: last) == "{\"x\":1}")
+            document.undoManager?.undo()   // Collapse: the line is empty again, its record open with what was typed
+            endEvent()
+            #expect(document.lineEdits.replacement(ofLine: last) == "")
+            #expect(list.expandedRecord(ofLine: last)?.text == "{\"x\":1}")
+        }
+
+        @Test func undoingADeleteAfterTheLinesChangedBehindItClearsUndoAndSaysWhy() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.expandRecord(line: 0)
+            endEvent()
+            window.deleteLines([3])
+            endEvent()
+            let lines = try #require(document.lines)
+            // As when another program writes the file while a save reads it back: the document has a line fewer
+            // than the step left, which no undo step did.
+            var edits = document.lineEdits
+            edits.delete(0..<1)
+            document.setLineEdits(edits)
+            list.replaceLines(lines, edits: document.lineEdits)
+            let count = list.lineCount
+            #expect(document.undoManager?.undoActionName == "Delete Record")
+            document.undoManager?.undo()
+            #expect(await waitUntil { document.undoManager?.canUndo == false })
+            #expect(document.undoManager?.canRedo == false)
+            #expect(document.problem == .notice("Undo isn't available because the file changed."))
+            #expect(list.lineCount == count)
+        }
+
+        @Test func redoingADeleteKeepsTypingSavedSinceInARecordThatMoved() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.deleteLines([1])
+            endEvent()
+            document.undoManager?.undo()   // Delete Record
+            endEvent()
+            // A new undo step would drop the redo: expand it as the list does without the window.
+            list.expand(line: 5)
+            list.expandedRecord(ofLine: 5)!.text = "{\"typed\":true}"
+            await saved(document)
+            #expect(try savedLine(document, 5) == "{\"typed\":true}")
+            #expect(document.undoManager?.canRedo == true)
+            document.undoManager?.redo()   // Delete Record: only line 1 goes
+            endEvent()
+            #expect(list.expandedRecord(ofLine: 4)?.text == "{\"typed\":true}")
+            #expect(document.lineEdits.text(ofLine: 4, in: document.lines!) == "{\"typed\":true}")
+            await saved(document)
+            #expect(try savedLine(document, 1) == Self.record(2))
+            #expect(try savedLine(document, 4) == "{\"typed\":true}")
+        }
+
+        @Test func undoingADeleteKeepsWhatAnUndoneExpandLeftInALine() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.deleteLines([1])
+            endEvent()
+            window.expandRecord(line: 4)
+            endEvent()
+            list.expandedRecord(ofLine: 4)!.text = "{\"typed\":true}"
+            document.undoManager?.undo()   // Expand Record: the typing becomes the line
+            #expect(document.lineEdits.text(ofLine: 4, in: document.lines!) == "{\"typed\":true}")
+            document.undoManager?.undo()   // Delete Record
+            #expect(document.lineEdits.text(ofLine: 5, in: document.lines!) == "{\"typed\":true}")
+            #expect(document.lineEdits.text(ofLine: 1, in: document.lines!) == Self.record(1))
+            #expect(document.hasUnautosavedChanges)
+        }
+
+        @Test func undoingADeleteAfterASaveKeepsTheLinesEndings() async throws {
+            // CRLF for over a megabyte, so the file opens as a list, then LF: deleting the CRLF lines makes the saved
+            // file's first line, whose ending new text gets, an LF one.
+            let long = String(repeating: "x", count: 1000)
+            let crlf = (0..<1100).map { "{\"crlf\":\($0),\"pad\":\"\(long)\"}\r\n" }.joined()
+            let lf = (0..<5000).map { "{\"lf\":\($0),\"pad\":\"\(long)\"}\n" }.joined()
+            let (document, window) = try open(crlf + lf)
+            let list = try await list(window)
+            window.deleteLines(IndexSet(integersIn: 0..<1100))
+            endEvent()
+            await saved(document)
+            let url = try #require(document.fileURL)
+            #expect(try Data(contentsOf: url) == Data(lf.utf8))
+            document.undoManager?.undo()
+            #expect(list.lineCount == 6100)
+            await saved(document)
+            #expect(try Data(contentsOf: url) == Data((crlf + lf).utf8))
+        }
+
+        @Test func theScanAndASaveKnowTheLineEndings() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            _ = try await list(window)
+            #expect(document.lines?.endings == [.lf])
+            window.deleteLines([0])
+            endEvent()
+            await saved(document)
+            #expect(document.lines?.endings == [.lf])   // from the writer, without a scan
+        }
+
+        @Test func undoingADeleteSelectsTheLinesThatCameBack() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.deleteLines([2, 3, 7])
+            endEvent()
+            #expect(list.selectedLines == IndexSet(integer: 2))
+            document.undoManager?.undo()
+            #expect(list.selectedLines == IndexSet([2, 3, 7]))
+            document.undoManager?.redo()
+            #expect(list.selectedLines == IndexSet(integer: 2))
+        }
+
+        @Test func aRecordBetweenTwoDeletedRangesMovesAndComesBack() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.expandRecord(line: 4)
+            endEvent()
+            list.expandedRecord(ofLine: 4)!.text = "{\"four\":4}"
+            window.deleteLines(IndexSet([1, 2, 6, 7]))
+            endEvent()
+            #expect(list.expandedLines == [2])
+            #expect(list.expandedRecord(ofLine: 2)?.text == "{\"four\":4}")
+            #expect(list.rowTextForTesting(3) == Self.record(5))
+            #expect(list.rowTextForTesting(4) == Self.record(8))
+            document.undoManager?.undo()
+            #expect(list.expandedLines == [4])
+            #expect(list.expandedRecord(ofLine: 4)?.text == "{\"four\":4}")
+            #expect((0..<9).filter { $0 != 4 }.allSatisfy { list.rowTextForTesting($0) == Self.record($0) })
+            document.undoManager?.redo()
+            #expect(list.expandedLines == [2])
+        }
+
+        @Test func undoingADeleteOfManyLinesChecksEverythingAgain() async throws {
+            let (document, window) = try open(Self.contents())
+            let list = try await list(window)
+            #expect(await waitUntil { !window.status.isChecking && window.status.totalProblems == 2 })
+            window.deleteLines(IndexSet(integersIn: 0..<2000))
+            endEvent()
+            #expect(window.status.totalProblems == 0)
+            #expect(!window.status.isChecking)
+            document.undoManager?.undo()   // 2,000 lines come back: more than are checked one by one
+            #expect(window.status.isChecking)
+            #expect(await waitUntil { !window.status.isChecking })
+            #expect(window.status.totalProblems == 2)
+            #expect(list.problems[2]?.severity == .warning)
+            #expect(list.problems[4]?.severity == .error)
+        }
+
+        @Test func undoingAnAddedInvalidRecordIsOneStepWithoutAProblem() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            list.select(line: 2)
+            window.addRecordBelow(nil)
+            endEvent()
+            list.expandedRecord(ofLine: 3)!.text = "{bad"
+            document.undoManager?.undo()   // Add Record
+            endEvent()
+            #expect(list.expandedLines.isEmpty)
+            #expect(list.rowTextForTesting(3) == Self.record(3))
+            #expect(document.problem == nil)
+            #expect(document.undoManager?.canUndo == false)
+            document.undoManager?.redo()
+            #expect(list.expandedRecord(ofLine: 3)?.text == "{bad")
+            #expect(list.expandedRecord(ofLine: 3)?.isChanged == true)
+            #expect(document.undoManager?.canRedo == false)
+        }
+
+        @Test func reloadingClearsDeleteFromUndo() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            _ = try await list(window)
+            window.deleteLines([0])
+            endEvent()
+            #expect(document.undoManager?.canUndo == true)
+            try document.read(from: try #require(document.fileURL), ofType: "public.data")
+            #expect(document.undoManager?.canUndo == false)
+        }
+
+        @Test func choosingPlainTextAfterADeleteClearsUndo() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            _ = try await list(window)
+            window.deleteLines([0])
+            endEvent()
+            document.chooseType(Document.plainTextID)
+            #expect(await waitUntil { !(window.surface is RecordListView) })
+            #expect(document.undoManager?.canUndo == false)
+            let text = try String(contentsOf: try #require(document.fileURL), encoding: .utf8)
+            #expect(text.hasPrefix(Self.record(1) + "\n"))
+        }
+
+        @Test func deleteAndAddRecordBelowAreOffBehindASheet() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.showWindow(nil)
+            defer { document.close() }
+            let parent = try #require(window.window)
+            list.select(line: 1)
+            let delete = #selector(DocumentWindowController.delete(_:))
+            let add = #selector(DocumentWindowController.addRecordBelow(_:))
+            #expect(window.isAvailable(delete) && window.isAvailable(add))
+            let sheet = GoToLineSheet()
+            sheet.begin(for: parent) { _ in }
+            #expect(parent.attachedSheet != nil)
+            #expect(!window.isAvailable(delete) && !window.isAvailable(add))
+            let count = list.lineCount
+            window.delete(nil)
+            window.addRecordBelow(nil)
+            #expect(list.lineCount == count)
+            parent.endSheet(try #require(parent.attachedSheet))
+        }
+
+        @Test func expandRecordIsOnForABlankLine() async throws {
+            let (_, window) = try open()   // line 3 is blank
+            let list = try await list(window)
+            let expand = NSMenuItem(title: "", action: #selector(DocumentWindowController.expandRecord(_:)), keyEquivalent: "")
+            list.select(line: 2)
+            #expect(window.validateMenuItem(expand))
+            window.expandRecord(expand)
+            #expect(list.expandedRecord(ofLine: 2)?.text == "")
+        }
+
+        @Test func theMenusHaveDeleteAndAddRecordBelow() throws {
+            _ = NSApplication.shared   // the menu's language menu asks NSApp
+            let menu = MainMenu(controller: testController).menu
+            let edit = try #require(menu.items.first { $0.title == "Edit" }?.submenu)
+            let delete = try #require(edit.items.first { $0.title == "Delete" })
+            #expect(delete.action == #selector(DocumentWindowController.delete(_:)))
+            let view = try #require(menu.items.first { $0.title == "View" }?.submenu)
+            let add = try #require(view.items.first { $0.title == "Add Record Below" })
+            #expect(add.action == #selector(DocumentWindowController.addRecordBelow(_:)))
+            #expect(add.keyEquivalent == "\r")
+            #expect(add.keyEquivalentModifierMask == .command)
+            #expect(PaletteEntry.shortcut(of: add) == "⌘↩")
+            func all(_ menu: NSMenu) -> [NSMenuItem] { menu.items.flatMap { [$0] + ($0.submenu.map(all) ?? []) } }
+            #expect(all(menu).count { $0.keyEquivalent == "\r" && $0.keyEquivalentModifierMask == .command } == 1)
+        }
+
+        @Test func addRecordBelowIsOffInTheEditor() throws {
+            let (_, window) = try open("{\"a\":1}\n", name: "small.jsonl")
+            #expect(!window.isAvailable(#selector(DocumentWindowController.addRecordBelow(_:))))
+        }
+
+        // MARK: Format and Sort Keys
+
+        static func spaced(_ n: Int) -> String {
+            "{ \"name\": \"row \(n)\", \"id\": \(n), \"pad\": \"" + String(repeating: "x", count: 60) + "\" }"
+        }
+
+        static func formatted(_ n: Int) -> String {
+            "{\"name\":\"row \(n)\",\"id\":\(n),\"pad\":\"" + String(repeating: "x", count: 60) + "\"}"
+        }
+
+        static func spacedContents() -> String {
+            (0..<recordCount).map(spaced).joined(separator: "\n") + "\n"
+        }
+
+        static let formatNotice = "Undoing Format also removed changes made after it. Choose Redo to bring them back."
+
+        /// Holds a change to every line at its first line until the test opens it; later lines go through.
+        final class LineGate: Sendable {
+            private let state = Mutex((started: false, isOpen: false))
+            private let gate = DispatchSemaphore(value: 0)
+
+            var hasStarted: Bool { state.withLock { $0.started } }
+
+            func open() {
+                let wasOpen = state.withLock { state in
+                    defer { state.isOpen = true }
+                    return state.isOpen
+                }
+                if !wasOpen { gate.signal() }
+            }
+
+            func pass(_ line: String) -> String {
+                let isOpen = state.withLock { state in
+                    state.started = true
+                    return state.isOpen
+                }
+                if !isOpen {
+                    gate.wait()
+                    gate.signal()   // for any other line waiting
+                }
+                return line
+            }
+
+            /// Format's change, held.
+            var format: @Sendable (String) throws -> String {
+                let expander = BundleRegistry.builtIn.bundle(id: "jsonl")!.recordExpander!
+                return { [self] line in try expander.collapse(pass(line)) }
+            }
+        }
+
+        /// Starts Format with its change held at the first line, and waits until it gets there.
+        func startHeldFormat(_ window: DocumentWindowController, gate: LineGate) async -> Task<Void, Never> {
+            let running = Task { await window.changeEveryLineForTesting(actionName: "Format", gate.format) }
+            #expect(await waitUntil { gate.hasStarted })
+            return running
+        }
+
+        @Test func formatRewritesEveryLineAsOneUndoStep() async throws {
+            var lines = (0..<Self.recordCount).map(Self.spaced)
+            lines.insert("", at: 3)
+            let (document, window) = try open(lines.joined(separator: "\n") + "\n")
+            let list = try await list(window)
+            #expect(window.isAvailable(#selector(DocumentWindowController.formatDocument(_:))))
+            await window.format()
+            endEvent()
+            #expect(list.lineCount == Self.recordCount)
+            #expect(list.rowTextForTesting(0) == Self.formatted(0))
+            #expect(await waitUntil { !window.status.isChecking })
+            #expect(window.status.totalProblems == 0)
+            #expect(window.status.work == nil)
+            #expect(document.undoManager?.undoActionName == "Format")
+            await saved(document)
+            let text = try String(contentsOf: try #require(document.fileURL), encoding: .utf8)
+            #expect(!text.contains(" \"id\"") && !text.contains("\n\n"))
+            #expect(text.hasPrefix(Self.formatted(0) + "\n"))
+            document.undoManager?.undo()
+            #expect(list.rowTextForTesting(0) == Self.spaced(0))
+            #expect(list.lineCount == Self.recordCount + 1)
+            await window.undoNoticeCheckForTesting?.value
+            #expect(document.problem == nil)   // nothing made after Format went
+            await saved(document)
+            #expect(try String(contentsOf: try #require(document.fileURL), encoding: .utf8) == lines.joined(separator: "\n") + "\n")
+            document.undoManager?.redo()
+            #expect(list.rowTextForTesting(0) == Self.formatted(0))
+            #expect(list.lineCount == Self.recordCount)
+        }
+
+        @Test func undoingFormatBeforeASaveReadsTheFileAgain() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            let list = try await list(window)
+            await window.format()
+            endEvent()
+            #expect(!document.lineEdits.isEmpty)
+            #expect(document.hasUnautosavedChanges)
+            document.undoManager?.undo()
+            #expect(document.lineEdits.isEmpty)
+            #expect(!document.hasUnautosavedChanges)
+            #expect(list.rowTextForTesting(5) == Self.spaced(5))
+        }
+
+        @Test func formatChangesNothingWhileALineIsInvalid() async throws {
+            let (document, window) = try open(Self.contents())   // "{bad}" on line 5
+            let list = try await list(window)
+            await window.format()
+            #expect(document.lineEdits.isEmpty)
+            #expect(list.selectedLine == 4)
+            #expect(document.undoManager?.canUndo == false)
+            #expect(!list.isReadOnly)
+            #expect(window.status.work == nil)
+        }
+
+        @Test func formatChangesNothingWhileALineIsNotValidUTF8() async throws {
+            var data = Data(Self.contents(clean: true).utf8)
+            data.append(contentsOf: [0x7B, 0x22, 0x61, 0x22, 0x3A, 0x22, 0xFF, 0x22, 0x7D, 0x0A])   // {"a":"\xFF"}
+            let (document, window) = try open(data)
+            let list = try await list(window)
+            #expect(list.lineCount == Self.recordCount + 1)
+            await window.format()
+            #expect(document.lineEdits.isEmpty)
+            #expect(list.selectedLine == Self.recordCount)
+            #expect(document.undoManager?.canUndo == false)
+            // The checker reads the line as valid, so the message shows here.
+            #expect(document.problem == .notice("Line \(Self.recordCount + 1): Not valid UTF-8."))
+        }
+
+        @Test func formatRefusingAnUnchangedExpandedRecordsLineSelectsTheRecordWithoutTheLinesRange() async throws {
+            var data = Data(Self.contents(clean: true).utf8)
+            data.append(contentsOf: [0x7B, 0x22, 0x61, 0x22, 0x3A, 0x22, 0xFF, 0x22, 0x7D, 0x0A])   // {"a":"\xFF"}
+            let (document, window) = try open(data)
+            let list = try await list(window)
+            let line = Self.recordCount
+            window.expandRecord(line: line)
+            endEvent()
+            let record = try #require(list.expandedRecord(ofLine: line))
+            #expect(!record.isChanged)
+            await window.format()
+            #expect(document.lineEdits.isEmpty)
+            #expect(list.selectedLine == line)
+            #expect(window.window?.firstResponder === record.editor.textView)
+            #expect(record.editor.textView.selectedRange() == NSRange(location: 0, length: 0))
+            #expect(document.problem == .notice("Line \(line + 1): Not valid UTF-8."))
+        }
+
+        @Test func sortKeysRunsOnTheList() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            let list = try await list(window)
+            let command = try #require(window.commands.first { $0.id == "jsonl.sortKeys" })
+            await window.run(command)
+            endEvent()
+            #expect(list.rowTextForTesting(0).hasPrefix("{\"id\":0,\"name\":\"row 0\""))
+            #expect(document.undoManager?.undoActionName == "Sort Keys")
+        }
+
+        @Test func theListOffersOnlyCommandsThatWorkALineAtATime() async throws {
+            let (_, window) = try open(Self.contents(clean: true))
+            _ = try await list(window)
+            #expect(window.commands.map(\.id) == ["jsonl.sortKeys"])
+            let (_, small) = try open("{\"a\":1}\n", name: "small.json")
+            #expect(small.commands.count == small.bundle?.commands.count)
+            #expect(small.commands.count > 1)
+        }
+
+        @Test func formatIncludesWhatWasTypedInExpandedRecords() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.expandRecord(line: 0)
+            endEvent()
+            let record = try #require(list.expandedRecord(ofLine: 0))
+            record.editor.textView.string = "{ \"typed\" : 1 }"
+            record.editor.textView.didChangeText()
+            await window.format()
+            endEvent()
+            #expect(list.expandedLines.isEmpty)
+            #expect(list.rowTextForTesting(0) == "{\"typed\":1}")
+            // Undo brings the record back as it was, with what was typed in it.
+            document.undoManager?.undo()
+            let back = try #require(list.expandedRecord(ofLine: 0))
+            #expect(back.text == "{ \"typed\" : 1 }")
+            #expect(list.rowTextForTesting(1) == Self.record(1))
+            #expect(document.problem == nil)
+            // Still to save, or saved already if an autosave came during Format.
+            await saved(document)
+            #expect(try savedLine(document, 0) == "{\"typed\":1}")
+        }
+
+        @Test func anInvalidExpandedRecordStopsFormat() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            window.expandRecord(line: 2)
+            endEvent()
+            let record = try #require(list.expandedRecord(ofLine: 2))
+            record.editor.textView.string = "{\"typed\": }"
+            record.editor.textView.didChangeText()
+            await window.format()
+            #expect(list.expandedRecord(ofLine: 2) != nil)
+            #expect(list.selectedLine == 2)
+            #expect(window.window?.firstResponder === record.editor.textView)
+            #expect(document.lineEdits.isEmpty)
+            #expect(document.undoManager?.undoActionName == "Expand Record")
+        }
+
+        @Test func theListIsReadOnlyWhileFormatRuns() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            let list = try await list(window)
+            window.expandRecord(line: 1)
+            endEvent()
+            list.select(line: 1)
+            let gate = LineGate()
+            let running = await startHeldFormat(window, gate: gate)
+            #expect(window.isFormattingForTesting)
+            #expect(list.isReadOnly)
+            #expect(window.status.work?.hasPrefix("Format…") == true)
+            for action in [#selector(DocumentWindowController.delete(_:)),
+                           #selector(DocumentWindowController.addRecordBelow(_:)),
+                           #selector(DocumentWindowController.formatDocument(_:)),
+                           #selector(DocumentWindowController.expandRecord(_:)),
+                           #selector(DocumentWindowController.collapseRecord(_:)),
+                           #selector(DocumentWindowController.collapseAll(_:))] {
+                #expect(!window.isAvailable(action), "\(action)")
+            }
+            // Undo is off, so no step changes the lines under the work.
+            #expect(document.undoManager?.canUndo == false)
+            document.undoManager?.undo()
+            #expect(list.expandedRecord(ofLine: 1) != nil)
+            window.collapseRecord(line: 1)
+            #expect(list.expandedRecord(ofLine: 1) != nil)
+            gate.open()
+            await running.value
+            endEvent()
+            #expect(!window.isFormattingForTesting)
+            #expect(!list.isReadOnly)
+            #expect(window.status.work == nil)
+            #expect(list.rowTextForTesting(1) == Self.formatted(1))
+            #expect(document.undoManager?.canUndo == true)
+            #expect(window.isAvailable(#selector(DocumentWindowController.formatDocument(_:))))
+        }
+
+        @Test func reloadingWhileFormatRunsDropsIt() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            _ = try await list(window)
+            let gate = LineGate()
+            let running = await startHeldFormat(window, gate: gate)
+            try document.read(from: try #require(document.fileURL), ofType: "public.data")
+            #expect(!window.isFormattingForTesting)
+            #expect(window.status.work == nil)
+            gate.open()
+            await running.value
+            let list = try await list(window)
+            #expect(document.lineEdits.isEmpty)
+            #expect(list.rowTextForTesting(0) == Self.spaced(0))
+            #expect(!list.isReadOnly)
+            #expect(document.undoManager?.canUndo == false)
+            #expect(document.undoManager?.canRedo == false)
+        }
+
+        @Test func closingWhileFormatRunsDropsItAndItsFile() async throws {
+            let before = try formatFiles()
+            let (document, window) = try open(Self.spacedContents())
+            _ = try await list(window)
+            let gate = LineGate()
+            let running = await startHeldFormat(window, gate: gate)
+            #expect(try formatFiles().count == before.count + 1)
+            document.close()
+            gate.open()
+            await running.value
+            #expect(document.lineEdits.isEmpty)
+            #expect(try formatFiles() == before)
+        }
+
+        /// The files Format is writing.
+        func formatFiles() throws -> Set<String> {
+            let folder = DocumentWindowController.formatFolder
+            guard FileManager.default.fileExists(atPath: folder.path) else { return [] }
+            return Set(try FileManager.default.contentsOfDirectory(atPath: folder.path))
+        }
+
+        @Test func formatWritesInItsOwnFolderWhoseOldFilesAreSwept() throws {
+            let folder = DocumentWindowController.formatFolder
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let old = folder.appending(path: "plainview-old-\(UUID().uuidString).jsonl")
+            let new = folder.appending(path: "plainview-new-\(UUID().uuidString).jsonl")
+            try Data("{}".utf8).write(to: old)
+            try Data("{}".utf8).write(to: new)
+            defer { try? FileManager.default.removeItem(at: new) }
+            try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-2 * 86_400)],
+                                                  ofItemAtPath: old.path)
+            DocumentWindowController.sweepFormatFolder()
+            #expect(!FileManager.default.fileExists(atPath: old.path))
+            #expect(FileManager.default.fileExists(atPath: new.path))
+        }
+
+        static func stoppedNotice(_ action: String) -> String {
+            "\(action) stopped because the document changed while it ran. Choose \(action) again."
+        }
+
+        @Test func aChangeDuringFormatStopsItWithANotice() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            _ = try await list(window)
+            let gate = LineGate()
+            let running = await startHeldFormat(window, gate: gate)
+            document.replaceLine(0, with: "{\"x\":1}")
+            gate.open()
+            await running.value
+            endEvent()
+            // Read from whichever file is mapped now: an autosave may have come.
+            let lines = try #require(document.lines)
+            #expect(document.lineEdits.text(ofLine: 0, in: lines) == "{\"x\":1}")
+            #expect(document.lineEdits.text(ofLine: 1, in: lines) == Self.spaced(1))
+            #expect(document.undoManager?.undoActionName != "Format")
+            #expect(document.problem == .notice(Self.stoppedNotice("Format")))
+            #expect(!window.isFormattingForTesting && window.status.work == nil)
+        }
+
+        @Test func tryingASaveAgainDuringFormatLeavesItToApply() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            let list = try await list(window)
+            window.deleteLines([0])
+            endEvent()
+            let gate = LineGate()
+            let running = await startHeldFormat(window, gate: gate)
+            // Counted as an edit, so it saves, but the text is as it was.
+            document.retrySave()
+            #expect(await waitUntil { document.lineEdits.isEmpty && !document.hasUnautosavedChanges })
+            gate.open()
+            await running.value
+            endEvent()
+            #expect(list.rowTextForTesting(0) == Self.formatted(1))
+            #expect(document.undoManager?.undoActionName == "Format")
+            #expect(document.problem == nil)
+        }
+
+        @Test func theStopButtonStopsFormat() async throws {
+            let before = try formatFiles()
+            let (document, window) = try open(Self.spacedContents())
+            let list = try await list(window)
+            window.expandRecord(line: 1)
+            endEvent()
+            let gate = LineGate()
+            let running = await startHeldFormat(window, gate: gate)
+            #expect(window.status.workAction == "Format")
+            window.pressStopButtonForTesting()
+            #expect(!window.isFormattingForTesting)
+            #expect(!list.isReadOnly)
+            #expect(window.status.work == nil)
+            #expect(document.undoManager?.canUndo == true)
+            gate.open()
+            await running.value
+            #expect(document.lineEdits.isEmpty)
+            #expect(list.rowTextForTesting(0) == Self.spaced(0))
+            #expect(document.problem == nil)
+            #expect(document.undoManager?.undoActionName == "Expand Record")
+            #expect(await waitUntil { (try? self.formatFiles()) == before })
+        }
+
+        @Test func commandPeriodStopsFormat() async throws {
+            _ = NSApplication.shared
+            let menu = MainMenu(controller: testController).menu
+            let view = try #require(menu.items.first { $0.title == "View" }?.submenu)
+            let stop = try #require(view.items.first { $0.action == #selector(DocumentWindowController.stopLineWork(_:)) })
+            #expect(stop.keyEquivalent == "." && stop.keyEquivalentModifierMask == .command)
+            let (document, window) = try open(Self.spacedContents())
+            _ = try await list(window)
+            #expect(!window.validateMenuItem(stop))
+            let gate = LineGate()
+            let running = await startHeldFormat(window, gate: gate)
+            #expect(window.validateMenuItem(stop))
+            #expect(stop.title == "Stop Format")
+            window.stopLineWork(stop)
+            #expect(!window.isFormattingForTesting)
+            #expect(!window.validateMenuItem(stop))
+            gate.open()
+            await running.value
+            #expect(document.lineEdits.isEmpty)
+            #expect(document.problem == nil)
+        }
+
+        @Test func escapeInTheTableStopsFormat() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            let list = try await list(window)
+            #expect(!list.tableView.handle(key: .escape))
+            let gate = LineGate()
+            let running = await startHeldFormat(window, gate: gate)
+            #expect(list.tableView.handle(key: .escape))
+            #expect(!window.isFormattingForTesting)
+            gate.open()
+            await running.value
+            #expect(document.lineEdits.isEmpty)
+            #expect(document.problem == nil)
+        }
+
+        @Test func undoAndRedoOfFormatKeepTheSelectedLine() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            let list = try await list(window)
+            list.select(line: 5)
+            await window.format()
+            endEvent()
+            #expect(list.selectedLine == 5)
+            document.undoManager?.undo()
+            #expect(list.selectedLine == 5)
+            document.undoManager?.redo()
+            #expect(list.selectedLine == 5)
+        }
+
+        @Test func formatStillAppliesAfterASaveDuringIt() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            let list = try await list(window)
+            window.deleteLines([0])
+            endEvent()
+            let gate = LineGate()
+            let running = await startHeldFormat(window, gate: gate)
+            await saved(document)
+            #expect(try savedLine(document, 0) == Self.spaced(1))
+            #expect(document.lineEdits.isEmpty)
+            gate.open()
+            await running.value
+            endEvent()
+            #expect(list.rowTextForTesting(0) == Self.formatted(1))
+            #expect(document.undoManager?.undoActionName == "Format")
+            document.undoManager?.undo()
+            #expect(list.rowTextForTesting(0) == Self.spaced(1))
+            document.undoManager?.undo()
+            #expect(list.rowTextForTesting(0) == Self.spaced(0))
+        }
+
+        @Test func formatsProgressIsDroppedOnceItEnds() async throws {
+            let (_, window) = try open(Self.spacedContents())
+            _ = try await list(window)
+            await window.format()
+            // Every progress report was queued on the main queue before the result: none is left to show.
+            await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+            #expect(window.status.work == nil)
+            #expect(window.status.workProgress == nil)
+        }
+
+        @Test func theStatusNamesTheWorkAndHowFarItHasGot() {
+            let status = WindowStatus()
+            #expect(status.work == nil && status.stopTitle == "Stop" && status.workAccessibilityValue == nil)
+            status.workAction = "Format"
+            #expect(status.work == "Format…")
+            #expect(status.stopTitle == "Stop Format")
+            status.workProgress = 0.456
+            #expect(status.work == "Format… 45%")
+            #expect(status.workAccessibilityValue == "45 percent")
+        }
+
+        @Test func theStopItemIsPlainStopWhenNoWindowNamesIt() throws {
+            _ = NSApplication.shared
+            let main = MainMenu(controller: testController)
+            let view = try #require(main.menu.items.first { $0.title == "View" }?.submenu)
+            let stop = try #require(view.items.first { $0.action == #selector(DocumentWindowController.stopLineWork(_:)) })
+            stop.title = "Stop Format"
+            main.menuNeedsUpdate(view)
+            #expect(stop.title == "Stop")
+            #expect(view.items.contains { $0.title == "Add Record Below" })
+        }
+
+        @Test func undoKeepsOnlyADigestOfWhatFormatWrote() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            _ = try await list(window)
+            await window.format()
+            endEvent()
+            let lines = try #require(document.lines)
+            let digest = try #require(window.lastChangeDigest)
+            #expect(digest.count == Self.recordCount)
+            #expect(LineDocument(lines: lines, edits: document.lineEdits).digest() == digest)
+            // After a save the document reads the file it wrote, and the digest still says nothing changed.
+            await saved(document)
+            #expect(document.lineEdits.isEmpty)
+            #expect(LineDocument(lines: try #require(document.lines)).digest() == digest)
+            document.undoManager?.undo()
+            await window.undoNoticeCheckForTesting?.value
+            #expect(document.problem == nil)
+        }
+
+        @Test func changingTheTypeDuringFormatStopsIt() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            _ = try await list(window)
+            window.deleteLines([0])   // unsaved, so leaving the list saves first
+            endEvent()
+            let gate = LineGate()
+            let running = await startHeldFormat(window, gate: gate)
+            document.chooseType(Document.plainTextID)
+            #expect(!window.isFormattingForTesting)
+            gate.open()
+            await running.value
+            #expect(await waitUntil { window.surface is LargeTextView })
+            #expect(document.undoManager?.canUndo == false)
+            let text = try String(contentsOf: try #require(document.fileURL), encoding: .utf8)
+            #expect(text.hasPrefix(Self.spaced(1) + "\n"))
+            #expect(document.problem == nil)
+        }
+
+        @Test func savingAsAnotherTypeDuringFormatStopsIt() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            _ = try await list(window)
+            let gate = LineGate()
+            let running = await startHeldFormat(window, gate: gate)
+            let url = folder.appending(path: "copy.txt")
+            let error: (any Error)? = await withCheckedContinuation { done in
+                document.save(to: url, ofType: "public.data", for: .saveAsOperation) { done.resume(returning: $0) }
+            }
+            #expect(error == nil)
+            #expect(await waitUntil { window.surface is LargeTextView })
+            #expect(!window.isFormattingForTesting)
+            gate.open()
+            await running.value
+            #expect(window.surface is LargeTextView)
+            #expect(try String(contentsOf: url, encoding: .utf8) == Self.spacedContents())
+        }
+
+        @Test func aChangeOnDiskDuringFormatStopsItWithANotice() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            _ = try await list(window)
+            let gate = LineGate()
+            let running = await startHeldFormat(window, gate: gate)
+            let url = try #require(document.fileURL)
+            try Data((Self.spaced(7) + "\n" + Self.spacedContents()).utf8).write(to: url)
+            try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: url.path)
+            document.checkDisk()
+            #expect(!window.isFormattingForTesting)
+            #expect(document.problem == .notice("Format stopped because the file changed on disk."))
+            gate.open()
+            await running.value
+            let list = try await list(window)
+            #expect(list.rowTextForTesting(0) == Self.spaced(7))
+            #expect(document.lineEdits.isEmpty)
+        }
+
+        @Test func formatAppliedWhileASaveWritesIsSavedAgainAndUndoes() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            let list = try await list(window)
+            window.deleteLines([0])
+            endEvent()
+            let gate = LineGate()
+            let running = await startHeldFormat(window, gate: gate)
+            // The save takes its snapshot, then waits while Format's result comes in.
+            let writing = DispatchSemaphore(value: 0)
+            let release = DispatchSemaphore(value: 0)
+            document.beforeNextLineWriteForTesting {
+                writing.signal()
+                _ = release.wait(timeout: .now() + 10)
+            }
+            let saving = Task { await saved(document) }
+            #expect(await waitUntil { writing.wait(timeout: .now()) == .success })
+            gate.open()
+            await running.value
+            endEvent()
+            #expect(list.rowTextForTesting(0) == Self.formatted(1))
+            release.signal()
+            await saving.value
+            // Lines moved during that save, so it saves again.
+            #expect(await waitUntil { !document.hasUnautosavedChanges })
+            #expect(try savedLine(document, 0) == Self.formatted(1))
+            document.undoManager?.undo()
+            #expect(list.rowTextForTesting(0) == Self.spaced(1))
+            await saved(document)
+            #expect(try savedLine(document, 0) == Self.spaced(1))
+            #expect(try savedLine(document, 1) == Self.spaced(2))
+        }
+
+        @Test func twoWindowsFormatAtOnce() async throws {
+            let before = try formatFiles()
+            let (first, one) = try open(Self.spacedContents(), name: "one.jsonl")
+            let (second, two) = try open(Self.spacedContents(), name: "two.jsonl")
+            let lists = (try await list(one), try await list(two))
+            async let a: Void = one.format()
+            async let b: Void = two.format()
+            _ = await (a, b)
+            endEvent()
+            #expect(lists.0.rowTextForTesting(3) == Self.formatted(3))
+            #expect(lists.1.rowTextForTesting(3) == Self.formatted(3))
+            #expect(first.undoManager?.undoActionName == "Format")
+            #expect(second.undoManager?.undoActionName == "Format")
+            #expect(try formatFiles() == before)
+        }
+
+        @Test func quittingDeletesTheFilesFormatIsWriting() async throws {
+            let before = try formatFiles()
+            let (document, window) = try open(Self.spacedContents())
+            _ = try await list(window)
+            let gate = LineGate()
+            let running = await startHeldFormat(window, gate: gate)
+            #expect(try formatFiles().count == before.count + 1)
+            DocumentWindowController.removeFormatFilesInFlight()
+            #expect(try formatFiles() == before)
+            document.close()
+            gate.open()
+            await running.value
+        }
+
+        @Test func undoingFormatSaysWhenItRemovesChangesMadeAfterIt() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            let list = try await list(window)
+            await window.format()
+            endEvent()
+            window.expandRecord(line: 0)
+            endEvent()
+            list.expandedRecord(ofLine: 0)!.text = "{\"typed\":1}"
+            endEvent()
+            document.undoManager?.undo()   // the expand: what was typed stays in the line
+            endEvent()
+            #expect(list.rowTextForTesting(0) == "{\"typed\":1}")
+            #expect(document.undoManager?.undoActionName == "Format")
+            document.undoManager?.undo()
+            #expect(list.rowTextForTesting(0) == Self.spaced(0))
+            // Worked out in the background, as it may read the whole file.
+            #expect(await waitUntil { document.problem == .notice(Self.formatNotice) })
+            document.undoManager?.redo()
+            #expect(list.rowTextForTesting(0) == "{\"typed\":1}")
+        }
+
+        @Test func undoingFormatSaysWhenItRemovesAnOpenRecordsChanges() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            let list = try await list(window)
+            await window.format()
+            endEvent()
+            window.expandRecord(line: 0)
+            endEvent()
+            list.expandedRecord(ofLine: 0)!.text = "{bad"
+            endEvent()
+            document.undoManager?.undo()   // the expand, which can't collapse an invalid record
+            endEvent()
+            #expect(list.expandedRecord(ofLine: 0) != nil)
+            document.dismissNotice()
+            #expect(document.undoManager?.undoActionName == "Format")
+            document.undoManager?.undo()
+            #expect(list.rowTextForTesting(1) == Self.spaced(1))
+            // Known at once, without reading the lines.
+            #expect(document.problem == .notice(Self.formatNotice))
+        }
+
+        @Test func undoingFormatAfterUndoingADeleteSaysNothing() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            let list = try await list(window)
+            await window.format()
+            endEvent()
+            window.deleteLines([1, 2])
+            endEvent()
+            document.undoManager?.undo()
+            endEvent()
+            document.undoManager?.undo()
+            #expect(list.rowTextForTesting(1) == Self.spaced(1))
+            await window.undoNoticeCheckForTesting?.value
+            #expect(document.problem == nil)
+        }
+
+        @Test func formatAndCommandsAreInTheListsMenus() async throws {
+            _ = NSApplication.shared
+            let (_, window) = try open(Self.contents(clean: true))
+            _ = try await list(window)
+            let menu = MainMenu(controller: testController)
+            menu.updateLanguageMenu(for: window)
+            #expect(menu.languageMenu.items.map(\.title) == ["Format", "", "Sort Keys"])
         }
     }
 }

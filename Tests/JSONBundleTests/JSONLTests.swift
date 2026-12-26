@@ -162,6 +162,13 @@ private func format(_ text: String) throws -> String {
         let problem = #expect(throws: Diagnostic.self) { try command.run("[1]\n[2,]\n", FormatOptions()) }
         #expect(problem?.message.hasPrefix("Line 2: ") == true)
     }
+
+    @Test func sortKeysWorksOneLineAtATime() throws {
+        let command = try #require(JSONLLanguage().commands.first { $0.id == "jsonl.sortKeys" })
+        let change = try #require(command.lineChange)
+        #expect(try change("{\"b\":1, \"a\":[2]}") == "{\"a\":[2],\"b\":1}")
+        #expect(throws: Diagnostic.self) { try change("{bad}") }
+    }
 }
 
 @Suite struct JSONLLineCheckingTests {

@@ -1,8 +1,8 @@
 import Foundation
 
-/// Writes a `LineList` with its `LineEdits` to a new file: the byte ranges between changed lines are copied
-/// as they are, so line endings, a byte order mark and even invalid bytes survive; changed lines are written
-/// as UTF-8 with the line ending they had.
+/// Writes a `LineList` read through its `LineEdits` to a new file: runs of lines read from a file are copied as
+/// they are, in one piece each, so line endings, a byte order mark and even invalid bytes survive; lines of new
+/// text are written as UTF-8 with the line ending of the line they replaced, or the file's.
 public enum LineFileWriter {
     /// Small pieces are gathered up to this size before they are written; larger copies are written straight from the map.
     static let bufferSize = 1 << 20
@@ -13,18 +13,34 @@ public enum LineFileWriter {
         public let starts: ContiguousArray<UInt32>
         /// The new file's size in bytes. A file mapped later with another size has changed since.
         public let size: Int
+        /// The kinds of line break in the new file, as a scan would find them, if known.
+        public let endings: LineEndings?
+        /// The digest of the lines written, as `LineDocument.digest(isCancelled:)` reads them back, when the writer
+        /// worked it out: `LineTransform` does, a save doesn't.
+        public let digest: LineDigest?
+
+        public init(starts: ContiguousArray<UInt32>, size: Int, endings: LineEndings? = nil, digest: LineDigest? = nil) {
+            self.starts = starts
+            self.size = size
+            self.endings = endings
+            self.digest = digest
+        }
     }
 
-    /// Writes to `url`, replacing any file there, and returns the line starts and size of the new file, so it needs no scan.
-    /// `lines` must be complete. Throws `LineFile.Failure.tooLarge` when the result would reach 4 GB.
+    /// Writes the document to `url`, replacing any file there, and returns the line starts and size of the new file,
+    /// as a scan would find them, so it needs no scan. `lines` must be complete. Throws `LineFile.Failure.tooLarge` when
+    /// the result would reach 4 GB. A write that fails may leave part of the file at `url`: write somewhere temporary.
     ///
-    /// A write that fails may leave part of the file at `url`, so write to a temporary place and move it.
-    ///
-    /// A last line without a line break that is changed to "" leaves nothing behind it, so the new file has one line
-    /// fewer: "a\nb" with line 1 emptied is written as "a\n", and the starts returned say so, as a scan would.
+    /// Line endings: lines read from a file are copied with theirs, byte for byte. A changed line gets the ending of
+    /// the file line it replaced. A line that ends up with none but has a line after it gets the file's ending
+    /// (`LineList.defaultEnding`), and so do added lines, the last one included; CRLF where such a line ends in a
+    /// carriage return, which an LF would turn into the line's ending, so `x\r` is written as `x\r\r\n` and reads
+    /// back as `x\r`, and the same for a changed line ending in one before an LF ending of its own, which
+    /// `LineEdits.set(line:to:)` allows. A changed last line without a break keeps none, unless it is empty, which
+    /// without an ending would be no line at all: it gets the file's ending, so the file keeps every line of the
+    /// document, and "a\nb" with line 1 emptied is written as "a\n\n".
     public static func write(_ lines: LineList, edits: LineEdits, to url: URL) throws -> Output {
         precondition(lines.isComplete, "Write a list once it has been scanned.")
-        let data = lines.file.data
         guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
             throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: url.path])
         }
@@ -32,8 +48,11 @@ public enum LineFileWriter {
         var isClosed = false
         defer { if !isClosed { try? handle.close() } }   // after an error
 
-        var starts = ContiguousArray<UInt32>()
-        starts.reserveCapacity(lines.starts.count)
+        let ending = lines.defaultEnding
+        let crlf = Data("\r\n".utf8)
+        var starts = ContiguousArray<UInt32>([UInt32(lines.file.bodyStart)])
+        var endings: LineEndings = []
+        starts.reserveCapacity(edits.count(in: lines) + 1)
         var written = 0   // bytes written so far, buffered ones included
         var buffer = Data()
         buffer.reserveCapacity(bufferSize)
@@ -55,36 +74,72 @@ public enum LineFileWriter {
                 buffer.append(contentsOf: bytes)
             }
         }
-        /// Copies the lines in `range` unchanged, with their line endings, and records where they start.
-        func copy(_ range: Range<Int>) throws {
-            guard !range.isEmpty else { return }
-            let from = Int(lines.starts[range.lowerBound])
-            let to = range.upperBound < lines.starts.count ? Int(lines.starts[range.upperBound]) : data.count
-            // Before working out the starts, which past 4 GB don't fit in 4 bytes.
-            guard written + (to - from) < Int(UInt32.max) else { throw LineFile.Failure.tooLarge }
-            let delta = written - from
-            lines.starts.withUnsafeBufferPointer { old in
-                for line in range { starts.append(UInt32(Int(old[line]) + delta)) }
-            }
-            if to > from { try put(data[from..<to]) }
+        /// Whether the last line written has no ending yet, whether it ends in a carriage return, and the ending it
+        /// gets if it ends the file, if any.
+        var isOpen = false
+        var openEndsInCR = false
+        var endingAtEnd: Data?
+        /// Ends the open line with `lineEnding`, or CRLF after a carriage return, which would join an LF.
+        func close(with lineEnding: Data) throws {
+            let end = openEndsInCR ? crlf : lineEnding
+            try put(end)
+            endings.insert(LineEndings(of: end))
+            starts.append(UInt32(written))
+            isOpen = false
+        }
+        /// Gives the last line written the file's ending, as a line follows it.
+        func endOpenLine() throws {
+            if isOpen { try close(with: ending) }
         }
 
-        try put(data[0..<lines.file.bodyStart])   // the byte order mark, if any
-        var next = 0
-        for line in edits.changedLines where line < lines.count {
-            try copy(next..<line)
-            starts.append(UInt32(written))
-            let text = lines.byteRange(ofLine: line)
-            let end = line + 1 < lines.starts.count ? Int(lines.starts[line + 1]) : data.count
-            try put(Data(edits.replaced[line]!.utf8))
-            if end > text.upperBound { try put(data[text.upperBound..<end]) }   // its line ending
-            next = line + 1
+        try put(lines.file.data[0..<lines.file.bodyStart])   // the byte order mark, if any
+        for segment in edits.segments(in: lines) {
+            switch segment {
+            case .lines(let list, let range):
+                // Copied in one piece with their endings, a list keeping a start after every `\n`: the range's last
+                // line has an ending when a start follows it.
+                guard !range.isEmpty else { continue }
+                try endOpenLine()
+                let data = list.file.data
+                let from = Int(list.starts[range.lowerBound])
+                let hasEnding = range.upperBound < list.starts.count
+                let to = hasEnding ? Int(list.starts[range.upperBound]) : data.count
+                // Before working out the starts, which past 4 GB don't fit in 4 bytes.
+                guard written + (to - from) < Int(UInt32.max) else { throw LineFile.Failure.tooLarge }
+                let delta = written - from
+                // The copied lines' endings: the byte before each line feed, which is the copied line's own, or the
+                // line feed before for an empty one, here as there.
+                list.starts.withUnsafeBufferPointer { old in
+                    data.withUnsafeBytes { bytes in
+                        for line in range where line + 1 < old.count {
+                            starts.append(UInt32(Int(old[line + 1]) + delta))
+                            let newline = Int(old[line + 1]) - 1
+                            endings.insert(newline > 0 && bytes[newline - 1] == 0x0D ? .crlf : .lf)
+                        }
+                    }
+                }
+                if to > from { try put(data[from..<to]) }
+                isOpen = !hasEnding
+                openEndsInCR = !hasEnding && data[to - 1] == 0x0D   // a last line without a break isn't empty
+                endingAtEnd = nil
+            case .text(let text, let origin):
+                try endOpenLine()
+                try put(Data(text.utf8))
+                let own = origin.map { let (list, at) = $0.place(in: lines); return list.ending(ofLine: at) } ?? Data()
+                isOpen = true
+                openEndsInCR = text.utf8.last == 0x0D
+                if own.isEmpty {
+                    // An empty line needs an ending to be a line at all.
+                    endingAtEnd = origin == nil || text.isEmpty ? ending : nil
+                } else {
+                    try close(with: own)
+                }
+            }
         }
-        // The rest, including the start of the empty line after a final line break, which the list also keeps.
-        try copy(next..<lines.starts.count)
+        if isOpen, let endingAtEnd { try close(with: endingAtEnd) }
         try flush()
         isClosed = true
         try handle.close()
-        return Output(starts: starts, size: written)
+        return Output(starts: starts, size: written, endings: endings)
     }
 }

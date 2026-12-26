@@ -5,8 +5,15 @@ import PlainviewKit
 /// The list lays it over its line's row and the filler rows after it.
 @MainActor
 public final class ExpandedRecordView: NSView, NSTextViewDelegate {
-    /// The record's file line, zero-based.
-    public let line: Int
+    /// The record's line, zero-based: the document's line, which moves when lines before it are deleted or added
+    /// (`RecordListView.move(_:edits:)`). Its VoiceOver label and its problem name it.
+    public internal(set) var line: Int {
+        didSet {
+            guard line != oldValue else { return }
+            setAccessibilityLabel("Record on line \(line + 1)")
+            problem = problem.map { LineProblem(line: oldValue, diagnostic: $0).moved(to: line).diagnostic }
+        }
+    }
     /// The line as it was when the record was expanded: its text in the file, or its change. After a save, the
     /// line as saved (`RecordListView.replaceLines(_:edits:)`).
     public internal(set) var original: String
@@ -15,7 +22,7 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
     public internal(set) var isChanged: Bool
     /// The record's first problem, named with its line ("Line 4: …"), or nil when it has none.
     public internal(set) var problem: Diagnostic?
-    private let ownUndo = UndoManager()
+    private let ownUndo = BlockableUndoManager()
     private var focusObservation: NSKeyValueObservation?
     /// The check of the text waiting for a pause in typing, or running (`RecordListView`).
     var validation: Task<Void, Never>?
@@ -82,6 +89,16 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
     }
 
     public override var undoManager: UndoManager? { ownUndo }
+
+    /// Whether the text can't be changed: not by typing, nor by undo and redo of the typing before, which stay for when
+    /// it can again (`RecordListView.isReadOnly`).
+    var isReadOnly: Bool {
+        get { ownUndo.isBlocked }
+        set {
+            ownUndo.isBlocked = newValue
+            editor.textView.isEditable = !newValue
+        }
+    }
 
     public override var wantsUpdateLayer: Bool { true }
 
@@ -190,5 +207,29 @@ final class RecordTextView: NSTextView {
 
     override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
         listAction(item) != nil || super.validateUserInterfaceItem(item)
+    }
+}
+
+/// Undo that does nothing, and offers nothing, while blocked: a record's own while it is read-only, and the document's
+/// while work runs on every line of the record list (Format).
+public final class BlockableUndoManager: UndoManager {
+    public var isBlocked = false
+
+    public override var canUndo: Bool { !isBlocked && super.canUndo }
+    public override var canRedo: Bool { !isBlocked && super.canRedo }
+
+    public override func undo() {
+        guard !isBlocked else { return }
+        super.undo()
+    }
+
+    public override func redo() {
+        guard !isBlocked else { return }
+        super.redo()
+    }
+
+    public override func undoNestedGroup() {
+        guard !isBlocked else { return }
+        super.undoNestedGroup()
     }
 }

@@ -23,6 +23,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.openDraftsAtLaunch()
         opened?.showWindows()
         NSApp.activate()
+        DispatchQueue.global(qos: .utility).async { DocumentWindowController.sweepFormatFolder() }
+    }
+
+    public func applicationWillTerminate(_ notification: Notification) {
+        DocumentWindowController.removeFormatFilesInFlight()
     }
 
     public func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool { false }

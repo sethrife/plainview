@@ -9,14 +9,18 @@ extension RecordListView {
 
     // MARK: Expanding and collapsing
 
-    /// Expands a line into an editor for its indented record, over filler rows, and selects the line. False, with
-    /// nothing changed, for a line already expanded or blank, when ten are (with `onNotice`), or when the line isn't
-    /// valid (with `onProblem`, named "Line N: …", its range in the line).
+    /// Expands a line into an editor for its indented record, over filler rows, and selects the line. A blank line
+    /// expands as an empty record. False, with nothing changed, for a line already expanded, when ten are (with
+    /// `onNotice`), or when the line isn't valid (with `onProblem`, named "Line N: …", its range in the line).
     @discardableResult
     public func expand(line: Int) -> Bool {
-        guard !isClosed, let expander, line >= 0, line < lines.count, records[line] == nil else { return false }
+        guard !isClosed, let expander, line >= 0, line < lineCount, records[line] == nil else { return false }
         let original = edits.text(ofLine: line, in: lines)
-        guard !LineChecker.isBlank(original) else { return false }
+        if LineChecker.isBlank(original) {
+            guard !rows.isFull else { onNotice?(Self.limitNotice); return false }
+            add(line: line, original: original, text: "", isChanged: false)
+            return true
+        }
         guard !rows.isFull else {
             onNotice?(Self.limitNotice)
             return false
@@ -33,14 +37,17 @@ extension RecordListView {
     }
 
     /// Collapses a record. An unchanged one gives back its original line; a changed one, the expander's collapsed
-    /// text, and `onLineChange` when that differs from the original. False, leaving it expanded, when the record is
-    /// invalid (with `onProblem`, named "Line N: …", its range in the record's text), or when the line isn't expanded.
+    /// text, or "" when it was left empty (`isEmptyRecord(_:)`), and `onLineChange` when that differs from the
+    /// original. False, leaving it expanded, when the record is invalid (with `onProblem`, named "Line N: …", its range
+    /// in the record's text), or when the line isn't expanded.
     @discardableResult
     public func collapse(line: Int) -> Bool {
         guard !isClosed, let record = records[line] else { return false }
         let text: String
         if !record.isChanged {
             text = record.original
+        } else if Self.isEmptyRecord(record.text) {
+            text = ""
         } else if let expander {
             do {
                 text = try expander.collapse(record.text)
@@ -71,7 +78,7 @@ extension RecordListView {
     /// Whether `restore(line:original:text:isChanged:)` would expand the line: it isn't expanded already or gone,
     /// and fewer than ten are.
     public func canRestore(line: Int) -> Bool {
-        !isClosed && line >= 0 && line < lines.count && records[line] == nil && !rows.isFull
+        !isClosed && line >= 0 && line < lineCount && records[line] == nil && !rows.isFull
     }
 
     public func expandedRecord(ofLine line: Int) -> ExpandedRecordView? { records[line] }
@@ -90,11 +97,100 @@ extension RecordListView {
         return saved
     }
 
+    /// Whether a record's text holds nothing but whitespace, line breaks included: an empty record, which collapses to
+    /// a blank line ("") and has no problem.
+    public nonisolated static func isEmptyRecord(_ text: String) -> Bool {
+        text.utf8.allSatisfy { $0 == 0x20 || $0 == 0x09 || $0 == 0x0D || $0 == 0x0A }
+    }
+
+    // MARK: Lines deleted and added
+
+    /// Lines were removed and added (`move`), and `edits` is the document now. Records of removed lines must be removed
+    /// first (`removeRecord(ofLine:)`), keeping what was typed in them where undo wants it; any left are dropped here.
+    /// Moves the expanded records, the problems, the highlight, the matches, the selection and a line waiting for the
+    /// scan with their lines, shows every row again and finds the last search again. It doesn't call `onRecordsChange`:
+    /// the caller changed the document, and says so itself.
+    public func move(_ move: LineMove, edits: LineEdits) {
+        guard !isClosed else { return }
+        // Read while the table's rows are those of `rows`.
+        let selected = Self.lines(selectedLines, movedBy: move)
+        // Choosing rows drops a line waiting for the scan: it is put back, moved, after the selection below.
+        let waiting = pendingLine.flatMap(move.line(for:))
+        for line in records.keys where move.line(for: line) == nil {
+            assert(records[line].map { !$0.isChanged || savedLine(of: $0) == $0.original } ?? true,
+                   "Keep a changed record's text and remove it (removeRecord(ofLine:)) before its line goes.")
+            dropRecord(ofLine: line, updatesTable: false)
+        }
+        let moved = records.values.map { record in
+            record.line = move.line(for: record.line)!
+            return record
+        }
+        records = Dictionary(uniqueKeysWithValues: moved.map { ($0.line, $0) })
+        rows.move(move)
+        withoutUpdates {
+            problems = Dictionary(problems.compactMap { line, problem -> (Int, Diagnostic)? in
+                guard let new = move.line(for: line) else { return nil }
+                return (new, new == line ? problem : LineProblem(line: line, diagnostic: problem).moved(to: new).diagnostic)
+            }, uniquingKeysWith: { first, _ in first })
+            highlight = highlight.flatMap { match in move.line(for: match.line).map { LineMatch(line: $0, range: match.range) } }
+            self.edits = edits
+        }
+        matches = matches.compactMap { match in move.line(for: match.line).map { LineMatch(line: $0, range: match.range) } }
+        clearRowCache()
+        tableView.reloadData()
+        updateGutter(rowCount: lineCount)
+        tableView.selectRowIndexes(rowsShowing(selected), byExtendingSelection: false)
+        pendingLine = waiting
+        layoutRecords()
+        searchAgain()
+    }
+
+    /// Where `lines` go in a move, range by range, so a huge selection costs no more than a few.
+    static func lines(_ lines: IndexSet, movedBy move: LineMove) -> IndexSet {
+        guard !move.removed.isEmpty || !move.inserted.isEmpty else { return lines }
+        let kept = lines.subtracting(Self.indexSet(of: move.removed))
+        // Lines next to each other stay in order, with only added lines coming between them.
+        var result = IndexSet()
+        for run in kept.rangeView {
+            guard let first = move.line(for: run.lowerBound), let last = move.line(for: run.upperBound - 1) else { continue }
+            result.insert(integersIn: first...last)
+        }
+        return result.subtracting(Self.indexSet(of: move.inserted))
+    }
+
+    /// Sorted ranges apart as one set, each added after the last.
+    private static func indexSet(of ranges: [Range<Int>]) -> IndexSet {
+        var set = IndexSet()
+        for range in ranges { set.insert(integersIn: range) }
+        return set
+    }
+
+    /// Selects lines, each by its own row, and scrolls to the first. Lines past the end are left out.
+    public func select(lines: IndexSet) {
+        let lines = lines.intersection(IndexSet(integersIn: 0..<lineCount))
+        guard let first = lines.first else { return }
+        pendingLine = nil
+        tableView.selectRowIndexes(rowsShowing(lines), byExtendingSelection: false)
+        tableView.scrollRowToVisible(rows.row(ofLine: first))
+    }
+
+    /// The rows of `lines`: each line's own row, without the filler rows of its record.
+    private func rowsShowing(_ lines: IndexSet) -> IndexSet {
+        var result = IndexSet()
+        for run in lines.rangeView { result.insert(integersIn: rows.row(ofLine: run.lowerBound)...rows.row(ofLine: run.upperBound - 1)) }
+        for expansion in rows.expansions where expansion.rows > 1 {
+            let row = rows.row(ofLine: expansion.line)
+            result.remove(integersIn: (row + 1)..<(row + expansion.rows))
+        }
+        return result
+    }
+
     // MARK: Helpers for expanding
 
     private func add(line: Int, original: String, text: String, isChanged: Bool) {
         let record = ExpandedRecordView(line: line, original: original, text: text, isChanged: isChanged,
                                         grammar: grammar, font: font, indentWidth: options().tabWidth)
+        record.isReadOnly = isReadOnly
         record.onTextChange = { [weak self, weak record] in
             guard let self, let record else { return }
             textChanged(in: record)
@@ -137,6 +233,10 @@ extension RecordListView {
         scrollRecordToVisible(record)
         onRecordsChange?()
     }
+
+    /// Removes a record, changing no line: what was typed in it goes, so keep it first if it matters, as before
+    /// deleting its line (`move(_:edits:)`).
+    public func removeRecord(ofLine line: Int) { dropRecord(ofLine: line) }
 
     /// Removes a record's view and filler rows, changing no line. `updatesTable` false leaves the table's rows to the
     /// caller, such as when the line is gone and the row count is noted after.
@@ -190,12 +290,13 @@ extension RecordListView {
     }
 
     private func collapses(_ text: String) -> Bool {
-        guard let expander else { return true }
+        guard let expander, !Self.isEmptyRecord(text) else { return true }
         return (try? expander.collapse(text)) != nil
     }
 
     private func savedLine(of record: ExpandedRecordView) -> String {
         ExpandedRecords.savedLine(text: record.text, original: record.original, isChanged: record.isChanged) { text in
+            if Self.isEmptyRecord(text) { return "" }
             guard let expander else { return ExpandedRecords.joined(text) }
             return try expander.collapse(text)
         }
@@ -212,23 +313,35 @@ extension RecordListView {
 
     // MARK: The user's expanding and collapsing
 
+    /// Nothing while the list is read-only.
     func requestExpand(_ line: Int) {
+        guard !isReadOnly else { return }
         if let onExpandRequest { onExpandRequest(line) } else { expand(line: line) }
     }
 
+    /// Nothing while the list is read-only.
     func requestCollapse(_ line: Int) {
+        guard !isReadOnly else { return }
         if let onCollapseRequest { onCollapseRequest(line) } else { collapse(line: line) }
     }
 
-    /// The row's button.
+    /// The row's button. Nothing while the list is read-only.
     func toggle(line: Int) {
-        guard !isClosed else { return }
+        guard !isClosed, !isReadOnly else { return }
         if records[line] != nil { requestCollapse(line) } else { requestExpand(line) }
     }
 
-    /// Return and → expand the selected line, ← collapses it, and Tab moves into its record.
+    /// Return and → expand the selected line, ← collapses it, Tab moves into its record, and Delete asks the window to
+    /// delete the selected lines (`onDeleteRequest`).
     func handle(_ key: ListKey) -> Bool {
-        guard !isClosed, let line = selectedLine else { return false }
+        guard !isClosed else { return false }
+        if key == .escape { return onEscape?() ?? false }
+        if key == .delete {
+            guard !isReadOnly, let onDeleteRequest, !selectedLines.isEmpty else { return false }
+            onDeleteRequest(selectedLines)
+            return true
+        }
+        guard let line = selectedLine else { return false }
         switch key {
         case .return:
             // Into a record already expanded.
@@ -248,6 +361,8 @@ extension RecordListView {
             guard let record = records[line] else { return false }
             tableView.window?.makeFirstResponder(record.editor.textView)
             return true
+        case .delete, .escape:
+            return false
         }
     }
 
@@ -279,7 +394,7 @@ extension RecordListView {
     private func validate(_ record: ExpandedRecordView) {
         record.validation?.cancel()
         record.validation = nil
-        show(expander?.validate(record.text) ?? [], in: record)
+        show(Self.isEmptyRecord(record.text) ? [] : expander?.validate(record.text) ?? [], in: record)
     }
 
     /// Checks the record off the main thread once typing pauses, as the editor checks its text. Until then the old
@@ -290,7 +405,9 @@ extension RecordListView {
         record.validation = Task { [weak self, weak record] in
             try? await Task.sleep(for: Self.validationDelay)
             guard !Task.isCancelled, let text = record?.text else { return }
-            let found = await Task.detached(priority: .userInitiated) { expander.validate(text) }.value
+            let found = await Task.detached(priority: .userInitiated) {
+                Self.isEmptyRecord(text) ? [] : expander.validate(text)
+            }.value
             // Typing since cancels this, and a result for other text is never shown.
             guard !Task.isCancelled, let self, let record, !isClosed, records[record.line] === record,
                   record.text == text else { return }

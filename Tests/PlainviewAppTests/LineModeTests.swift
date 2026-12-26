@@ -243,12 +243,279 @@ extension AppTests {
             // The change being written isn't on disk yet: quitting now must still save.
             #expect(editedDuring)
             #expect(try line(document, 1) == "{}")
-            #expect(document.lineEdits.replaced == [1: original])
+            #expect(document.lineEdits.changedLines == [1] && document.lineEdits.replacement(ofLine: 1) == original)
             #expect(document.hasUnautosavedChanges)
             // Another save follows by itself.
             #expect(await waitUntil { !document.hasUnautosavedChanges })
             #expect(try line(document, 1) == original)
             #expect(document.lineEdits.isEmpty)
+        }
+
+        @Test func deletedAndAddedLinesAreSaved() async throws {
+            let document = try open()
+            scanned(document)
+            let lines = try #require(document.lines)
+            var edits = document.lineEdits
+            edits.delete(0..<1)
+            edits.insert(["{\"added\":true}"], at: 1)
+            document.setLineEdits(edits)
+            #expect(document.hasUnautosavedChanges)
+            await saved(document)
+            let text = try String(contentsOf: try #require(document.fileURL), encoding: .utf8)
+            var expected = LineModeTests.contents.components(separatedBy: "\n")
+            expected.removeFirst()
+            expected.insert("{\"added\":true}", at: 1)
+            #expect(text == expected.joined(separator: "\n"))
+            #expect(document.lineEdits.isEmpty)
+            #expect(!document.hasUnautosavedChanges)
+            #expect(document.lines?.count == lines.count)
+        }
+
+        @Test func linesMovedDuringASaveAreSavedAgain() async throws {
+            let document = try open()
+            scanned(document)
+            document.replaceLine(0, with: "{\"first\":1}")
+            // While the save writes, line 1 goes.
+            duringNextSave(document) {
+                var edits = document.lineEdits
+                edits.delete(1..<2)
+                document.setLineEdits(edits)
+            }
+            let old = document.lines!.file.id
+            await saved(document)
+            // Saved again: the document reads the old file until then, with a change left to save.
+            #expect(reads(document, old))
+            #expect(document.hasUnautosavedChanges)
+            #expect(await waitUntil { !document.hasUnautosavedChanges })
+            let text = try String(contentsOf: try #require(document.fileURL), encoding: .utf8)
+            let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+            let original = LineModeTests.contents.split(separator: "\n", omittingEmptySubsequences: false)
+            #expect(lines[0] == "{\"first\":1}")
+            #expect(lines[1] == original[2])
+            #expect(document.lineEdits.isEmpty)
+        }
+
+        /// Whether the document reads lines of a file other than the one it maps, by its id: only a save during which
+        /// lines moved leaves it reading the file it saved over.
+        func reads(_ document: Document, _ file: UUID) -> Bool {
+            document.lines?.file.id != file && document.lineEdits.runs.contains { run in
+                if case .list(let list, _) = run { list.file.id == file } else { false }
+            }
+        }
+
+        /// The file's records, changed by `change`, as the file's text.
+        static func expected(_ change: (inout [String]) -> Void) -> String {
+            var records = (0..<recordCount).map(record)
+            change(&records)
+            return records.joined(separator: "\n") + "\n"
+        }
+
+        /// The document's lines, joined as the file holds them.
+        func documentText(_ document: Document) -> String {
+            let lines = document.lines!
+            let edits = document.lineEdits
+            return (0..<edits.count(in: lines)).map { edits.text(ofLine: $0, in: lines) }.joined(separator: "\n") + "\n"
+        }
+
+        @Test func aSaveDuringWhichLinesMovedLeavesTheDocumentAsItIsAndSavesAgain() async throws {
+            let document = try open()
+            scanned(document)
+            document.replaceLine(0, with: "{\"first\":1}")
+            var told: [[Int]] = []
+            duringNextSave(document) {
+                var edits = document.lineEdits
+                edits.delete(1..<3)
+                edits.insert(["{\"added\":1}"], at: 4)
+                document.setLineEdits(edits)
+            }
+            document.onLinesSaved = { told.append($0) }
+            let old = document.lines!.file.id
+            await saved(document)
+            let expected = Self.expected { records in
+                records[0] = "{\"first\":1}"
+                records.removeSubrange(1..<3)
+                records.insert("{\"added\":1}", at: 4)
+            }
+            // The save wrote the document as it was when it started; the document is as it is now, still to save.
+            #expect(try String(contentsOf: document.fileURL!, encoding: .utf8) == Self.expected(changing: 0, to: "{\"first\":1}"))
+            #expect(reads(document, old))
+            #expect(documentText(document) == expected)
+            #expect(document.hasUnautosavedChanges)
+            #expect(told == [[]])
+            #expect(await waitUntil { !document.hasUnautosavedChanges })
+            #expect(try String(contentsOf: document.fileURL!, encoding: .utf8) == expected)
+            #expect(document.lineEdits.isEmpty)
+            #expect(documentText(document) == expected)
+            #expect(!document.appKitCountsAnEdit)
+        }
+
+        @Test func anExpandedRecordIsSavedThroughLinesMovedDuringASave() async throws {
+            let document = try open()
+            scanned(document)
+            // Line 5's record moves to line 4 with its line, as the window moves it.
+            var expanded = [5: "{\"x\":5}"]
+            var told: [[Int]] = []
+            duringNextSave(document, expanded: { expanded }) {
+                var edits = document.lineEdits
+                edits.delete(1..<2)
+                document.setLineEdits(edits)
+                expanded = [4: "{\"x\":5}"]
+            }
+            document.onLinesSaved = { told.append($0) }
+            document.textDidChange()   // as the window does when an expanded record is edited
+            await saved(document)
+            #expect(try line(document, 5) == "{\"x\":5}")
+            #expect(document.hasUnautosavedChanges)
+            #expect(await waitUntil { !document.hasUnautosavedChanges })
+            let expected = Self.expected { records in
+                records[5] = "{\"x\":5}"
+                records.remove(at: 1)
+            }
+            #expect(try String(contentsOf: document.fileURL!, encoding: .utf8) == expected)
+            #expect(document.lineEdits.isEmpty)
+            // The first save's lines read the old file, the second's what it wrote, line 4 now.
+            #expect(told == [[], [4]])
+        }
+
+        @Test func linesMovedWhileTheSnapshotIsTakenLeaveTheRecordsToTheNextSave() async throws {
+            let document = try open()
+            scanned(document)
+            document.replaceLine(1, with: "{}")
+            var once = true
+            // The window's expanded lines are asked for while the snapshot is taken: delete a line then. Line 5's
+            // record moves to line 4 with its line, as the window moves it.
+            document.expandedLinesSource = {
+                guard once else { return [4: "{\"x\":5}"] }
+                once = false
+                var edits = document.lineEdits
+                edits.delete(0..<1)
+                document.setLineEdits(edits)
+                return [4: "{\"x\":5}"]
+            }
+            var told: [[Int]] = []
+            document.onLinesSaved = { told.append($0) }
+            await saved(document)
+            // The record isn't written onto line 4 as the changes were before the delete, old line 4: this save
+            // writes the lines as they are, and leaves the record to the next.
+            let deleted = Self.expected { $0[1] = "{}"; $0.remove(at: 0) }
+            #expect(try String(contentsOf: document.fileURL!, encoding: .utf8) == deleted)
+            #expect(document.hasUnautosavedChanges)
+            #expect(await waitUntil { !document.hasUnautosavedChanges })
+            #expect(try String(contentsOf: document.fileURL!, encoding: .utf8)
+                    == Self.expected { $0[1] = "{}"; $0[5] = "{\"x\":5}"; $0.remove(at: 0) })
+            #expect(document.lineEdits.isEmpty)
+            #expect(told == [[], [4]])
+        }
+
+        @Test func aFailedSaveAfterLinesMovedKeepsThemAndTheNextOneWorks() async throws {
+            let document = try open()
+            scanned(document)
+            let lines = document.lines!.file.id
+            var edits = document.lineEdits
+            edits.delete(0..<1)
+            document.setLineEdits(edits)
+            // And during the save that fails.
+            duringNextSave(document) {
+                var edits = document.lineEdits
+                edits.insert(["{\"added\":1}"], at: 2)
+                document.setLineEdits(edits)
+            }
+            try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+            await saved(document)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+            guard case .saveFailed = document.problem else { Issue.record("expected a failed save"); return }
+            let expected = Self.expected { $0.remove(at: 0); $0.insert("{\"added\":1}", at: 2) }
+            #expect(document.lines?.file.id == lines)
+            #expect(documentText(document) == expected)
+            #expect(document.hasUnautosavedChanges)
+            #expect(try String(contentsOf: document.fileURL!, encoding: .utf8) == Self.contents)
+            document.retrySave()
+            #expect(await waitUntil { !document.hasUnautosavedChanges })
+            #expect(document.problem == nil)
+            #expect(try String(contentsOf: document.fileURL!, encoding: .utf8) == expected)
+            #expect(document.lineEdits.isEmpty)
+        }
+
+        @Test func linesAreReplacedBeforeTheScanEnds() throws {
+            let document = try open()
+            document.replaceLine(0, with: "{}")   // scans the start, as the window shows it
+            let lines = try #require(document.lines)
+            try #require(!lines.isComplete && lines.count > 1)
+            var edits = document.lineEdits
+            edits.replace(line: 1, with: "{}", original: lines.text(ofLine: 1))
+            document.setLineEdits(edits)
+            #expect(document.lineEdits.replacement(ofLine: 1) == "{}")
+            #expect(document.hasUnautosavedChanges)
+        }
+
+        @Test func linesAreDeletedAndAddedOnlyOnceTheScanEnds() async {
+            await #expect(processExitsWith: .failure) {
+                try await MainActor.run {
+                    let folder = FileManager.default.temporaryDirectory.appending(path: "plainview-exit-\(UUID().uuidString)")
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    let url = folder.appending(path: "big.jsonl")
+                    try Data(LineModeTests.contents.utf8).write(to: url)
+                    let document = try Document(contentsOf: url, ofType: "public.data")
+                    guard document.lines?.isComplete == false else { return }
+                    var edits = document.lineEdits
+                    edits.delete(0..<1)
+                    document.setLineEdits(edits)
+                }
+            }
+        }
+
+        @Test func anExpandedRecordOnALineAddedPastTheFilesEndIsSaved() async throws {
+            let document = try open()
+            scanned(document)
+            var edits = document.lineEdits
+            edits.insert([""], at: Self.recordCount)
+            document.setLineEdits(edits)
+            document.expandedLinesSource = { [Self.recordCount: "{\"new\":1}"] }
+            await saved(document)
+            #expect(try String(contentsOf: document.fileURL!, encoding: .utf8) == Self.contents + "{\"new\":1}\n")
+            #expect(document.lineEdits.isEmpty)
+            #expect(!document.hasUnautosavedChanges)
+        }
+
+        @Test func undoingADeleteDuringASaveIsSavedToo() async throws {
+            let document = try open()
+            scanned(document)
+            let lines = try #require(document.lines)
+            var deleted = document.lineEdits
+            deleted.delete(2..<3)
+            let kept = document.lineEdits.absolute(in: lines)
+            document.setLineEdits(deleted)
+            duringNextSave(document) {
+                // Undo, as the window keeps it: made apart from the file, and taken back against the file mapped now.
+                document.setLineEdits(kept.relative(to: document.lines!))
+            }
+            await saved(document)
+            #expect(try String(contentsOf: document.fileURL!, encoding: .utf8) == Self.expected { $0.remove(at: 2) })
+            #expect(reads(document, lines.file.id))
+            #expect(documentText(document) == Self.contents)
+            #expect(document.hasUnautosavedChanges)
+            #expect(await waitUntil { !document.hasUnautosavedChanges })
+            #expect(try String(contentsOf: document.fileURL!, encoding: .utf8) == Self.contents)
+            #expect(document.lineEdits.isEmpty)
+        }
+
+        @Test func linesMovedBeforeASaveAndChangedDuringItAreKept() async throws {
+            let document = try open()
+            scanned(document)
+            var edits = document.lineEdits
+            edits.delete(0..<1)
+            document.setLineEdits(edits)
+            // Only replaced during the save: the new file lines up with the document.
+            duringNextSave(document) { document.replaceLine(3, with: "{\"during\":1}") }
+            await saved(document)
+            let deleted = Self.expected { $0.remove(at: 0) }
+            #expect(try String(contentsOf: document.fileURL!, encoding: .utf8) == deleted)
+            #expect(document.lineEdits.changedLines == [3])
+            #expect(document.lines?.file.data.count == deleted.utf8.count)
+            #expect(await waitUntil { !document.hasUnautosavedChanges })
+            #expect(try String(contentsOf: document.fileURL!, encoding: .utf8)
+                    == Self.expected { $0.remove(at: 0); $0[3] = "{\"during\":1}" })
         }
 
         @Test func savesStartedDuringASaveWriteTheirOwnChanges() async throws {
@@ -522,47 +789,72 @@ extension AppTests {
             #expect(document.lines?.text(ofLine: 4) == "{}")
         }
 
-        @Test func emptyingALastLineWithoutABreakIsIgnored() async throws {
-            let document = try open(String(Self.contents.dropLast()))
+        @Test func emptyingALastLineWithoutABreakSavesAnEmptyLine() async throws {
+            let text = String(Self.contents.dropLast())
+            let document = try open(text)
             scanned(document)
             let last = Self.recordCount - 1
-            // Saving "" there would leave no last line at all, and the list a row short.
             document.replaceLine(last, with: "")
+            #expect(document.lineEdits.replacement(ofLine: last) == "")
+            #expect(document.hasUnautosavedChanges)
+            await saved(document)
+            // Saved with the file's line ending, as without one it would be no line at all.
+            #expect(document.lines?.count == Self.recordCount)
+            #expect(document.lines?.text(ofLine: last) == "")
             #expect(document.lineEdits.isEmpty)
-            #expect(!document.hasUnautosavedChanges)
+            let written = try String(contentsOf: try #require(document.fileURL), encoding: .utf8)
+            #expect(written == String(text.dropLast(Self.record(last).utf8.count)) + "\n")
             document.replaceLine(last, with: "{\"x\":1}")
-            document.replaceLine(last, with: "")
-            #expect(document.lineEdits.replaced[last] == "{\"x\":1}")
             await saved(document)
             #expect(document.lines?.count == Self.recordCount)
             #expect(document.lines?.text(ofLine: last) == "{\"x\":1}")
-            // Any other line may be emptied.
-            document.replaceLine(last - 1, with: "")
-            #expect(document.lineEdits.replaced[last - 1] == "")
         }
 
-        @Test func emptyingALastLineWithoutABreakLeavesOneLineFewer() async throws {
+        @Test func aLineOfAnotherFileKeepsItsEndingAndGoesBack() throws {
+            let document = try open()
+            scanned(document)
+            let lines = try #require(document.lines)
+            var other = LineList(file: try LineFile(data: Data("{\"a\":1}\r\n{\"b\":1}\n{\"z\":1}".utf8)))
+            other.scanAll()
+            let all = LineEdits.lines(of: other, replacing: lines)
+            document.setLineEdits(all)
+            // Its CRLF ending keeps a carriage return typed at the end.
+            document.replaceLine(0, with: "{\"a\":2}\r")
+            #expect(document.lineEdits.replacement(ofLine: 0) == "{\"a\":2}\r")
+            // Typed back, it is that file's line again.
+            document.replaceLine(0, with: "{\"a\":1}")
+            #expect(document.lineEdits == all)
+            // Its last line has no line break: it may be emptied, as the file's own last line may.
+            document.replaceLine(2, with: "")
+            #expect(document.lineEdits.replacement(ofLine: 2) == "")
+            #expect(document.lineEdits.count(in: lines) == 3)
+        }
+
+        @Test func anEmptiedLastLineWithoutABreakChangedBackDuringTheSaveIsSavedAgain() async throws {
             let document = try open(String(Self.contents.dropLast()))
             scanned(document)
             let last = Self.recordCount - 1
             let original = document.lines!.text(ofLine: last)
-            // Only as a whole set of changes, such as undo might keep: `replaceLine` ignores it.
-            var edits = LineEdits()
-            edits.replace(line: last, with: "", original: original)
-            document.setLineEditsForTesting(edits)
+            document.replaceLine(last, with: "")
             var once = true
-            // Changed back while the snapshot is taken: the line no longer exists once saved, so the change goes.
+            // Changed back while the snapshot is taken: the save writes an empty line, so the change is left to save.
             document.expandedLinesSource = {
                 if once { once = false; document.replaceLine(last, with: original) }
                 return [:]
             }
             await saved(document)
-            #expect(document.lines?.count == Self.recordCount - 1)
+            #expect(document.lines?.count == Self.recordCount)
+            #expect(document.lines?.text(ofLine: last) == "")
+            #expect(document.lineEdits.replacement(ofLine: last) == original)
+            #expect(document.hasUnautosavedChanges)
+            await saved(document)
+            #expect(document.lines?.count == Self.recordCount)
+            #expect(document.lines?.text(ofLine: last) == original)
             #expect(document.lineEdits.isEmpty)
             #expect(!document.hasUnautosavedChanges)
         }
 
-        @Test func anEmptiedRecordOnALastLineWithoutABreakKeepsItsLine() async throws {
+        @Test func anEmptiedRecordOnALastLineWithoutABreakIsSavedAsAnEmptyLine() async throws {
             let document = try open(String(Self.contents.dropLast()))
             scanned(document)
             let last = Self.recordCount - 1
@@ -570,9 +862,9 @@ extension AppTests {
             document.expandedLinesSource = { expanded }
             document.textDidChange()   // every character of the expanded record deleted
             await saved(document)
-            // Saving "" would leave no last line at all, and the list one row short.
+            // Saved with the file's line ending, so it is still a line.
             #expect(document.lines?.count == Self.recordCount)
-            #expect(document.lines?.text(ofLine: last) == Self.record(last))
+            #expect(document.lines?.text(ofLine: last) == "")
             expanded = [last: "{\"x\":1}"]
             document.textDidChange()
             await saved(document)
@@ -589,10 +881,10 @@ extension AppTests {
             document.replaceLine(0, with: "{\"a\":1}\r")
             document.replaceLine(1, with: "{\"b\":1}\r\r")
             document.replaceLine(last, with: "{\"z\":1}\r")
-            #expect(document.lineEdits.replaced[0] == "{\"a\":1}\r")
+            #expect(document.lineEdits.replacement(ofLine: 0) == "{\"a\":1}\r")
             // Before a bare line feed it would read back as part of a CRLF ending: it goes.
-            #expect(document.lineEdits.replaced[1] == "{\"b\":1}")
-            #expect(document.lineEdits.replaced[last] == "{\"z\":1}\r")
+            #expect(document.lineEdits.replacement(ofLine: 1) == "{\"b\":1}")
+            #expect(document.lineEdits.replacement(ofLine: last) == "{\"z\":1}\r")
             await saved(document)
             let text = try String(contentsOf: document.fileURL!, encoding: .utf8)
             #expect(text.hasPrefix("{\"a\":1}\r\r\n{\"b\":1}\n"))

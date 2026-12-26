@@ -1,4 +1,5 @@
 import AppKit
+import PlainviewEditor
 import PlainviewKit
 import Synchronization
 
@@ -30,6 +31,9 @@ public final class Document: NSDocument {
     }
     /// Changes to `lines` not yet saved.
     public private(set) var lineEdits = LineEdits()
+    /// Counts changes that move lines (deleting, adding, replacing every line), so a save can tell whether the document's
+    /// lines still line up with what it wrote.
+    private var lineMoves = 0
     public var isLineMode: Bool { lines != nil }
     public private(set) var problem: Problem? { didSet { onStateChange?() } }
     var onReload: (() -> Void)?
@@ -56,6 +60,21 @@ public final class Document: NSDocument {
     /// as after keeping this version over a change on disk or trying a failed save again, until a save works: having no
     /// changes left then says nothing.
     private var isDiskUnknown = false
+
+    public override init() {
+        super.init()
+        // The window blocks it while Format runs on every line of the record list.
+        undoManager = BlockableUndoManager()
+    }
+
+    /// Counts changes to what the document holds: every change to the text or the lines, undo included
+    /// (`textDidChange()`, which changing lines goes through), a reload, entering and leaving line mode, and a change of
+    /// encoding. Not a save, nor
+    /// anything that only asks for one, such as Try Again or Keep Mine, which count an edit but leave the text as it was.
+    private(set) var contentVersion = 0
+    /// Whether the document is reading its file again by itself, as another program changed it and there was nothing
+    /// unsaved to keep.
+    private(set) var isRevertingForDiskChange = false
 
     public nonisolated override var hasUnautosavedChanges: Bool { counts.withLock { $0.edits != $0.saved } }
     public nonisolated override var isDocumentEdited: Bool { hasUnautosavedChanges }
@@ -104,6 +123,13 @@ public final class Document: NSDocument {
     /// Counts an edit in AppKit only, as an undo step or a change typed during a save does. For tests.
     func countAppKitEditForTesting() { super.updateChangeCount(.changeDone) }
 
+    #if DEBUG
+    /// Runs `hook` on the thread of the next save in line mode, once it has its snapshot, before it writes: a test can
+    /// hold the save there. Debug builds only, so a release save takes no lock for it.
+    func beforeNextLineWriteForTesting(_ hook: @escaping @Sendable () -> Void) { writeHook.withLock { $0 = hook } }
+    private nonisolated let writeHook = Mutex<(@Sendable () -> Void)?>(nil)
+    #endif
+
     public override class var autosavesInPlace: Bool { true }
     /// Any file opens as text. Without this, AppKit finds no type it can read and turns off File > Open….
     public override class var readableTypes: [String] { ["public.data"] }
@@ -133,14 +159,9 @@ public final class Document: NSDocument {
         isPlainviewDraft ? DraftStore.name(for: linesPrefix ?? textPrefixSource?(4096) ?? String(text.prefix(4096))) : nil
     }
 
-    /// In line mode, about the first 4,096 bytes of the lines, with their changes.
+    /// In line mode, about the first 4,096 bytes of the lines, with their changes (`LineEdits.textPrefix(in:)`).
     private var linesPrefix: String? {
-        guard let lines else { return nil }
-        let file = lines.file
-        let prefix = String(decoding: file.data[file.bodyStart..<min(file.data.count, file.bodyStart + 4096)], as: UTF8.self)
-        guard !lineEdits.isEmpty else { return prefix }
-        return prefix.split(separator: "\n", omittingEmptySubsequences: false).enumerated()
-            .map { lineEdits.replaced[$0.offset] ?? String($0.element) }.joined(separator: "\n")
+        lines.map { lineEdits.textPrefix(in: $0) }
     }
 
     /// Whether the document has no text. Never in line mode, which is only for large files.
@@ -225,6 +246,7 @@ public final class Document: NSDocument {
         MainActor.assumeIsolated {
             self.lines = LineList(file: file)
             self.lineEdits = LineEdits()
+            self.contentVersion += 1
             self.loadedText = ""
             self.format = format
             self.counts.withLock { $0.saved = $0.edits }
@@ -239,6 +261,7 @@ public final class Document: NSDocument {
         MainActor.assumeIsolated {
             self.lines = nil
             self.lineEdits = LineEdits()
+            self.contentVersion += 1
             self.loadedText = text
             self.format = format
             self.counts.withLock { $0.saved = $0.edits }
@@ -281,6 +304,7 @@ public final class Document: NSDocument {
               let file = try? LineFile(cloneOf: url), let format = lineFormat(for: file, at: url) else { return false }
         lines = LineList(file: file)
         lineEdits = LineEdits()
+        contentVersion += 1
         loadedText = ""
         self.format = format
         diskText = nil
@@ -298,6 +322,7 @@ public final class Document: NSDocument {
         let (text, format) = try TextFile.decode(lines.file.data)
         self.lines = nil
         lineEdits = LineEdits()
+        contentVersion += 1
         loadedText = text
         self.format = format
         diskText = text
@@ -315,9 +340,12 @@ public final class Document: NSDocument {
 
     /// The lines that expanded records would be saved as, by line, for records that were changed. Set by the window.
     /// Unchanged records aren't included: their lines are saved as they are in the file, byte for byte.
+    /// It is asked while a save takes its snapshot and must not move lines (`setLineEdits(_:)`): if it does, that save
+    /// leaves the records out, and the save that follows writes them.
     var expandedLinesSource: (() -> [Int: String])?
     /// Called after a save in line mode, once `lines` is the new file and `lineEdits` what is left, with the lines the
-    /// save wrote from expanded records, in order. Set by the window.
+    /// save wrote from expanded records, in order. Set by the window. After a save during which lines moved, `lineEdits`
+    /// still reads the old file, no line reads what the save wrote, and the lines are none: another save follows.
     ///
     /// The window must then treat the new file's text as each expanded record's original: a record saved unchanged,
     /// or saved and left as it was, isn't a change any more, and comparing it with the text it was expanded from would
@@ -327,19 +355,22 @@ public final class Document: NSDocument {
     var onLinesSaved: (([Int]) -> Void)?
 
     /// Replaces a line in line mode, as collapsing a changed record does. Going back to the file's text undoes the change.
-    /// "" for a last line without a line break is ignored: saved, it would leave no line at all, the file one line
-    /// shorter, and the list a row short, so typing on that line later would be lost.
+    /// Any line may be emptied: an empty last line is saved with the file's line ending, even where it had none
+    /// (`LineFileWriter`), so it stays a line.
     ///
     /// Text may end in a carriage return, such as undo putting back a line's text from a file where it ended in
-    /// `\r\r\n`. It is kept where the line's ending in the file mapped now is CRLF or there is none, which the writer
-    /// copies after it, and dropped before a bare LF, which it would turn into a CRLF ending.
+    /// `\r\r\n`. It is kept where the ending of the file line the line reads or replaced, in the file mapped now, is
+    /// CRLF or there is none, which the writer copies after it, and dropped before a bare LF, which it would turn into
+    /// a CRLF ending, and for a line that has no file line.
     func replaceLine(_ line: Int, with text: String) {
-        guard let lines = scannedLines(through: line), line < lines.count,
-              !(text.isEmpty && Self.isLastLineWithoutBreak(line, in: lines)) else { return }
+        guard let lines = scannedLines(through: line), line < lineEdits.count(in: lines) else { return }
         var text = text
-        let keepsCR = lines.keepsCarriageReturn(ofLine: line)
+        let keepsCR = lineEdits.origin(ofLine: line).map { origin in
+            let (list, at) = origin.place(in: lines)
+            return list.keepsCarriageReturn(ofLine: at)
+        } ?? false
         if !keepsCR { while text.utf8.last == 0x0D { text.removeLast() } }
-        lineEdits.replace(line: line, with: text, original: lines.text(ofLine: line), mayEndInCR: keepsCR)
+        lineEdits.replace(line: line, with: text, original: lineEdits.original(ofLine: line, in: lines), mayEndInCR: keepsCR)
         lineEditsDidChange()
     }
 
@@ -354,10 +385,17 @@ public final class Document: NSDocument {
         return lines
     }
 
-    /// Sets every change at once, for tests that need changes `replaceLine(_:with:)` won't make, such as emptying a
-    /// last line without a line break. Changes are relative to the file mapped now, which a save replaces.
-    func setLineEditsForTesting(_ edits: LineEdits) {
+    /// Sets every change at once, as the window's undo steps that delete or add lines, Format, and their undo and redo
+    /// do (`DocumentWindowController.changeLines`). The edits are relative to `lines`. Counts as a change that moves
+    /// lines, even when they only replace lines.
+    ///
+    /// Edits that delete, add or read lines of another file need every line scanned, as `LineEdits` asks: lines found
+    /// later would follow lines added at the end. Before then only replacing lines is allowed (`LineEdits.isAligned`).
+    func setLineEdits(_ edits: LineEdits) {
+        guard let lines else { return }
+        precondition(lines.isComplete || edits.isAligned, "Delete or add lines once the file is scanned.")
         lineEdits = edits
+        lineMoves += 1
         lineEditsDidChange()
     }
 
@@ -389,10 +427,12 @@ public final class Document: NSDocument {
         let edits: LineEdits
         /// The document's `lineEdits` when the save started.
         let lineEdits: LineEdits
-        /// The changed expanded records' saved lines.
+        /// The changed expanded records' saved lines, by document line.
         let expanded: [Int: String]
         /// The edit count when the save started: what the document has saved once it succeeds.
         let written: Int
+        /// The count of changes that moved lines when the save started (`Document.lineMoves`).
+        let lineMoves: Int
     }
     /// A save in line mode that has started and not yet finished.
     private struct LineSave: Sendable {
@@ -416,20 +456,13 @@ public final class Document: NSDocument {
     private var savesAfterScan: [(() -> Void)?] = []
 
     /// The edits to write: the changed expanded records' saved lines win over older changes to their lines.
-    /// An expanded record emptied on a last line without a line break is left out: writing "" there would leave no
-    /// line at all, and the list a row short. The file keeps the line until the record holds text again.
     private func savedEdits(for lines: LineList) -> (edits: LineEdits, expanded: [Int: String]) {
         var edits = lineEdits
-        let expanded = (expandedLinesSource?() ?? [:]).filter { line, text in
-            line < lines.count && !(text.isEmpty && Self.isLastLineWithoutBreak(line, in: lines))
-        }
+        // Expanded records are on document lines, which deleted and added lines make other than the file's.
+        let count = lineEdits.count(in: lines)
+        let expanded = (expandedLinesSource?() ?? [:]).filter { line, _ in line < count }
         for (line, text) in expanded { edits.set(line: line, to: text) }
         return (edits, expanded)
-    }
-
-    /// Whether `line` is the last of a complete list and has no line break after it.
-    private static func isLastLineWithoutBreak(_ line: Int, in lines: LineList) -> Bool {
-        lines.isComplete && line == lines.count - 1 && lines.count == lines.starts.count
     }
 
     /// `lines`, scanned to the end on this thread if the window's scan hasn't finished, such as when AppKit saves
@@ -483,6 +516,12 @@ public final class Document: NSDocument {
     public override nonisolated func write(to url: URL, ofType typeName: String) throws {
         guard let snapshot = LineSaveWriting.snapshot else { return try super.write(to: url, ofType: typeName) }
         unblockUserInteraction()
+        #if DEBUG
+        writeHook.withLock { hook in
+            defer { hook = nil }
+            return hook
+        }?()
+        #endif
         let output = try LineFileWriter.write(snapshot.lines, edits: snapshot.edits, to: url)
         let date = Self.modificationDate(of: url)
         lineSaves.withLock { saves in
@@ -514,21 +553,36 @@ public final class Document: NSDocument {
         var saved: LineList
         if file.data.count == output.size, Int(output.starts[0]) == file.bodyStart,
            writtenDate == nil || date == nil || writtenDate == date {
-            saved = LineList(file: file, starts: output.starts)
+            saved = LineList(file: file, starts: output.starts, endings: output.endings)
         } else {
             // Changed again since it was written: scan it.
             saved = LineList(file: file)
             saved.scanAll()
         }
-        var left = lineEdits.removing(snapshot.lineEdits, writtenFrom: snapshot.lines)
-        // A change to a line's written text changes nothing, such as an expanded record's line, written from the
-        // record, or a record collapsed during the save into the line being written.
-        for (line, text) in snapshot.edits.replaced where left.replaced[line] == text { left.removeChange(line: line) }
-        // Emptying a last line without a line break leaves one line fewer: a change to it can't be kept.
-        for line in left.changedLines where line >= saved.count { left.removeChange(line: line) }
+        let left: LineEdits
+        let recordLines: [Int]
+        // Lines not changed since the snapshot are as the save wrote them, expanded records' lines included; a line
+        // changed back to the old file's text during the save becomes a change again. The file written has every line
+        // of the document; lines past the end are dropped only when another program changed it since the write. Only
+        // while every line is where the save wrote it: nil otherwise.
+        if lineMoves == snapshot.lineMoves,
+           let aligned = lineEdits.left(afterWriting: snapshot.lineEdits, over: snapshot.lines, to: saved) {
+            left = aligned
+            recordLines = snapshot.expanded.keys.filter { $0 < left.count(in: saved) }.sorted()
+        } else {
+            // Lines were deleted, added or all replaced while the save wrote, so the document's lines no longer line up
+            // with the file written: they keep reading the old file, which stays mapped, and are all saved again.
+            left = lineEdits.absolute(in: snapshot.lines).relative(to: saved)
+            // No line reads what the save wrote, expanded records' lines included: their records are still changed,
+            // and the next save writes them, and names them then, on the lines they have moved to.
+            recordLines = []
+            // Defensive: the change that moved lines was counted as an edit, so one is already left to save, and the
+            // completion's `scheduleSave()` saves it. This makes sure, whatever moved them.
+            markEdited()
+        }
         lines = saved
         lineEdits = left
-        onLinesSaved?(snapshot.expanded.keys.filter { $0 < saved.count }.sorted())
+        onLinesSaved?(recordLines)
     }
 
     public override func data(ofType typeName: String) throws -> Data {
@@ -551,6 +605,7 @@ public final class Document: NSDocument {
 
     /// Called by the window after every change to the text, including undo.
     func textDidChange() {
+        contentVersion += 1
         markEdited()
         scheduleSave()
     }
@@ -598,11 +653,21 @@ public final class Document: NSDocument {
         let draft = isPlainviewDraft ? fileURL : nil
         var snapshot: LineSnapshot?
         if let lines = completeLines() {
-            let lineEdits = lineEdits
+            var lineEdits = lineEdits
+            var lineMoves = lineMoves
             let written = counts.withLock { $0.edits }
             writtenText = nil
-            let (edits, expanded) = savedEdits(for: lines)
-            let taken = LineSnapshot(lines: lines, edits: edits, lineEdits: lineEdits, expanded: expanded, written: written)
+            var (edits, expanded) = savedEdits(for: lines)
+            if self.lineMoves != lineMoves {
+                // Asking for the records moved lines, so they may be on lines other than those of the changes taken:
+                // save the changes as they are now, without the records. The edit count stays the one before, which
+                // the move went past, so a save follows and writes the records on the lines they are on then.
+                lineEdits = self.lineEdits
+                lineMoves = self.lineMoves
+                (edits, expanded) = (lineEdits, [:])
+            }
+            let taken = LineSnapshot(lines: lines, edits: edits, lineEdits: lineEdits, expanded: expanded, written: written,
+                                     lineMoves: lineMoves)
             lineSaves.withLock { $0.append(LineSave(snapshot: taken, url: url, operation: operation)) }
             snapshot = taken
         }
@@ -668,6 +733,8 @@ public final class Document: NSDocument {
     }
 
     public func convertToUTF8() {
+        // The bytes saved change, though the text doesn't. (Never in line mode, whose files are UTF-8 already.)
+        contentVersion += 1
         format.encoding = .utf8
         format.byteOrderMark = []
         diskText = nil
@@ -698,6 +765,8 @@ public final class Document: NSDocument {
         if hasUnautosavedChanges {
             problem = .changedOnDisk
         } else {
+            isRevertingForDiskChange = true
+            defer { isRevertingForDiskChange = false }
             do { try revert(toContentsOf: url, ofType: fileType ?? "public.data") }
             catch { problem = .changedOnDisk }
         }
