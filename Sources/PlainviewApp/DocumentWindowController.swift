@@ -34,6 +34,8 @@ public final class DocumentWindowController: NSWindowController {
     private var appliedType: AppliedType?
     /// True while the type the records being brought back by undo were made with is put back (see `RecordEditor.onRestore`).
     private var isRestoringRecordsType = false
+    /// The types turned off in Settings when the window last looked, to tell which a change turns off.
+    private var observedDisabledBundles: Set<String> = []
     /// The record list's problems, in line order.
     var lineProblems: [LineProblem] = []
     /// The file, as it was, that couldn't be mapped for the record list, so the list isn't tried again until it changes.
@@ -136,9 +138,11 @@ public final class DocumentWindowController: NSWindowController {
             if let separator { setSeparator(separator) } else { chooseOtherSeparator(nil) }
         }
         document.onTypeChange = { [weak self] in self?.applyType() }
+        document.mayChooseType = { [weak self] in self?.mayChooseType(giving: $0) ?? true }
         document.onStateChange = { [weak self] in self?.stateChanged() }
         document.onReload = { [weak self] in self?.reload() }
         connectSurface()
+        observedDisabledBundles = settings.disabledBundles
         observeSettings()
         applyType()
         refreshStatus()
@@ -511,6 +515,18 @@ public final class DocumentWindowController: NSWindowController {
 
     static let typeDidChange = Notification.Name("PlainviewTypeDidChange")
 
+    /// Whether the user may choose a type giving `bundle`. Not when that would collapse expanded records and one is
+    /// invalid: its problem is shown and selected, and nothing changes, as for a change of separator.
+    private func mayChooseType(giving bundle: (any LanguageBundle)?) -> Bool {
+        guard let recordEditor, !recordEditor.records.isEmpty,
+              bundle?.recordExpander == nil || Self.recordKey(bundle) != appliedType?.key,
+              let problem = recordEditor.firstProblem else { return true }
+        NSSound.beep()
+        show([problem])
+        go(to: problem)
+        return false
+    }
+
     /// What expanded records are made with: the type chosen and its settings, the bundle they gave, and its `recordKey`.
     struct AppliedType: Hashable {
         let choice: Document.TypeChoice
@@ -550,9 +566,15 @@ public final class DocumentWindowController: NSWindowController {
 
     /// Before undo or redo brings back records made with `tag`: puts back their type and settings if they changed
     /// since without collapsing them, such as after an undo step that collapsed them, then a change of type with no
-    /// record expanded, which isn't an undo step.
+    /// record expanded, which isn't an undo step. A type turned off in Settings isn't put back; turning it off took
+    /// its records out of the undo history (see `observeSettings()`).
+    ///
+    /// This registers no undo of its own, so redo after it doesn't put back the type chosen later: redo takes the
+    /// records out again and the type stays theirs. Nothing saves wrongly that way, while registering a type change
+    /// from here, with undo or redo under way, crashes AppKit's redo of the text.
     private func restoreType(ofRecords tag: AnyHashable?) {
-        guard let tag = tag as? AppliedType, tag.key != appliedType?.key else { return }
+        guard let tag = tag as? AppliedType, tag.key != appliedType?.key,
+              tag.bundleID.map(settings.disabledBundles.contains) != true else { return }
         isRestoringRecordsType = true
         defer { isRestoringRecordsType = false }
         source.restoreTypeChoice(tag.choice, bundleID: tag.bundleID)
@@ -982,6 +1004,13 @@ public final class DocumentWindowController: NSWindowController {
         } onChange: { [weak self] in
             DispatchQueue.main.async {
                 guard let self else { return }
+                let turnedOff = self.settings.disabledBundles.subtracting(self.observedDisabledBundles)
+                self.observedDisabledBundles = self.settings.disabledBundles
+                // Records of a type turned off can't come back with undo or redo, whichever type shows now.
+                if self.recordEditor != nil,
+                   turnedOff.contains(where: { BundleRegistry.builtIn.bundle(id: $0)?.recordExpander != nil }) {
+                    self.surface.textView.undoManager?.removeAllActions()
+                }
                 self.applySettings()
                 // Turning a type on or off can also switch a large file between the list and the simplified view.
                 if self.status.typeID != (self.typeBundle?.info.id ?? Document.plainTextID)

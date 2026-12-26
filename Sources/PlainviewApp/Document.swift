@@ -186,18 +186,22 @@ public final class Document: NSDocument {
     /// The type chosen in the status bar. Nil follows the file extension.
     private var chosenType: String?
     var onTypeChange: (() -> Void)?
+    /// Asked before the user's choice of type, with the bundle it would give, or nil for plain text. False refuses it.
+    var mayChooseType: (((any LanguageBundle)?) -> Bool)?
 
     /// The bundle for this document, or nil for plain text. A type with a separator reads with this file's settings.
-    public var bundle: (any LanguageBundle)? {
+    public var bundle: (any LanguageBundle)? { bundle(choosing: chosenType) }
+
+    /// The bundle the type `id` gives this document, or the file extension's when nil; nil for plain text.
+    private func bundle(choosing id: String?) -> (any LanguageBundle)? {
         let registry = BundleRegistry.builtIn
-        let found = if let chosenType { registry.bundle(id: chosenType) } else {
-            registry.bundle(forExtension: fileURL?.pathExtension ?? "")
-        }
+        let found = if let id { registry.bundle(id: id) } else { registry.bundle(forExtension: fileURL?.pathExtension ?? "") }
         return found.flatMap { AppSettings.shared.disabledBundles.contains($0.info.id) ? nil : configured($0) }
     }
 
-    /// Chooses a bundle by id. Drafts remember the choice.
+    /// Chooses a bundle by id, unless `mayChooseType` refuses it. Drafts remember the choice.
     public func chooseType(_ id: String) {
+        if let mayChooseType, !mayChooseType(bundle(choosing: id)) { return }
         chosenType = id
         if isPlainviewDraft, let fileURL { try? drafts.setType(id, of: fileURL) }
         onTypeChange?()
@@ -240,11 +244,16 @@ public final class Document: NSDocument {
     var typeChoice: TypeChoice { TypeChoice(type: chosenType, settings: separatorSettingsValue) }
 
     /// Puts back an earlier type choice and settings, such as for undo, and applies them once. When the type then
-    /// isn't `bundleID`, such as after the file's extension changed, `bundleID` is chosen instead. Drafts remember it.
+    /// isn't `bundleID`, such as after the file's extension changed, `bundleID` is chosen instead. A type turned off
+    /// in Settings is never chosen: plain text is, unless the choice follows the extension. Drafts remember it.
     func restoreTypeChoice(_ choice: TypeChoice, bundleID: String?) {
+        let disabled = AppSettings.shared.disabledBundles
+        let target = bundleID.flatMap { disabled.contains($0) ? nil : $0 }
         chosenType = choice.type
         separatorSettings.withLock { $0 = choice.settings }
-        if bundle?.info.id != bundleID { chosenType = bundleID ?? Self.plainTextID }
+        if bundle?.info.id != target || chosenType.map(disabled.contains) == true {
+            chosenType = target ?? Self.plainTextID
+        }
         if isPlainviewDraft, let fileURL { try? drafts.setType(chosenType, of: fileURL) }
         if let fileURL { Self.writeSeparatorSettings(choice.settings, to: fileURL) }
         onTypeChange?()

@@ -760,6 +760,96 @@ extension AppTests {
             #expect(textView.undoManager?.canUndo == false)
         }
 
+        @Test func turningOffAnEarlierTypeInSettingsKeepsUndoFromBringingBackItsRows() async throws {
+            let (document, window) = try open("a,b\n1,2\n", name: "earlier-off.csv")
+            let textView = window.surface.textView
+            let undo = try #require(textView.undoManager)
+            endEvent()
+            window.recordEditor?.toggle(line: 1)
+            endEvent()
+            document.chooseType("tsv")
+            endEvent()
+            #expect(undo.canUndo)
+            // CSV, which the row was expanded with, is turned off while TSV shows.
+            AppSettings.shared.disabledBundles = ["csv"]
+            defer { AppSettings.shared.disabledBundles = [] }
+            #expect(await waitUntil { !undo.canUndo })
+            endEvent()
+            undo.undo()
+            endEvent()
+            #expect(textView.string == "a,b\n1,2\n")
+            #expect(window.status.typeID == "tsv")
+            #expect(document.chosenTypeID == "tsv")
+            #expect(document.textSource?() == "a,b\n1,2\n")
+        }
+
+        @Test func turningOffAnEarlierTypeInSettingsKeepsRedoFromBringingBackItsRows() async throws {
+            let (document, window) = try open("a,b\n1,2\n", name: "earlier-off-redo.csv")
+            let textView = window.surface.textView
+            let undo = try #require(textView.undoManager)
+            endEvent()
+            window.recordEditor?.toggle(line: 1)
+            endEvent()
+            undo.undo()
+            endEvent()
+            // No row is expanded, so this isn't an undo step, and the expansion can still be redone.
+            document.chooseType("tsv")
+            endEvent()
+            #expect(undo.canRedo)
+            AppSettings.shared.disabledBundles = ["csv"]
+            defer { AppSettings.shared.disabledBundles = [] }
+            #expect(await waitUntil { !undo.canRedo })
+            endEvent()
+            undo.redo()
+            endEvent()
+            #expect(textView.string == "a,b\n1,2\n")
+            #expect(window.status.typeID == "tsv")
+            #expect(document.textSource?() == "a,b\n1,2\n")
+        }
+
+        @Test func puttingBackATypeTurnedOffChoosesPlainText() throws {
+            let (document, window) = try open("a,b\n1,2\n", name: "restore-off.csv")
+            document.chooseType("tsv")
+            AppSettings.shared.disabledBundles = ["csv"]
+            defer { AppSettings.shared.disabledBundles = [] }
+            document.restoreTypeChoice(Document.TypeChoice(type: "csv", settings: .init()), bundleID: "csv")
+            #expect(document.chosenTypeID == Document.plainTextID)
+            #expect(window.status.typeID == Document.plainTextID)
+            // Following the extension, whose type is off, stays following it.
+            document.restoreTypeChoice(Document.TypeChoice(type: nil, settings: .init()), bundleID: "csv")
+            #expect(document.chosenTypeID == nil)
+            #expect(document.bundle == nil)
+        }
+
+        @Test func anInvalidRowRefusesATypeChangeThatWouldCollapseIt() throws {
+            let (document, window) = try open("a,b\n1,2\n3,4\n", name: "type-invalid.csv")
+            let textView = window.surface.textView
+            endEvent()
+            window.recordEditor?.toggle(line: 1)
+            endEvent()
+            window.recordEditor?.toggle(line: 3)
+            endEvent()
+            #expect(textView.string == "a,b\na: 1\nb: 2\na: 3\nb: 4\n")
+            // Break the first expanded row: "a: 1" -> "x: 1".
+            textView.insertText("x", replacementRange: NSRange(location: 4, length: 1))
+            endEvent()
+            let broken = textView.string
+            document.chooseType("tsv")
+            endEvent()
+            #expect(window.status.typeID == "csv")
+            #expect(document.chosenTypeID == nil)
+            #expect(textView.string == broken, "rows were collapsed although the change was refused")
+            #expect(window.recordEditor?.records.records.count == 2)
+            #expect(window.status.diagnostics?.first?.message.hasPrefix("Line 2: ") == true)
+            #expect(textView.selectedRange().location < (textView.string as NSString).range(of: "a: 3").location)
+            #expect(textView.undoManager?.undoActionName != "Change File Type")
+            // Choosing the type in use, which reads the rows the same way, collapses nothing and isn't refused.
+            document.chooseType("csv")
+            endEvent()
+            #expect(document.chosenTypeID == "csv")
+            #expect(textView.string == broken)
+        }
+
         @Test func revertingAFileWithoutSettingsKeepsTheSettingsInUse() throws {
             let (document, window) = try open("a,b\n1,2\n", name: "kept.csv")
             window.setSeparator(";")
