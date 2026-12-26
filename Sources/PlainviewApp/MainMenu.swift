@@ -125,6 +125,16 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
         item(menu, "Collapse Record", #selector(DocumentWindowController.collapseRecord(_:)))
         item(menu, "Add Record Below", #selector(DocumentWindowController.addRecordBelow(_:)), "\r")
         menu.addItem(.separator())
+        let separators = NSMenu(title: "Separator")
+        for (title, value) in [("Comma", ","), ("Semicolon", ";"), ("Tab", "\t"), ("Pipe", "|")] {
+            item(separators, title, #selector(DocumentWindowController.chooseSeparator(_:))).representedObject = value
+        }
+        separators.addItem(.separator())
+        item(separators, "Other…", #selector(DocumentWindowController.chooseOtherSeparator(_:)))
+        submenu(menu, separators)
+        item(menu, "First Row Is Header", #selector(DocumentWindowController.toggleFirstRowIsHeader(_:)))
+        item(menu, "Convert Separator To…", #selector(DocumentWindowController.convertSeparator(_:)))
+        menu.addItem(.separator())
         // Named for the work while it runs, such as Stop Format, and on only then.
         stopItem = item(menu, "Stop", #selector(DocumentWindowController.stopLineWork(_:)), ".")
         // Validation names it for the work; with no window to, it is plain Stop again.

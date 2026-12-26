@@ -188,7 +188,9 @@ extension AppTests {
             let view = try #require(menu.items.first { $0.title == "View" }?.submenu)
             #expect(view.items.map(\.title)
                 == ["Command Palette…", "", "Collapse All", "Expand All", "", "Expand Record", "Collapse Record", "Add Record Below",
-                    "", "Stop"])
+                    "", "Separator", "First Row Is Header", "Convert Separator To…", "", "Stop"])
+            let separators = try #require(view.items.first { $0.title == "Separator" }?.submenu)
+            #expect(separators.items.map(\.title) == ["Comma", "Semicolon", "Tab", "Pipe", "", "Other…"])
             #expect(PaletteEntry.shortcut(of: view.items[2]) == "⌥⇧⌘←")
             #expect(PaletteEntry.shortcut(of: view.items[3]) == "⌥⇧⌘→")
         }
@@ -263,6 +265,100 @@ extension AppTests {
             #expect(try open("a,b\n", name: "a.csv").1.status.typeID == "csv")
             #expect(try open("a\tb\n", name: "b.tsv").1.status.typeID == "tsv")
             #expect(try open("a\tb\n", name: "c.tab").1.status.typeID == "tsv")
+        }
+
+        @Test func aSemicolonCSVIsReadWithSemicolons() throws {
+            let (document, window) = try open("a;b\n1;2\n", name: "semi.csv")
+            #expect(window.status.separator == ";")
+            #expect(document.bundle?.separatorChoice?.separator == ";")
+            #expect(window.status.diagnostics?.isEmpty != false)
+        }
+
+        @Test func theChosenSeparatorIsRememberedWithTheFile() throws {
+            let (document, window) = try open("a,b\n1,2\n", name: "pipe.csv")
+            window.setSeparator("|")
+            #expect(window.status.separator == "|")
+            let url = try #require(document.fileURL)
+            #expect(Document.readSeparatorSettings(from: url)?.separator == "|")
+            let reopened = try Document(contentsOf: url, ofType: "public.data")
+            #expect(reopened.bundle?.separatorChoice?.separator == "|")
+        }
+
+        @Test func turningOffTheHeaderIsRememberedAndUndone() throws {
+            let (document, window) = try open("a,b\n1,2\n", name: "header.csv")
+            window.toggleFirstRowIsHeader(nil)
+            #expect(document.bundle?.separatorChoice?.firstRowIsHeader == false)
+            #expect(Document.readSeparatorSettings(from: try #require(document.fileURL))?.firstRowIsHeader == false)
+            window.surface.textView.undoManager?.undo()
+            #expect(document.bundle?.separatorChoice?.firstRowIsHeader == true)
+        }
+
+        @Test func changingTheSeparatorCollapsesExpandedRowsFirst() throws {
+            let (_, window) = try open("a,b\n1,2\n", name: "collapse.csv")
+            window.recordEditor?.toggle(line: 1)
+            #expect(window.surface.textView.string == "a,b\na: 1\nb: 2\n")
+            window.setSeparator(";")
+            #expect(window.surface.textView.string == "a,b\n1,2\n")
+            #expect(window.recordEditor?.records.isEmpty == true)
+        }
+
+        @Test func expandedRowsSaveAsRows() throws {
+            let (document, window) = try open("id,name\n1,\"Ada\"\n", name: "save.csv")
+            window.recordEditor?.toggle(line: 1)
+            #expect(window.surface.textView.string == "id,name\nid:   1\nname: Ada\n")
+            #expect(document.textSource?() == "id,name\n1,\"Ada\"\n")
+        }
+
+        @Test func convertingTheSeparatorIsOneUndoStep() async throws {
+            let (_, window) = try open("a,\"b;c\"\n1,2\n", name: "convert.csv")
+            await window.convertSeparator(to: ";")
+            #expect(window.surface.textView.string == "a;\"b;c\"\n1;2\n")
+            #expect(window.status.separator == ";")
+            window.surface.textView.undoManager?.undo()
+            #expect(window.surface.textView.string == "a,\"b;c\"\n1,2\n")
+            #expect(window.status.separator == ",")
+        }
+
+        @Test func convertingTextWithoutSeparatorsStillChangesTheSeparator() async throws {
+            let (_, window) = try open("a\n1\n", name: "column.csv")
+            await window.convertSeparator(to: ";")
+            #expect(window.surface.textView.string == "a\n1\n")
+            #expect(window.status.separator == ";")
+            window.surface.textView.undoManager?.undo()
+            #expect(window.status.separator == ",")
+        }
+
+        @Test func theSettingsSurviveASave() async throws {
+            let (document, window) = try open("a,b\n1,2\n", name: "saved.csv")
+            window.setSeparator(";")
+            window.surface.textView.insertText("x", replacementRange: NSRange(location: 0, length: 0))
+            await withCheckedContinuation { done in document.saveNow { done.resume() } }
+            let url = try #require(document.fileURL)
+            #expect(try String(contentsOf: url, encoding: .utf8) == "xa,b\n1,2\n")
+            #expect(Document.readSeparatorSettings(from: url)?.separator == ";")
+        }
+
+        @Test func formatRewritesCSV() async throws {
+            let (_, window) = try open("\"a\",\"b\"\n\n1,2\n", name: "format.csv")
+            await window.format()
+            #expect(window.surface.textView.string == "a,b\n1,2\n")
+        }
+
+        @Test func largeCSVFilesKeepTheSimplifiedViewForNow() throws {
+            let row = String(repeating: "x", count: 99) + "\n"
+            let (_, window) = try open("h\n" + String(repeating: row, count: 52_000), name: "large.csv")
+            #expect(window.status.isLarge)
+            #expect(window.status.separator == nil)
+        }
+
+        @Test func otherSeparatorsAreOneCharacter() {
+            #expect(SeparatorSheet.separator(from: "#") == "#")
+            #expect(SeparatorSheet.separator(from: "") == nil)
+            #expect(SeparatorSheet.separator(from: "ab") == nil)
+            #expect(SeparatorSheet.separator(from: "\"") == nil)
+            #expect(SeparatorSheet.separator(from: "😀") == nil)
+            #expect(SeparatorSheet.separator(from: "\r") == nil)
+            #expect(SeparatorSheet.separator(from: "\n") == nil)
         }
 
         @Test func expandedRecordsSaveAsOneLine() async throws {

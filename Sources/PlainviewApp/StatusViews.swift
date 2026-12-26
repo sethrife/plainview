@@ -26,6 +26,22 @@ final class WindowStatus {
     var problem: Document.Problem?
     var canConvertToUTF8 = false
     var typeID = Document.plainTextID
+    /// How fields are separated, for a type with a separator. Nil hides the separator menu.
+    var separator: Character?
+
+    /// The separators offered in menus, before Other.
+    static let separatorChoices: [Character] = [",", ";", "\t", "|"]
+
+    /// A separator's name, such as Comma, or the character in quotes.
+    static func name(of separator: Character) -> String {
+        switch separator {
+        case ",": "Comma"
+        case ";": "Semicolon"
+        case "\t": "Tab"
+        case "|": "Pipe"
+        default: "“\(separator)”"
+        }
+    }
     /// Nil when the type has no validator or the text has not been checked yet.
     var diagnostics: [Diagnostic]?
     /// Whether the record list is still checking its lines. `diagnostics` then holds the problems found so far.
@@ -60,6 +76,7 @@ struct StatusBar: View {
     let chooseType: (String) -> Void
     let showFirstProblem: () -> Void
     let stopWork: () -> Void
+    let chooseSeparator: (Character?) -> Void
 
     var body: some View {
         HStack(spacing: 14) {
@@ -119,6 +136,20 @@ struct StatusBar: View {
                 .buttonStyle(.borderless)
                 .controlSize(.small)
                 .fixedSize()
+            }
+            if let separator = status.separator {
+                Menu(WindowStatus.name(of: separator)) {
+                    ForEach(WindowStatus.separatorChoices, id: \.self) { choice in
+                        Button(WindowStatus.name(of: choice)) { chooseSeparator(choice) }
+                    }
+                    Divider()
+                    Button("Other…") { chooseSeparator(nil) }
+                }
+                .menuStyle(.borderlessButton)
+                .controlSize(.small)
+                .fixedSize()
+                .help("How fields are separated")
+                .accessibilityLabel("Separator")
             }
             Text(status.encoding)
             Text(status.lineEnding)

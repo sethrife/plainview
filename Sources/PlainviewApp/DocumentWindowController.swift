@@ -10,6 +10,8 @@ import Synchronization
 final class StatusActions {
     var showFirstProblem: (() -> Void)?
     var stopWork: (() -> Void)?
+    /// A separator from the status bar's menu, or nil for Other….
+    var chooseSeparator: ((Character?) -> Void)?
 }
 
 /// Shows one document: problem banner, editing area and status bar.
@@ -28,6 +30,8 @@ public final class DocumentWindowController: NSWindowController {
     private var toolbar: WindowToolbar?
     /// Expanded records in the editor. Nil for the record list and the simplified view.
     private(set) var recordEditor: RecordEditor?
+    /// The type and separator settings the editor's expanded records were made with, to know when they no longer fit.
+    private var appliedRecordKey: String?
     /// The record list's problems, in line order.
     var lineProblems: [LineProblem] = []
     /// The file, as it was, that couldn't be mapped for the record list, so the list isn't tried again until it changes.
@@ -89,7 +93,7 @@ public final class DocumentWindowController: NSWindowController {
         let actions = StatusActions()
         statusBar = NSHostingView(rootView: StatusBar(
             status: status, chooseType: { document.chooseType($0) }, showFirstProblem: { actions.showFirstProblem?() },
-            stopWork: { actions.stopWork?() }))
+            stopWork: { actions.stopWork?() }, chooseSeparator: { actions.chooseSeparator?($0) }))
         statusActions = actions
 
         let window = NSWindow(
@@ -125,6 +129,10 @@ public final class DocumentWindowController: NSWindowController {
 
         actions.showFirstProblem = { [weak self] in self?.showFirstProblem() }
         actions.stopWork = { [weak self] in self?.stopLineWork(nil) }
+        actions.chooseSeparator = { [weak self] separator in
+            guard let self else { return }
+            if let separator { setSeparator(separator) } else { chooseOtherSeparator(nil) }
+        }
         document.onTypeChange = { [weak self] in self?.applyType() }
         document.onStateChange = { [weak self] in self?.stateChanged() }
         document.onReload = { [weak self] in self?.reload() }
@@ -305,6 +313,8 @@ public final class DocumentWindowController: NSWindowController {
             }
             records.onNotice = { [weak self] in self?.show(notice: $0) }
             recordEditor = records
+            // Read while the text storage processes an edit, after the records have moved with it.
+            editor.controller.expandedRanges = { [weak records] in records?.records.records.map(\.range) ?? [] }
         } else {
             recordEditor = nil
         }
@@ -461,17 +471,25 @@ public final class DocumentWindowController: NSWindowController {
         status.typeID = typeBundle?.info.id ?? Document.plainTextID
         status.canChooseType = !(surface is LargeTextView) || Self.canUseList(source)
         status.onlyListTypes = currentKind != .editor
+        status.separator = bundle?.separatorChoice?.separator
         window?.toolbar?.validateVisibleItems()
         guard let editor = surface as? EditorView else {
             NotificationCenter.default.post(name: Self.typeDidChange, object: self)
             return
         }
-        // A type without records would save the expanded text as it is, so collapse it first.
-        if let recordEditor, !recordEditor.records.isEmpty, bundle?.recordExpander == nil {
+        // A type without records would save the expanded text as it is, and another type or separator would read it
+        // with the wrong rules, so collapse it first.
+        let current = bundle
+        let recordKey = Self.recordKey(current)
+        if let recordEditor, !recordEditor.records.isEmpty, current?.recordExpander == nil || recordKey != appliedRecordKey {
             recordEditor.replaceAll(with: recordEditor.fileText.text, actionName: "Change File Type")
         }
-        recordEditor?.expander = bundle?.recordExpander
-        editor.controller.grammar = bundle?.grammar
+        appliedRecordKey = recordKey
+        recordEditor?.expander = current?.recordExpander
+        recordEditor?.finder = current?.recordFinder
+        // The tokenizer first: with it already set, losing a grammar recolors everything with it.
+        editor.controller.tokenizer = current?.tokenizer
+        editor.controller.grammar = current?.grammar
         editor.controller.indentWidth = bundle?.info.indentWidth
         editor.controller.diagnostics = []
         status.diagnostics = nil
@@ -480,6 +498,13 @@ public final class DocumentWindowController: NSWindowController {
     }
 
     static let typeDidChange = Notification.Name("PlainviewTypeDidChange")
+
+    /// What decides how expanded records read: the type, and its separator and header setting if it has them.
+    static func recordKey(_ bundle: (any LanguageBundle)?) -> String? {
+        guard let bundle else { return nil }
+        guard let choice = bundle.separatorChoice else { return bundle.info.id }
+        return "\(bundle.info.id) \(choice.separator) \(choice.firstRowIsHeader)"
+    }
 
     /// Whether the record list's type has no records but its file was found not to decode, so the list stays.
     private var isStuckInList: Bool {
@@ -785,6 +810,9 @@ public final class DocumentWindowController: NSWindowController {
         case #selector(goToLine(_:)): return !(surface is LargeTextView) && window?.attachedSheet == nil
         // A text view in the responder chain takes Delete first.
         case #selector(delete(_:)), #selector(addRecordBelow(_:)): return false
+        case #selector(chooseSeparator(_:)), #selector(chooseOtherSeparator(_:)), #selector(toggleFirstRowIsHeader(_:)),
+             #selector(convertSeparator(_:)):
+            return separatorChoice != nil && window?.attachedSheet == nil
         default: return true
         }
     }
@@ -812,6 +840,9 @@ public final class DocumentWindowController: NSWindowController {
             return canChangeLines(in: list) && list.expander != nil && window?.attachedSheet == nil
                 && (window?.firstResponder as? NSTextView)?.isFieldEditor != true
         case #selector(goToLine(_:)): return window?.attachedSheet == nil
+        case #selector(chooseSeparator(_:)), #selector(chooseOtherSeparator(_:)), #selector(toggleFirstRowIsHeader(_:)),
+             #selector(convertSeparator(_:)):
+            return false
         default: return true
         }
     }
@@ -912,6 +943,16 @@ extension DocumentWindowController: NSToolbarItemValidation, NSMenuItemValidatio
 
     public func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(stopLineWork(_:)) { item.title = status.stopTitle }
+        if item.action == #selector(chooseSeparator(_:)) {
+            item.state = (item.representedObject as? String)?.first == separatorChoice?.separator ? .on : .off
+        }
+        if item.action == #selector(chooseOtherSeparator(_:)) {
+            let separator = separatorChoice?.separator
+            item.state = separator.map { !WindowStatus.separatorChoices.contains($0) } == true ? .on : .off
+        }
+        if item.action == #selector(toggleFirstRowIsHeader(_:)) {
+            item.state = separatorChoice?.firstRowIsHeader == true ? .on : .off
+        }
         return isAvailable(item.action)
     }
 }

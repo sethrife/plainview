@@ -247,21 +247,23 @@ extension DocumentWindowController {
         await transform(actionName: command.title, selectionOnly: command.scope == .selection, command.run)
     }
 
-    /// Runs `work` in the background, then applies the result as one undo step.
+    /// Runs `work` in the background, then applies the result as one undo step. True when the text holds the result
+    /// afterwards, whether it was replaced or already was the result; false when nothing was applied.
     /// An invalid document stays as it is, and the problem is shown instead.
+    @discardableResult
     func transform(
         actionName: String, selectionOnly: Bool = false, keepsCharacters: Bool = false,
         _ work: @escaping @Sendable (String, FormatOptions) throws -> BundleCommand.Result
-    ) async {
+    ) async -> Bool {
         // The record list's text can't be changed yet; its menus and buttons are off.
-        guard !(surface is RecordListView) else { return }
+        guard !(surface is RecordListView) else { return false }
         let textView = surface.textView
         let file = expandedFileText
         if file != nil, let problem = recordEditor?.firstProblem {
             NSSound.beep()
             show([problem])
             go(to: problem)
-            return
+            return false
         }
         let all = NSRange(location: 0, length: textView.string.utf16.count)
         let selected = textView.selectedRange()
@@ -270,7 +272,7 @@ extension DocumentWindowController {
         let options = FormatOptions(tabWidth: settings.tabWidth)
         let count = editCount
         let result = await Task.detached(priority: .userInitiated) { Result { try work(text, options) } }.value
-        guard count == editCount else { return } // The text changed meanwhile.
+        guard count == editCount else { return false } // The text changed meanwhile.
 
         switch result {
         case .success(.replace(let new)):
@@ -278,16 +280,20 @@ extension DocumentWindowController {
             let caret = keepsCharacters ? Self.matchingCaret(fileCaret, in: text, new) : fileCaret
             if file != nil, let recordEditor {
                 recordEditor.replaceAll(with: new, actionName: actionName)
+                // Replacing forgets every record; a refused change keeps them.
+                guard recordEditor.records.isEmpty else { return false }
             } else {
-                guard new != text, textView.shouldChangeText(in: target, replacementString: new) else { return }
+                if new == text { return true }
+                guard textView.shouldChangeText(in: target, replacementString: new) else { return false }
                 textView.textStorage?.replaceCharacters(in: target, with: new)
                 textView.didChangeText()
                 textView.undoManager?.setActionName(actionName)
             }
             textView.setSelectedRange(NSRange(location: min(caret, textView.string.utf16.count), length: 0))
             textView.scrollRangeToVisible(textView.selectedRange())
+            return true
         case .success(.newDraft(let new, let bundleID, let notice)):
-            guard let controller = NSDocumentController.shared as? DocumentController else { return }
+            guard let controller = NSDocumentController.shared as? DocumentController else { return false }
             do {
                 let draft = try controller.openDraft(text: new, type: bundleID, display: window?.isVisible == true)
                 if let notice { draft.show(notice: notice) }
@@ -302,6 +308,7 @@ extension DocumentWindowController {
         case .failure(let error):
             NSDocumentController.shared.presentError(error)
         }
+        return false
     }
 
     /// Finds the same place after only spacing changed, by counting the other characters before it.
