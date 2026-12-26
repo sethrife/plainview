@@ -53,7 +53,7 @@ Collapsing turns the row back into one CSV line, quoting only what needs it. Und
 ## 3. Error checking, Format and commands
 
 - **Error checking,** per row, as you type in small files and in the background in large ones:
-  - **Error:** a quote that's never closed. The mark sits on the opening quote: `This quote is never closed, so the rest of the file is read as one field.` In large files, see section 4 for the limit.
+  - **Error:** a quote that's never closed. The mark sits on the opening quote: `This quote is never closed.` The field then ends at the end of that line, so the rows after it read normally. The same applies to a quoted field past the limit in section 4.
   - **Warning:** a row with a different number of fields from the header: `Row has 5 fields; the header has 4.` Only while "First Row Is Header" is on.
   - **Warning:** a quote inside an unquoted field (`ab"c`), or text after a closing quote (`"ab"c`). The quote is kept as part of the value, as most programs do.
   - **Warning:** a blank row between rows. A line break at the end of the file is fine.
@@ -93,7 +93,7 @@ Collapsing turns the row back into one CSV line, quoting only what needs it. Und
   - `LineList` keeps row starts from the record finder when there is one, plus a sorted list of rows that span more than one file line and how many. A row's line number, and the row holding a line, are found by searching that list. Rows on one line cost nothing extra.
   - `ExpandedRecords`: a record can cover several lines, and line numbers count all of them.
 - **`PlainviewEditor`:** the editor and the list color with the tokenizer when there is no grammar; the list draws ↵.
-- **`PlainviewApp`:** the separator menu in the status bar, View > Separator, View > First Row Is Header and Convert Separator To…; reading and writing the extended attribute; `BuiltInBundles` and `scripts/Info.plist` gain CSV and TSV.
+- **`PlainviewApp`:** the separator menu in the status bar, View > Separator, View > First Row Is Header and Convert Separator To…; reading and writing the extended attribute; `BuiltInBundles` gains CSV and TSV. `scripts/Info.plist` needs no change, as the app already opens any file.
 
 ## 6. Testing
 
