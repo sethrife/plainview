@@ -160,6 +160,21 @@ private func roundTrip(_ row: String, header: String) throws -> String {
         #expect(Array(edited.utf16) == Array("1,\"e\u{301}\nx\"".utf16))
     }
 
+    @Test func onlyTheSpacesUpToTheValueColumnAreRemovedAfterALabel() throws {
+        #expect(try expander.collapse("a:    x\nb: 2", context: context("a,b", "1,2")) == "\"   x\",2")
+    }
+
+    @Test func editsAtTheEdgesJoinAndContinuationLinesStartAtTheValueColumn() {
+        #expect(expander.editsAtEdgesJoin)
+        #expect(expander.continuationIndent(context: context("id,name", "1,2"), record: "id:   1\nname: 2") == 6)
+        // The field count comes from the original, as for collapsing: an extra field is labeled by its number.
+        #expect(expander.continuationIndent(context: context("a,b", "1,2,3"), record: "a: 1\nb: 2\n3: 3") == 3)
+        let long = String(repeating: "x", count: 40)
+        #expect(expander.continuationIndent(context: context("a," + long, "1,2"), record: "") == CSVRecordExpander.longLabel + 2)
+        // Without labels or the original, the numbered fields in the record.
+        #expect(expander.continuationIndent(context: .none, record: "1: a\n2: b") == 3)
+    }
+
     @Test func valuesStartingWithACombiningMarkSurviveARoundTrip() throws {
         for row in ["1,\u{301}x", "1,\"\u{FE0F}\"", "1,\"x\n\u{301}y\"", "1,\u{200D}", "\u{301},\"\n\u{301}\""] {
             #expect(try roundTrip(row, header: "a,b") == row, "\(row.debugDescription)")

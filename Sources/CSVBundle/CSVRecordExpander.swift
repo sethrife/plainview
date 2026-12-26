@@ -14,6 +14,13 @@ struct CSVRecordExpander: RecordExpander {
     let firstRowIsHeader: Bool
 
     var blankLineWarning: String? { Self.blankRowMessage }
+    /// A row's first line starts with a label and its last line ends with a value, so typing at either edge edits it.
+    var editsAtEdgesJoin: Bool { true }
+
+    /// The value column: a line right after the row starting with this many spaces continues its last value.
+    func continuationIndent(context: RecordContext, record: String) -> Int? {
+        Self.valueColumn(labels(context: context, lines: Self.lines(ofExpanded: record)))
+    }
 
     func context(forHeader header: String) -> RecordContext {
         guard firstRowIsHeader else { return .none }
@@ -102,13 +109,25 @@ struct CSVRecordExpander: RecordExpander {
     /// hide it, and how many UTF-16 units its line break takes.
     typealias Line = (scalars: String.UnicodeScalarView, breakLength: Int)
 
-    func collapse(_ text: String, context: RecordContext) throws -> String {
-        let lines: [Line] = text.unicodeScalars.split(separator: "\n", omittingEmptySubsequences: false).map { piece in
+    /// The lines of an expanded row.
+    static func lines(ofExpanded text: String) -> [Line] {
+        text.unicodeScalars.split(separator: "\n", omittingEmptySubsequences: false).map { piece in
             piece.last == "\r" ? (String.UnicodeScalarView(piece.dropLast()), 2) : (String.UnicodeScalarView(piece), 1)
         }
+    }
+
+    /// The labels of an expanded row: one per field of its original, or of its context's labels, or else one per
+    /// numbered line.
+    func labels(context: RecordContext, lines: [Line], originalFields: [CSVParser.Field]? = nil) -> [String] {
+        let fields = originalFields ?? context.original.map { parser.firstRow(in: $0).fields }
+        let count = fields?.count ?? context.labels?.count ?? Self.numberedFieldCount(lines)
+        return (0..<count).map { Self.label($0, in: context.labels) }
+    }
+
+    func collapse(_ text: String, context: RecordContext) throws -> String {
+        let lines = Self.lines(ofExpanded: text)
         let originalFields = context.original.map { parser.firstRow(in: $0).fields }
-        let count = originalFields?.count ?? context.labels?.count ?? Self.numberedFieldCount(lines)
-        let labels = (0..<count).map { Self.label($0, in: context.labels) }
+        let labels = labels(context: context, lines: lines, originalFields: originalFields)
         let column = Self.valueColumn(labels)
 
         var values: [(lines: [String], location: Int, firstLineLength: Int)] = []

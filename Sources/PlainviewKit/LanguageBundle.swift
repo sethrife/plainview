@@ -91,6 +91,13 @@ public protocol RecordExpander: Sendable {
     func collapse(_ text: String, context: RecordContext) throws -> String
     /// As `validate(_:)` for an expanded record, with the context it was expanded with.
     func validate(_ text: String, context: RecordContext) -> [Diagnostic]
+    /// Whether an edit touching an expanded record's first or last character, such as typing right after it, changes
+    /// the record. False for JSONL, where typing after the closing brace is outside the record; true for CSV, whose
+    /// first and last lines are a label and a value.
+    var editsAtEdgesJoin: Bool { get }
+    /// How many spaces at the start of a line right after an expanded record mark it as continuing the record, such as
+    /// CSV's value column. `record` is the expanded text. Nil: no line continues a record.
+    func continuationIndent(context: RecordContext, record: String) -> Int?
 }
 
 extension RecordExpander {
@@ -101,6 +108,8 @@ extension RecordExpander {
     }
     public func collapse(_ text: String, context: RecordContext) throws -> String { try collapse(text) }
     public func validate(_ text: String, context: RecordContext) -> [Diagnostic] { validate(text) }
+    public var editsAtEdgesJoin: Bool { false }
+    public func continuationIndent(context: RecordContext, record: String) -> Int? { nil }
 }
 
 /// What a record needs from the rest of the file, kept with it while it is expanded.

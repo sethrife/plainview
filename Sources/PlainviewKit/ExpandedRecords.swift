@@ -22,6 +22,10 @@ public struct ExpandedRecords: Sendable, Equatable {
     /// Sorted by location. They never touch or overlap.
     public private(set) var records: [Record] = []
 
+    /// Whether an edit touching a record's first or last character, such as typing right after it, changes the record
+    /// (`RecordExpander.editsAtEdgesJoin`). Off, such an edit is outside the record.
+    public var joinsEditsAtEdges = false
+
     public init() {}
 
     public var isEmpty: Bool { records.isEmpty }
@@ -32,13 +36,16 @@ public struct ExpandedRecords: Sendable, Equatable {
         records.first { $0.range.location <= offset && offset <= NSMaxRange($0.range) }
     }
 
+    /// The first record whose text touches or overlaps `range`.
+    public func record(touching range: NSRange) -> Record? {
+        records.first { $0.range.location <= NSMaxRange(range) && range.location <= NSMaxRange($0.range) }
+    }
+
     /// Adds a record for text that was just put in place of `original`.
     /// False when the limit is reached or the range touches or overlaps another record.
     @discardableResult
     public mutating func add(range: NSRange, original: String, expanded: String? = nil, context: RecordContext = .none) -> Bool {
-        guard !isFull, !records.contains(where: {
-            $0.range.location <= NSMaxRange(range) && range.location <= NSMaxRange($0.range)
-        }) else { return false }
+        guard !isFull, record(touching: range) == nil else { return false }
         records.append(Record(range: range, original: original, isChanged: false, expanded: expanded, context: context))
         records.sort { $0.range.location < $1.range.location }
         return true
@@ -54,7 +61,8 @@ public struct ExpandedRecords: Sendable, Equatable {
     /// An edit covering a whole record removes the record and keeps the new text as typed.
     /// An edit across a record's start or end changes the record, which then runs from the start of the line
     /// where its text now begins to the end of the line where it now ends, and never takes in a line break
-    /// that the edit put before or after it.
+    /// that the edit put before or after it. With `joinsEditsAtEdges`, an edit that only touches a record's start or
+    /// end, such as typing right after it or deleting up to it, counts as crossing it; otherwise it is outside.
     ///
     /// What this guarantees: a line break that separates file lines, including one an edit puts next to a record,
     /// is never inside a record. `fileLine(ofEditorLine:lines:savedLineBreaks:)` relies on this, and so does saving:
@@ -67,17 +75,18 @@ public struct ExpandedRecords: Sendable, Equatable {
         for var record in records {
             let recordStart = record.range.location
             let recordEnd = NSMaxRange(record.range)
-            if oldEnd <= recordStart {
+            if oldEnd < recordStart || (oldEnd == recordStart && !joinsEditsAtEdges) {
                 record.range.location += delta
-            } else if start >= recordEnd {
+            } else if start > recordEnd || (start == recordEnd && !joinsEditsAtEdges) {
                 // Entirely after the record.
             } else if start <= recordStart && oldEnd >= recordEnd {
                 // Covers the whole record.
                 continue
-            } else if start >= recordStart && oldEnd <= recordEnd {
+            } else if start > recordStart && oldEnd < recordEnd || (start >= recordStart && oldEnd <= recordEnd
+                                                                       && !joinsEditsAtEdges) {
                 record.range.length += delta
                 record.isChanged = true
-            } else if start < recordStart {
+            } else if start <= recordStart {
                 // Crosses the start: begin at the line where the record's text now begins, and never before
                 // the end of the last line break in the inserted text, such as a typed "\r" before the record's "\n".
                 let newStart = max(lineStart(of: editEnd, in: text), endOfLastLineBreak(in: NSRange(location: start, length: editEnd - start), of: text))
@@ -102,11 +111,56 @@ public struct ExpandedRecords: Sendable, Equatable {
         records = moved
     }
 
+    /// After an edit, takes into each record the lines right after it that continue it, such as a CSV value's next
+    /// line typed indented to the value column, and marks it changed. The first of those lines must meet the edit, so
+    /// lines that were already there, such as a row that starts with spaces, stay out until edited. Each line taken in
+    /// starts with at least `indent(record)` spaces (none when nil or zero) and holds no other record's start; an
+    /// unindented line, even an empty one, ends them. The record then ends where the last one's contents end, so it
+    /// still never holds the line break after it. `editedRange` is in the new text, `text`.
+    public mutating func takeInContinuationLines(after editedRange: NSRange, in text: NSString,
+                                                 indent: (Record) -> Int?) {
+        let editStart = editedRange.location
+        let editEnd = NSMaxRange(editedRange)
+        for index in records.indices {
+            let record = records[index]
+            let end = NSMaxRange(record.range)
+            if end > editEnd { break }
+            let nextStart = index + 1 < records.count ? records[index + 1].range.location : Int.max
+            var lineEnd = 0, contentsEnd = 0
+            text.getLineStart(nil, end: &lineEnd, contentsEnd: &contentsEnd, for: NSRange(location: end, length: 0))
+            // Only a record that ends where its line's contents end, with a line after it that meets the edit.
+            guard contentsEnd == end, lineEnd > end, lineEnd <= editEnd else { continue }
+            text.getLineStart(nil, end: nil, contentsEnd: &contentsEnd, for: NSRange(location: lineEnd, length: 0))
+            guard contentsEnd >= editStart, nextStart > contentsEnd, let width = indent(record), width > 0 else { continue }
+            var newEnd = end
+            var lineStart = lineEnd
+            while true {
+                text.getLineStart(nil, end: &lineEnd, contentsEnd: &contentsEnd, for: NSRange(location: lineStart, length: 0))
+                guard nextStart > contentsEnd, Self.startsWithSpaces(width, at: lineStart, before: contentsEnd, in: text)
+                else { break }
+                newEnd = contentsEnd
+                guard lineEnd > contentsEnd else { break }
+                lineStart = lineEnd
+            }
+            guard newEnd > end else { continue }
+            records[index].range.length = newEnd - record.range.location
+            records[index].isChanged = true
+        }
+    }
+
+    /// Whether the text at `offset` starts with `count` spaces, all before `limit`.
+    private static func startsWithSpaces(_ count: Int, at offset: Int, before limit: Int, in text: NSString) -> Bool {
+        guard offset + count <= limit else { return false }
+        for index in offset..<(offset + count) where text.character(at: index) != 0x20 { return false }
+        return true
+    }
+
     /// Whether a record in `text` is a change: it was edited, and isn't its expanded text again.
     public func isChanged(_ record: Record, in text: NSString) -> Bool {
         guard record.isChanged else { return false }
         guard let expanded = record.expanded, (expanded as NSString).length == record.range.length else { return true }
-        return text.substring(with: record.range) != expanded
+        // Compared as UTF-16: String's == calls canonically equivalent text, such as "é" written two ways, the same.
+        return !text.substring(with: record.range).utf16.elementsEqual(expanded.utf16)
     }
 
     /// The start of the line containing `offset`. Line breaks are the ones `NSString` and `LineIndex` use.

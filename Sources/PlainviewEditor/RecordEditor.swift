@@ -54,7 +54,15 @@ public final class RecordEditor {
         controller.onEdit = { [weak self] range, delta in
             guard let self else { return }
             invalidate()
-            records.applyEdit(editedRange: range, delta: delta, in: textView.string as NSString)
+            let string = textView.string as NSString
+            records.joinsEditsAtEdges = expander?.editsAtEdgesJoin ?? false
+            records.applyEdit(editedRange: range, delta: delta, in: string)
+            // Only for what the user types: expanding, collapsing and replacing the text never extend a record.
+            if !isReplacing, let expander {
+                records.takeInContinuationLines(after: range, in: string) {
+                    expander.continuationIndent(context: $0.context, record: string.substring(with: $0.range))
+                }
+            }
             if removesRecords {
                 removesRecords = false
                 registerUndo(restoring: records)
@@ -143,11 +151,11 @@ public final class RecordEditor {
     // MARK: Gutter
 
     /// ▾ on the first line of an expanded record, even without an expander, and ▸ on a line where a record starts
-    /// that can expand.
+    /// that can expand. A line that meets an expanded record has no ▸, even where the record starts mid-line.
     func mark(onLine line: Int) -> RecordMark? {
         guard line >= 0, line < controller.lines.count else { return nil }
         let start = controller.lines.starts[line]
-        if let record = records.record(containing: start) {
+        if let record = record(onLine: line) {
             return controller.lines.line(at: record.range.location) == line ? .expanded : nil
         }
         guard expander != nil else { return nil }
@@ -253,8 +261,13 @@ public final class RecordEditor {
 
     // MARK: Expanding and collapsing
 
+    /// The expanded record that meets a line anywhere from its start through the end of its contents.
+    private func record(onLine line: Int) -> ExpandedRecords.Record? {
+        records.isEmpty ? nil : records.record(touching: contentRange(ofLine: line))
+    }
+
     public func toggle(line: Int) {
-        if line >= 0, line < controller.lines.count, let record = records.record(containing: controller.lines.starts[line]),
+        if line >= 0, line < controller.lines.count, let record = record(onLine: line),
            controller.lines.line(at: record.range.location) == line {
             collapse(record)
         } else {
@@ -273,7 +286,8 @@ public final class RecordEditor {
 
     public func expand(line: Int) {
         guard let expander, line >= 0, line < controller.lines.count, let range = recordContent(ofLine: line) else { return }
-        guard records.record(containing: range.location) == nil else { return }
+        // Text touching an expanded record, such as one starting mid-line, can't become another record.
+        guard records.record(touching: range) == nil else { return }
         let original = (textView.string as NSString).substring(with: range)
         guard !original.allSatisfy(\.isWhitespace) else { return }
         guard !records.isFull else {
@@ -293,11 +307,10 @@ public final class RecordEditor {
         } catch {
             return
         }
+        // Adding can't fail: the limit and the records around the range were checked above.
         replace(range, with: expanded, actionName: "Expand Record") {
-            let added = $0.add(range: NSRange(location: range.location, length: expanded.utf16.count), original: original,
-                               expanded: expanded, context: context)
-            // An expansion that isn't tracked would be saved as several lines.
-            assert(added, "The expanded record could not be added.")
+            $0.add(range: NSRange(location: range.location, length: expanded.utf16.count), original: original,
+                   expanded: expanded, context: context)
         }
     }
 

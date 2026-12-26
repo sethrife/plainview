@@ -481,4 +481,23 @@ private final class Fixture {
         let after = try #require(gutter.accessibilityChildren() as? [NSAccessibilityElement])
         #expect(after.contains { $0.accessibilityLabel() == "Collapse record on line 2" })
     }
+
+    /// Backspace at the start of an expanded record leaves it starting mid-line, as edits at a JSONL record's edges
+    /// stay outside it. Its line then shows ▾, which collapses it, and nothing expands over it.
+    @Test func backspaceAtTheStartOfAnExpandedRecordThenToggle() {
+        let fixture = Fixture("3\n5\n")
+        fixture.records.toggle(line: 1)
+        #expect(fixture.records.records.records.map(\.range) == [NSRange(location: 2, length: 1)])
+        fixture.textView.insertText("", replacementRange: NSRange(location: 1, length: 1))
+        #expect(fixture.textView.string == "35\n")
+        #expect(fixture.records.records.records.map(\.range) == [NSRange(location: 1, length: 1)])
+        #expect(fixture.records.mark(onLine: 0) == .expanded)
+        fixture.records.expand(line: 0)
+        #expect(fixture.textView.string == "35\n")
+        #expect(fixture.records.records.records.count == 1)
+        fixture.records.toggle(line: 0)
+        #expect(fixture.textView.string == "35\n")
+        #expect(fixture.records.records.isEmpty)
+        #expect(fixture.records.savedText == "35\n")
+    }
 }
