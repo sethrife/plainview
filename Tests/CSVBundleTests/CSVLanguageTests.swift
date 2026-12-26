@@ -71,6 +71,17 @@ private struct Generator {
         #expect(tsv.separator == "\t")
     }
 
+    @Test func convertingToAnUnusableSeparatorThrows() throws {
+        let choice = try #require(CSVLanguage.csv.separatorChoice)
+        for separator: Character in ["\"", "\n", "\r", "\r\n", "😀", "e\u{301}"] {
+            #expect(throws: Diagnostic(range: NSRange(location: 0, length: 0), message: "That separator can't be used."),
+                    "\(separator.debugDescription)") {
+                try choice.converting("a,b\n1,2\n", to: separator)
+            }
+        }
+        #expect(try choice.converting("a,b\n", to: "\t") == "a\tb\n")
+    }
+
     @Test func validFilesHaveNoProblems() {
         #expect(problems("a,b\n1,2\n").isEmpty)
         #expect(problems("a,b\n1,\"x\ny\"\n").isEmpty)

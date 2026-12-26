@@ -145,9 +145,10 @@ struct CSVRecordExpander: RecordExpander {
         }
         let read = try values.enumerated().map { index, value in
             let read = try Self.unquoted(value.lines.joined(separator: "\n"), at: value.location)
-            // A field left unchanged keeps the line breaks it had, which show as \n here.
+            // A field left unchanged keeps the line breaks it had, which show as \n here. Compared as UTF-16, as
+            // canonically equivalent text, such as "é" written two ways, is still a change.
             if let originalFields, index < originalFields.count,
-               Self.normalizedBreaks(originalFields[index].value) == read {
+               Self.normalizedBreaks(originalFields[index].value).utf16.elementsEqual(read.utf16) {
                 return originalFields[index].value
             }
             return read

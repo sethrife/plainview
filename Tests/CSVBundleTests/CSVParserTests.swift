@@ -88,6 +88,14 @@ private func values(_ text: String, _ parser: CSVParser = comma) -> [[String]] {
         #expect(comma.line(values: ["1", "2"], original: nil) == "1,2")
     }
 
+    @Test func aValueChangedToACanonicallyEquivalentOneIsWrittenAsTyped() {
+        // "é" as one scalar, then as "e" and a combining accent: equal as Strings, but not the same text.
+        // Compared as UTF-16, since String's == would call them equal too.
+        #expect(Array(comma.line(values: ["e\u{301}", "x"], original: "\u{E9},x").utf16) == Array("e\u{301},x".utf16))
+        #expect(Array(comma.line(values: ["\u{E9}", "x"], original: "e\u{301},x").utf16) == Array("\u{E9},x".utf16))
+        #expect(Array(comma.line(values: ["\u{E9}", "x"], original: "\"\u{E9}\",x").utf16) == Array("\"\u{E9}\",x".utf16))
+    }
+
     @Test func rowStartsMatchTheRows() {
         let text = "a,\"b\nc\"\nd\n\ne,\"f" as NSString
         let starts = comma.recordStarts(in: text, range: NSRange(location: 0, length: text.length), limit: .max)

@@ -239,8 +239,8 @@ public struct CSVParser: RecordFinder {
         return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"", options: .literal) + "\""
     }
 
-    /// A row from its values. A field of `original` with the same value keeps its text as written there. A row of one
-    /// empty field is written `""`, so it doesn't become a blank line.
+    /// A row from its values. A field of `original` with the same value, UTF-16 unit for UTF-16 unit, keeps its text as
+    /// written there. A row of one empty field is written `""`, so it doesn't become a blank line.
     public func line(values: [String], original: String?) -> String {
         Self.joined(fields(values: values, original: original), separator: separator)
     }
@@ -250,7 +250,8 @@ public struct CSVParser: RecordFinder {
         let originalText = original.map { $0 as NSString }
         let fields = original.map { firstRow(in: $0).fields } ?? []
         return values.enumerated().map { index, value in
-            if index < fields.count, fields[index].value == value, let originalText {
+            // Not String's ==, which calls canonically equivalent text, such as "é" written two ways, the same.
+            if index < fields.count, fields[index].value.utf16.elementsEqual(value.utf16), let originalText {
                 return originalText.substring(with: fields[index].range)
             }
             return written(value)

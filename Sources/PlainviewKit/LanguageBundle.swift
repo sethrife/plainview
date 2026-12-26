@@ -149,7 +149,7 @@ public protocol SeparatorChoice: Sendable {
     /// UTF-16 unit, or is a quote or a line break, can't split fields: the default separator is used instead.
     func configured(separator: Character, firstRowIsHeader: Bool) -> any LanguageBundle
     /// `text` with every row written with `separator` instead, quoting only what needs it.
-    /// Throws a `Diagnostic` for the first quote that's never closed.
+    /// Throws a `Diagnostic` for the first quote that's never closed, or for a separator that can't split fields.
     func converting(_ text: String, to separator: Character) throws -> String
 }
 

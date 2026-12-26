@@ -146,6 +146,20 @@ private func roundTrip(_ row: String, header: String) throws -> String {
         #expect(try expander.collapse(edited, context: context("a,b", "1,\"x\ry\"")) == "2,\"x\ry\"")
     }
 
+    @Test func aFieldChangedToACanonicallyEquivalentValueIsAChange() throws {
+        let row = "1,\u{E9}"
+        let ctx = context("a,b", row)
+        let expanded = try expander.expand(row, context: ctx, options: options)
+        #expect(expanded == "a: 1\nb: \u{E9}")
+        // Compared as UTF-16, since String's == would call them equal too.
+        #expect(Array(try expander.collapse("a: 1\nb: e\u{301}", context: ctx).utf16) == Array("1,e\u{301}".utf16))
+        #expect(Array(try expander.collapse(expanded, context: ctx).utf16) == Array(row.utf16))
+        // An unchanged field keeps its line breaks as written; the same text with the accent written differently is a change.
+        let broken = "1,\"\u{E9}\r\nx\""
+        let edited = try expander.collapse("a: 1\nb: e\u{301}\n   x", context: context("a,b", broken))
+        #expect(Array(edited.utf16) == Array("1,\"e\u{301}\nx\"".utf16))
+    }
+
     @Test func valuesStartingWithACombiningMarkSurviveARoundTrip() throws {
         for row in ["1,\u{301}x", "1,\"\u{FE0F}\"", "1,\"x\n\u{301}y\"", "1,\u{200D}", "\u{301},\"\n\u{301}\""] {
             #expect(try roundTrip(row, header: "a,b") == row, "\(row.debugDescription)")

@@ -10,6 +10,8 @@ public struct CSVLanguage: LanguageBundle, SeparatorChoice {
     public static let tsv = CSVLanguage(info: BundleInfo(id: "tsv", name: "TSV", fileExtensions: ["tsv", "tab"]),
                                         defaultSeparator: "\t")
 
+    static let unusableSeparator = "That separator can't be used."
+
     public let info: BundleInfo
     public let defaultSeparator: Character
     public let separator: Character
@@ -45,7 +47,10 @@ public struct CSVLanguage: LanguageBundle, SeparatorChoice {
     }
 
     public func converting(_ text: String, to separator: Character) throws -> String {
-        try CSVRewriter.rewrite(text, reading: parser, writing: CSVParser(separator: separator), keepsBlankRows: true)
+        guard CSVParser.isUsableSeparator(separator) else {
+            throw Diagnostic(range: NSRange(location: 0, length: 0), message: Self.unusableSeparator)
+        }
+        return try CSVRewriter.rewrite(text, reading: parser, writing: CSVParser(separator: separator), keepsBlankRows: true)
     }
 }
 
