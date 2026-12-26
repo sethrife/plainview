@@ -7,8 +7,28 @@ private func problems(_ text: String, _ bundle: CSVLanguage = .csv) -> [String] 
     (bundle.validator?.validate(text) ?? []).map(\.message)
 }
 
-private func format(_ text: String) throws -> String {
-    try #require(CSVLanguage.csv.formatter).format(text, options: FormatOptions())
+private func format(_ text: String, _ bundle: CSVLanguage = .csv) throws -> String {
+    try #require(bundle.formatter).format(text, options: FormatOptions())
+}
+
+/// A small fixed generator, so failures repeat.
+private struct Generator {
+    var seed: UInt64
+    mutating func next(_ bound: Int) -> Int {
+        seed = seed &* 6364136223846793005 &+ 1442695040888963407
+        return Int((seed >> 33) % UInt64(bound))
+    }
+    mutating func value() -> String {
+        let pieces = ["a", "1", ",", ";", "\t", "|", "\"", "\"\"", "\n", "\r\n", "\r", " ", "\u{301}", "\u{FE0F}", "\u{200D}", "é", "😀"]
+        return (0..<next(5)).map { _ in pieces[next(pieces.count)] }.joined()
+    }
+    /// A row written with `parser`, each field quoted only where needed or always.
+    mutating func row(_ values: [String], _ parser: CSVParser) -> String {
+        let fields = values.map { value in
+            next(2) == 0 ? parser.written(value) : "\"" + value.replacingOccurrences(of: "\"", with: "\"\"", options: .literal) + "\""
+        }
+        return CSVParser.joined(fields, separator: parser.separator)
+    }
 }
 
 @Suite struct CSVLanguageTests {
@@ -123,6 +143,60 @@ private func format(_ text: String) throws -> String {
         let choice = try #require(CSVLanguage.csv.separatorChoice)
         #expect(try choice.converting("a,\"b;c\"\n\n\"1,2\",3\n", to: ";") == "a;\"b;c\"\n\n1,2;3\n")
         #expect(throws: Diagnostic.self) { try choice.converting("\"open\n", to: ";") }
+    }
+
+    @Test func formatAndConvertKeepEveryValueOfAnyRows() throws {
+        var generator = Generator(seed: 7)
+        let comma = CSVParser(separator: ",")
+        let toSemicolons = try #require(CSVLanguage.csv.separatorChoice)
+        let fromSemicolons = try #require(CSVLanguage.csv.configured(separator: ";", firstRowIsHeader: true).separatorChoice)
+        for _ in 0..<500 {
+            let rows = (0..<(1 + generator.next(4))).map { _ in (0..<(1 + generator.next(4))).map { _ in generator.value() } }
+            let breaks = ["\n", "\r\n", "\r"]
+            var text = ""
+            for (index, row) in rows.enumerated() {
+                text += generator.row(row, comma)
+                if index < rows.count - 1 || generator.next(2) == 0 { text += breaks[generator.next(breaks.count)] }
+            }
+            let read = { (text: String, parser: CSVParser) in parser.rows(in: text).map { $0.fields.map(\.value) } }
+            #expect(read(text, comma) == rows, "\(text.debugDescription)")
+            let formatted = try format(text)
+            #expect(read(formatted, comma) == rows, "\(text.debugDescription)")
+            #expect(try format(formatted) == formatted, "\(text.debugDescription)")
+            let semicolons = try toSemicolons.converting(text, to: ";")
+            #expect(read(semicolons, CSVParser(separator: ";")) == rows, "\(text.debugDescription)")
+            let back = try fromSemicolons.converting(semicolons, to: ",")
+            #expect(read(back, comma) == rows, "\(text.debugDescription)")
+            #expect(back == formatted, "\(text.debugDescription)")
+        }
+    }
+
+    @Test func atMostAThousandErrorsAndAThousandWarnings() {
+        // A quote 1,001 line breaks from the next one is never closed, so each of these is an error.
+        let unclosed = String(repeating: "\"x" + String(repeating: "\n", count: CSVParser.quotedLineLimit + 1), count: 1_005)
+        let found = CSVLanguage.csv.validator?.validate("a\n" + unclosed + "b\n") ?? []
+        #expect(found.filter { $0.severity == .error }.count == CSVValidator.maxDiagnostics)
+        #expect(found.filter { $0.severity == .warning }.count <= CSVValidator.maxDiagnostics)
+        let stray = String(repeating: "x\"y\n", count: 1_005)
+        let warnings = CSVLanguage.csv.validator?.validate("a\n" + stray) ?? []
+        #expect(warnings.count == CSVValidator.maxDiagnostics)
+        #expect(warnings.allSatisfy { $0.severity == .warning })
+        #expect(warnings.last?.message == "Line 1001: \(CSVParser.strayQuote)")
+    }
+
+    @Test func problemsInRowsThatSpanLinesNameTheLineTheyAreOn() {
+        #expect(problems("a,b\n1,\"x\ny\"z\n") == ["Line 3: \(CSVParser.textAfterQuote)"])
+        #expect(problems("a,b\n\"x\ny\",2,3\n") == ["Line 2: Row has 3 fields; the header has 2."])
+        #expect(problems("a,b\n\"x\r\ny\",2\n\"open\n") == ["Line 4: This quote is never closed.",
+                                                       "Line 4: Row has 1 field; the header has 2."])
+    }
+
+    @Test func tsvFormatsAndConverts() throws {
+        #expect(try format("\"a\"\t\"b c\"\n\n\"x\ty\"\t\" z\"\t1,2\n", .tsv) == "a\tb c\n\"x\ty\"\t\" z\"\t1,2\n")
+        let tsv = try #require(CSVLanguage.tsv.separatorChoice)
+        #expect(try tsv.converting("a\t\"b,c\"\n1,2\t3\n", to: ",") == "a,\"b,c\"\n\"1,2\",3\n")
+        let csv = try #require(CSVLanguage.csv.separatorChoice)
+        #expect(try csv.converting("a,\"b,c\"\n\"1,2\",\"x\ty\"\n", to: "\t") == "a\tb,c\n1,2\t\"x\ty\"\n")
     }
 
     @Test func tokensColorTheHeaderNumbersSeparatorsAndQuotes() throws {

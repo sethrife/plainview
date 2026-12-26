@@ -202,6 +202,44 @@ private func roundTrip(_ row: String, header: String) throws -> String {
         }
     }
 
+    @Test func anyRowSurvivesARoundTripAndAnEditChangesOnlyItsField() throws {
+        // A small fixed generator, so failures repeat.
+        var seed: UInt64 = 11
+        func next(_ bound: Int) -> Int {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return Int((seed >> 33) % UInt64(bound))
+        }
+        let pieces = ["a", "1", ",", ":", "\"", "\n", "\r\n", "\r", " ", "  ", "\t", "\u{301}", "\u{FE0F}", "\u{200D}", "é"]
+        func value() -> String { (0..<next(5)).map { _ in pieces[next(pieces.count)] }.joined() }
+        let parser = CSVParser(separator: ",")
+        func row(_ values: [String]) -> String {
+            CSVParser.joined(values.map { value in
+                next(2) == 0 ? parser.written(value)
+                    : "\"" + value.replacingOccurrences(of: "\"", with: "\"\"", options: .literal) + "\""
+            }, separator: ",")
+        }
+        for _ in 0..<500 {
+            let header = row((0..<(1 + next(4))).map { _ in value() })
+            let values = (0..<(1 + next(5))).map { _ in value() }
+            let original = row(values)
+            let ctx = context(header, original)
+            let expanded = try expander.expand(original, context: ctx, options: options)
+            let note = "header \(header.debugDescription), row \(original.debugDescription)"
+            #expect(try expander.collapse(expanded, context: ctx) == original, "\(note)")
+
+            let edited = next(values.count)
+            let newValue = CSVRecordExpander.normalizedBreaks(values[edited]) + "Z"
+            var newValues = values
+            newValues[edited] = newValue
+            let editedExpanded = try expander.expand(parser.line(values: newValues, original: nil), context: ctx, options: options)
+            let originalText = original as NSString
+            var expected = parser.firstRow(in: original).fields.map { originalText.substring(with: $0.range) }
+            expected[edited] = parser.written(newValue)
+            #expect(try expander.collapse(editedExpanded, context: ctx) == expected.joined(separator: ","),
+                    "\(note), field \(edited)")
+        }
+    }
+
     @Test func validatingAnExpandedRowReportsWhatCollapsingWould() {
         let ctx = context("id,name", "1,Ada")
         #expect(expander.validate("id: 1\nname: Ada", context: ctx).isEmpty)
