@@ -2711,7 +2711,7 @@ extension AppTests {
             #expect(window.heldFileStepsForTesting == 3)
             #expect(window.releasedFileStepsForTesting == 1)
             // Each step added to what the one before left.
-            let last = list.rowTextForTesting(0) ?? ""   // 1 + 2 + 3 + 4 spaces added
+            let last = list.rowTextForTesting(0)   // 1 + 2 + 3 + 4 spaces added
             for spaces in [6, 3, 1] {
                 document.undoManager?.undo()
                 endEvent()

@@ -104,22 +104,11 @@ public struct LineEdits: Sendable, Equatable {
         origin(ofLine: line)?.text(in: lines)
     }
 
-    /// Where a file line is now, or nil when it was deleted or replaced.
-    public func line(ofBaseLine base: Int) -> Int? {
-        if base >= tail { return runLines + base - tail }
-        for (index, run) in runs.enumerated() {
-            if case .base(let range) = run, range.contains(base) { return starts[index] + base - range.lowerBound }
-        }
-        return nil
-    }
-
     /// The text of a line that is new text, or nil for a line read from a file.
     public func replacement(ofLine line: Int) -> String? {
         guard let (index, _) = run(at: line), case .text(let text, _) = runs[index] else { return nil }
         return text
     }
-
-    public func isChanged(_ line: Int) -> Bool { replacement(ofLine: line) != nil }
 
     /// The lines of new text, in order.
     public var changedLines: [Int] {
@@ -252,12 +241,6 @@ public struct LineEdits: Sendable, Equatable {
         precondition(line >= 0, "Lines start at 0.")
         Self.checkLine(text, mayEndInCR: true)
         splice(line..<line + 1, with: [.text(text, origin: origin(ofLine: line))])
-    }
-
-    /// Puts back the line a line of new text replaced. Nothing for other lines.
-    public mutating func removeChange(line: Int) {
-        guard let (index, _) = run(at: line), case .text(_, let origin?) = runs[index] else { return }
-        splice(line..<line + 1, with: [Self.run(of: origin)])
     }
 
     /// Deletes lines.
