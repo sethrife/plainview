@@ -14,6 +14,8 @@ public final class RecordEditor {
     private var textView: NSTextView { controller.textView }
     public private(set) var records = ExpandedRecords()
     private var cached: FileText?
+    /// Where records start, outside expanded ones, worked out from `finder` when first needed after a change.
+    private var starts: [Int]?
     /// True while `replace` changes the text, which registers its own undo for the records.
     private var isReplacing = false
     /// True while expanding, collapsing or replacing the whole text changes the text.
@@ -26,7 +28,16 @@ public final class RecordEditor {
     /// Setting it doesn't collapse anything: the caller collapses every record first, as the window does.
     public var expander: (any RecordExpander)? {
         didSet {
-            cached = nil
+            invalidate()
+            controller.onChange?()
+        }
+    }
+
+    /// Finds where records start when they can span lines, such as CSV rows with line breaks in quoted fields.
+    /// Nil: every line is a record. Set it together with `expander`.
+    public var finder: (any RecordFinder)? {
+        didSet {
+            invalidate()
             controller.onChange?()
         }
     }
@@ -42,7 +53,7 @@ public final class RecordEditor {
         self.controller = controller
         controller.onEdit = { [weak self] range, delta in
             guard let self else { return }
-            cached = nil
+            invalidate()
             records.applyEdit(editedRange: range, delta: delta, in: textView.string as NSString)
             if removesRecords {
                 removesRecords = false
@@ -87,9 +98,15 @@ public final class RecordEditor {
         records.filePrefix(of: textView.string, length: length, collapse: collapseText)
     }
 
-    private func collapseText(_ text: String) throws -> String {
+    private func collapseText(_ text: String, context: RecordContext) throws -> String {
         guard let expander else { return ExpandedRecords.joined(text) }
-        return try expander.collapse(text)
+        return try expander.collapse(text, context: context)
+    }
+
+    /// Forgets what was worked out from the text: the file text and where records start.
+    private func invalidate() {
+        cached = nil
+        starts = nil
     }
 
     /// Problems found in `file`, moved to the editor, and each expanded record's own problems.
@@ -100,7 +117,7 @@ public final class RecordEditor {
         if let expander {
             let string = textView.string as NSString
             for record in records.records {
-                result += expander.validate(string.substring(with: record.range))
+                result += expander.validate(string.substring(with: record.range), context: record.context)
                     .map { named($0.offset(by: record.range.location)) }
             }
         }
@@ -119,13 +136,14 @@ public final class RecordEditor {
     /// The caller must also clear the undo stack, as the window's reload does: undo would restore records that no longer exist.
     public func reset() {
         records = ExpandedRecords()
-        cached = nil
+        invalidate()
         controller.onChange?()
     }
 
     // MARK: Gutter
 
-    /// ▾ on the first line of an expanded record, even without an expander, and ▸ on a line that can expand.
+    /// ▾ on the first line of an expanded record, even without an expander, and ▸ on a line where a record starts
+    /// that can expand.
     func mark(onLine line: Int) -> RecordMark? {
         guard line >= 0, line < controller.lines.count else { return nil }
         let start = controller.lines.starts[line]
@@ -133,6 +151,7 @@ public final class RecordEditor {
             return controller.lines.line(at: record.range.location) == line ? .expanded : nil
         }
         guard expander != nil else { return nil }
+        if finder != nil, recordStart(containing: start) != start { return nil }
         // Blank means only whitespace, as for `Character.isWhitespace`, found without copying the line.
         let visible = (textView.string as NSString).rangeOfCharacter(
             from: CharacterSet.whitespacesAndNewlines.inverted, options: [], range: contentRange(ofLine: line))
@@ -142,13 +161,94 @@ public final class RecordEditor {
     /// The one-based file line to show, or nil inside an expanded record.
     func label(ofLine line: Int) -> Int? {
         guard !records.isEmpty else { return line + 1 }
-        let mapped = records.fileLine(ofEditorLine: line, lines: controller.lines)
+        let mapped = records.fileLine(ofEditorLine: line, lines: controller.lines, savedLineBreaks: savedLineBreaks)
         return mapped.isFirst ? mapped.line + 1 : nil
     }
 
     /// The one-based file line of an editor line. Lines inside a record give the record's line.
     public func fileLine(ofEditorLine line: Int) -> Int {
-        records.fileLine(ofEditorLine: line, lines: controller.lines).line + 1
+        records.fileLine(ofEditorLine: line, lines: controller.lines, savedLineBreaks: savedLineBreaks).line + 1
+    }
+
+    /// How many line breaks an expanded record keeps when saved: none for JSONL, and those in quoted fields for CSV.
+    private func savedLineBreaks(_ record: ExpandedRecords.Record) -> Int {
+        guard finder != nil else { return 0 }
+        let file = fileText
+        guard let piece = file.pieces.first(where: { $0.editor == record.range }) else { return 0 }
+        return (file.text as NSString).substring(with: piece.file).utf16.count { $0 == 0x0A }
+    }
+
+    // MARK: Where records are
+
+    /// Sorted offsets where records start: those `finder` finds between expanded records, and each expanded record's start.
+    private func recordStarts() -> [Int] {
+        if let starts { return starts }
+        guard let finder else { return [] }
+        let string = textView.string as NSString
+        var found: [Int] = []
+        var cursor = 0
+        for record in records.records {
+            if record.range.location > cursor {
+                found += finder.recordStarts(in: string, range: NSRange(location: cursor, length: record.range.location - cursor),
+                                             limit: .max)
+            }
+            found.append(record.range.location)
+            cursor = Self.pastLineBreak(NSMaxRange(record.range), in: string)
+        }
+        if cursor < string.length {
+            found += finder.recordStarts(in: string, range: NSRange(location: cursor, length: string.length - cursor), limit: .max)
+        }
+        starts = found
+        return found
+    }
+
+    /// The start of the record containing `offset`.
+    private func recordStart(containing offset: Int) -> Int? {
+        let starts = recordStarts()
+        var low = 0, high = starts.count
+        while low < high {
+            let middle = (low + high) / 2
+            if starts[middle] <= offset { low = middle + 1 } else { high = middle }
+        }
+        return low > 0 ? starts[low - 1] : nil
+    }
+
+    /// The text of the record containing the start of `line`, without its final line break, or nil for none.
+    private func recordContent(ofLine line: Int) -> NSRange? {
+        guard finder != nil else { return contentRange(ofLine: line) }
+        guard let start = recordStart(containing: controller.lines.starts[line]) else { return nil }
+        let starts = recordStarts()
+        let string = textView.string as NSString
+        var end = starts.first(where: { $0 > start }) ?? string.length
+        if end > start, string.character(at: end - 1) == 0x0A { end -= 1 }
+        if end > start, string.character(at: end - 1) == 0x0D { end -= 1 }
+        // The empty line after the last line break belongs to no record.
+        guard controller.lines.starts[line] <= end else { return nil }
+        return NSRange(location: start, length: end - start)
+    }
+
+    /// Past the line break at `offset`, which may be `\r\n`, or `offset` itself at the end or without one.
+    private static func pastLineBreak(_ offset: Int, in string: NSString) -> Int {
+        guard offset < string.length else { return offset }
+        let unit = string.character(at: offset)
+        if unit == 0x0D, offset + 1 < string.length, string.character(at: offset + 1) == 0x0A { return offset + 2 }
+        return unit == 0x0A || unit == 0x0D ? offset + 1 : offset
+    }
+
+    /// The first record as it will be saved, which gives a CSV file's labels.
+    private func headerText() -> String {
+        let file = savedText as NSString
+        guard file.length > 0 else { return "" }
+        if let finder {
+            let starts = finder.recordStarts(in: file, range: NSRange(location: 0, length: file.length), limit: 2)
+            var end = starts.count > 1 ? starts[1] : file.length
+            if end > 0, file.character(at: end - 1) == 0x0A { end -= 1 }
+            if end > 0, file.character(at: end - 1) == 0x0D { end -= 1 }
+            return file.substring(to: end)
+        }
+        var contentsEnd = 0
+        file.getLineStart(nil, end: nil, contentsEnd: &contentsEnd, for: NSRange(location: 0, length: 0))
+        return file.substring(to: contentsEnd)
     }
 
     // MARK: Expanding and collapsing
@@ -172,8 +272,7 @@ public final class RecordEditor {
     }
 
     public func expand(line: Int) {
-        guard let expander, line >= 0, line < controller.lines.count else { return }
-        let range = contentRange(ofLine: line)
+        guard let expander, line >= 0, line < controller.lines.count, let range = recordContent(ofLine: line) else { return }
         guard records.record(containing: range.location) == nil else { return }
         let original = (textView.string as NSString).substring(with: range)
         guard !original.allSatisfy(\.isWhitespace) else { return }
@@ -181,9 +280,13 @@ public final class RecordEditor {
             onNotice?(Self.limitNotice)
             return
         }
+        // The first record is the header of a format with one, such as CSV: it and every record of other formats
+        // expand without labels.
+        var context = range.location == 0 ? RecordContext.none : expander.context(forHeader: headerText())
+        context.original = original
         let expanded: String
         do {
-            expanded = try expander.expand(original, options: options())
+            expanded = try expander.expand(original, context: context, options: options())
         } catch let problem as Diagnostic {
             onProblem?(named(problem.offset(by: range.location)))
             return
@@ -192,7 +295,7 @@ public final class RecordEditor {
         }
         replace(range, with: expanded, actionName: "Expand Record") {
             let added = $0.add(range: NSRange(location: range.location, length: expanded.utf16.count), original: original,
-                               expanded: expanded)
+                               expanded: expanded, context: context)
             // An expansion that isn't tracked would be saved as several lines.
             assert(added, "The expanded record could not be added.")
         }
@@ -264,7 +367,7 @@ public final class RecordEditor {
         let text = (textView.string as NSString).substring(with: record.range)
         guard let expander else { return .success(ExpandedRecords.joined(text)) }
         do {
-            return .success(try expander.collapse(text))
+            return .success(try expander.collapse(text, context: record.context))
         } catch let problem as Diagnostic {
             return .failure(named(problem.offset(by: record.range.location)))
         } catch {
@@ -305,7 +408,7 @@ public final class RecordEditor {
         textView.textStorage?.replaceCharacters(in: range, with: string)
         textView.didChangeText()
         update(&records)
-        cached = nil
+        invalidate()
         registerUndo(restoring: records)
         if let actionName { undo?.setActionName(actionName) }
         controller.onChange?()
@@ -316,7 +419,7 @@ public final class RecordEditor {
         textView.undoManager?.registerUndo(withTarget: self) { editor in
             MainActor.assumeIsolated {
                 editor.records = snapshot
-                editor.cached = nil
+                editor.invalidate()
                 editor.registerUndo(restoring: snapshot)
                 editor.controller.onChange?()
             }

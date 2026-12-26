@@ -15,6 +15,8 @@ public struct ExpandedRecords: Sendable, Equatable {
         public internal(set) var isChanged: Bool
         /// The text put in place of `original`, if known. Nil once the record took in other text, as by joining another.
         public internal(set) var expanded: String?
+        /// What the record was expanded with, such as CSV's header labels, used again to collapse it.
+        public internal(set) var context: RecordContext
     }
 
     /// Sorted by location. They never touch or overlap.
@@ -33,11 +35,11 @@ public struct ExpandedRecords: Sendable, Equatable {
     /// Adds a record for text that was just put in place of `original`.
     /// False when the limit is reached or the range touches or overlaps another record.
     @discardableResult
-    public mutating func add(range: NSRange, original: String, expanded: String? = nil) -> Bool {
+    public mutating func add(range: NSRange, original: String, expanded: String? = nil, context: RecordContext = .none) -> Bool {
         guard !isFull, !records.contains(where: {
             $0.range.location <= NSMaxRange(range) && range.location <= NSMaxRange($0.range)
         }) else { return false }
-        records.append(Record(range: range, original: original, isChanged: false, expanded: expanded))
+        records.append(Record(range: range, original: original, isChanged: false, expanded: expanded, context: context))
         records.sort { $0.range.location < $1.range.location }
         return true
     }
@@ -55,8 +57,8 @@ public struct ExpandedRecords: Sendable, Equatable {
     /// that the edit put before or after it.
     ///
     /// What this guarantees: a line break that separates file lines, including one an edit puts next to a record,
-    /// is never inside a record. `fileLine(ofEditorLine:lines:)` relies on this, and so does saving: collapsing
-    /// a record removes its line breaks, which must never be the ones between file lines.
+    /// is never inside a record. `fileLine(ofEditorLine:lines:savedLineBreaks:)` relies on this, and so does saving:
+    /// collapsing a record removes its line breaks, which must never be the ones between file lines.
     public mutating func applyEdit(editedRange: NSRange, delta: Int, in text: NSString) {
         let start = editedRange.location
         let editEnd = NSMaxRange(editedRange)
@@ -134,31 +136,37 @@ public struct ExpandedRecords: Sendable, Equatable {
     }
 
     /// The zero-based file line of an editor line, and whether it is the first line of its record.
-    /// Lines outside records count as first lines. `lines` must match the editor text.
+    /// Lines outside records count as first lines. `lines` must match the editor text. `savedLineBreaks` says how many
+    /// line breaks a record keeps when saved, such as a CSV row with a line break in a quoted field; JSONL records keep none.
     /// Relies on every record being whole lines; see `applyEdit(editedRange:delta:in:)`.
-    public func fileLine(ofEditorLine line: Int, lines: LineIndex) -> (line: Int, isFirst: Bool) {
+    public func fileLine(ofEditorLine line: Int, lines: LineIndex,
+                         savedLineBreaks: (Record) -> Int = { _ in 0 }) -> (line: Int, isFirst: Bool) {
         var removed = 0
         for record in records {
             let first = lines.line(at: record.range.location)
             let last = lines.line(at: NSMaxRange(record.range))
             if line < first { break }
             if line <= last { return (first - removed, line == first) }
-            removed += last - first
+            removed += last - first - savedLineBreaks(record)
         }
         return (line - removed, true)
     }
 
-    /// The text to save. An unchanged record gives back its original line, a valid one is collapsed,
+    /// The text to save. An unchanged record gives back its original line, a valid one is collapsed with its context,
     /// and an invalid one has its lines joined, so nothing typed is lost.
-    public func fileText(of text: String, collapse: (String) throws -> String) -> FileText {
+    public func fileText(of text: String, collapse: (String, RecordContext) throws -> String) -> FileText {
         guard !records.isEmpty else { return FileText(text: text, pieces: []) }
         let (output, pieces) = build(text as NSString, upTo: nil, collapse: collapse)
         return FileText(text: output as String, pieces: pieces)
     }
 
+    public func fileText(of text: String, collapse: (String) throws -> String) -> FileText {
+        fileText(of: text) { body, _ in try collapse(body) }
+    }
+
     /// The first `length` UTF-16 units of the file text, or all of it if shorter, without splitting a character.
     /// Only collapses the records it needs, so it stays fast however long the text is.
-    public func filePrefix(of text: String, length: Int, collapse: (String) throws -> String) -> String {
+    public func filePrefix(of text: String, length: Int, collapse: (String, RecordContext) throws -> String) -> String {
         let string = text as NSString
         let output = records.first.map { $0.range.location < length } == true
             ? build(string, upTo: length, collapse: collapse).text : string
@@ -167,10 +175,14 @@ public struct ExpandedRecords: Sendable, Equatable {
         return output.substring(to: cut)
     }
 
+    public func filePrefix(of text: String, length: Int, collapse: (String) throws -> String) -> String {
+        filePrefix(of: text, length: length) { body, _ in try collapse(body) }
+    }
+
     /// Builds the file text, stopping once it is at least `limit` long. Appending to an `NSMutableString` keeps
     /// the text in UTF-16, which is much faster than appending to a `String` when the text isn't ASCII.
     private func build(_ string: NSString, upTo limit: Int?,
-                       collapse: (String) throws -> String) -> (text: NSMutableString, pieces: [FileText.Piece]) {
+                       collapse: (String, RecordContext) throws -> String) -> (text: NSMutableString, pieces: [FileText.Piece]) {
         let output = NSMutableString(capacity: string.length)
         var pieces: [FileText.Piece] = []
         var cursor = 0
@@ -178,8 +190,9 @@ public struct ExpandedRecords: Sendable, Equatable {
             if let limit, output.length >= limit { return (output, pieces) }
             output.append(string.substring(with: NSRange(location: cursor, length: record.range.location - cursor)))
             let body = string.substring(with: record.range)
-            let line = Self.savedLine(text: body, original: record.original, isChanged: isChanged(record, in: string),
-                                      collapse: collapse)
+            let line = Self.savedLine(text: body, original: record.original, isChanged: isChanged(record, in: string)) {
+                try collapse($0, record.context)
+            }
             pieces.append(FileText.Piece(editor: record.range, file: NSRange(location: output.length, length: line.utf16.count)))
             output.append(line)
             cursor = NSMaxRange(record.range)

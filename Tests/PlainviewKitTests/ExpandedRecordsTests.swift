@@ -298,3 +298,29 @@ private func twoRecords() -> (String, ExpandedRecords) {
     #expect(mapped.pieces.map(\.editor) == [NSRange(location: 4, length: 6)])
     #expect(mapped.pieces.map(\.file) == [NSRange(location: 4, length: 3)])
 }
+
+@Test func aRecordSavedOnTwoLinesCountsBothFileLines() {
+    var records = ExpandedRecords()
+    let text = "a\nx: 1\ny: 2\n   z\nb\n"
+    records.add(range: NSRange(location: 2, length: ("x: 1\ny: 2\n   z" as NSString).length), original: "1,\"2\nz\"")
+    let lines = LineIndex(text)
+    let mapped = (0..<5).map { records.fileLine(ofEditorLine: $0, lines: lines, savedLineBreaks: { _ in 1 }) }
+    #expect(mapped.map(\.line) == [0, 1, 1, 1, 3])
+    #expect(mapped.map(\.isFirst) == [true, true, false, false, true])
+}
+
+@Test func recordsKeepTheContextTheyWereExpandedWith() {
+    var records = ExpandedRecords()
+    let context = RecordContext(labels: ["x"], original: "1")
+    records.add(range: NSRange(location: 0, length: 4), original: "1", context: context)
+    #expect(records.records.first?.context == context)
+    // An edit inside the record changes it, so saving collapses it, with its context.
+    records.applyEdit(editedRange: NSRange(location: 3, length: 1), delta: 0, in: "x: 2\n" as NSString)
+    var seen: [RecordContext] = []
+    let file = records.fileText(of: "x: 2\n") { text, context in
+        seen.append(context)
+        return "2"
+    }
+    #expect(seen == [context])
+    #expect(file.text == "2\n")
+}

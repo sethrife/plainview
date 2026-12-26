@@ -33,7 +33,7 @@ let package = Package(
         .testTarget(name: "JSONBundleTests", dependencies: ["JSONBundle", "PlainviewKit"]),
         .testTarget(name: "YAMLBundleTests", dependencies: ["YAMLBundle", "JSONBundle", "PlainviewKit"]),
         .testTarget(name: "CSVBundleTests", dependencies: ["CSVBundle", "PlainviewKit"]),
-        .testTarget(name: "PlainviewEditorTests", dependencies: ["PlainviewEditor", "PlainviewKit", "JSONBundle"]),
+        .testTarget(name: "PlainviewEditorTests", dependencies: ["PlainviewEditor", "PlainviewKit", "JSONBundle", "CSVBundle"]),
         .testTarget(name: "PlainviewAppTests", dependencies: ["PlainviewApp", "PlainviewEditor", "PlainviewKit"]),
     ]
 )
