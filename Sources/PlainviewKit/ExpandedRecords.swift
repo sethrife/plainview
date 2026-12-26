@@ -10,8 +10,11 @@ public struct ExpandedRecords: Sendable, Equatable {
         public internal(set) var range: NSRange
         /// The line before it was expanded, without its line ending.
         public let original: String
-        /// Whether the expanded text was edited.
+        /// Whether the expanded text was edited. Text typed back to `expanded` isn't a change: ask
+        /// `isChanged(_:in:)`.
         public internal(set) var isChanged: Bool
+        /// The text put in place of `original`, if known. Nil once the record took in other text, as by joining another.
+        public internal(set) var expanded: String?
     }
 
     /// Sorted by location. They never touch or overlap.
@@ -30,11 +33,11 @@ public struct ExpandedRecords: Sendable, Equatable {
     /// Adds a record for text that was just put in place of `original`.
     /// False when the limit is reached or the range touches or overlaps another record.
     @discardableResult
-    public mutating func add(range: NSRange, original: String) -> Bool {
+    public mutating func add(range: NSRange, original: String, expanded: String? = nil) -> Bool {
         guard !isFull, !records.contains(where: {
             $0.range.location <= NSMaxRange(range) && range.location <= NSMaxRange($0.range)
         }) else { return false }
-        records.append(Record(range: range, original: original, isChanged: false))
+        records.append(Record(range: range, original: original, isChanged: false, expanded: expanded))
         records.sort { $0.range.location < $1.range.location }
         return true
     }
@@ -89,11 +92,19 @@ public struct ExpandedRecords: Sendable, Equatable {
                 let end = max(NSMaxRange(last.range), NSMaxRange(record.range))
                 moved[moved.count - 1].range = NSRange(location: last.range.location, length: end - last.range.location)
                 moved[moved.count - 1].isChanged = true
+                moved[moved.count - 1].expanded = nil
             } else {
                 moved.append(record)
             }
         }
         records = moved
+    }
+
+    /// Whether a record in `text` is a change: it was edited, and isn't its expanded text again.
+    public func isChanged(_ record: Record, in text: NSString) -> Bool {
+        guard record.isChanged else { return false }
+        guard let expanded = record.expanded, (expanded as NSString).length == record.range.length else { return true }
+        return text.substring(with: record.range) != expanded
     }
 
     /// The start of the line containing `offset`. Line breaks are the ones `NSString` and `LineIndex` use.
@@ -167,7 +178,8 @@ public struct ExpandedRecords: Sendable, Equatable {
             if let limit, output.length >= limit { return (output, pieces) }
             output.append(string.substring(with: NSRange(location: cursor, length: record.range.location - cursor)))
             let body = string.substring(with: record.range)
-            let line = Self.savedLine(text: body, original: record.original, isChanged: record.isChanged, collapse: collapse)
+            let line = Self.savedLine(text: body, original: record.original, isChanged: isChanged(record, in: string),
+                                      collapse: collapse)
             pieces.append(FileText.Piece(editor: record.range, file: NSRange(location: output.length, length: line.utf16.count)))
             output.append(line)
             cursor = NSMaxRange(record.range)

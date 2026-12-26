@@ -177,7 +177,8 @@ private final class Fixture {
         let close = fixture.offset(of: "  ]\n}") + 4
         fixture.textView.insertText("}\n", replacementRange: NSRange(location: close, length: 2))
         #expect(fixture.textView.string == expandedSample)
-        #expect(fixture.records.savedText == "{\"a\":1}\n{\"b\":[1,2]}\n\n{\"c\":3}\n")
+        // Typed back as it was expanded, so its original line.
+        #expect(fixture.records.savedText == sample)
     }
 
     @Test func replacingSeveralMatchesIsRefusedWhileRecordsAreExpanded() {
@@ -233,7 +234,7 @@ private final class Fixture {
         fixture.undo.undo()
         #expect(fixture.textView.string == "z" + expandedSample)
         #expect(fixture.records.records.records.map(\.range) == [record])
-        #expect(fixture.records.savedText == "z{\"a\":1}\n{\"b\":[1,2]}\n\n{\"c\":3}\n")
+        #expect(fixture.records.savedText == "z" + sample)
         fixture.undo.undo()
         #expect(fixture.textView.string == "z" + sample)
         #expect(fixture.records.records.isEmpty)

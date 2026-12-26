@@ -34,6 +34,18 @@ private func fileText(_ text: String, _ records: ExpandedRecords) -> String {
     #expect(fileText(editor, expanded(original: "{ b }")) == "{a}\n{ b }\n{c}\n")
 }
 
+@Test func aRecordTypedBackToItsExpandedTextGivesBackItsOriginalLine() {
+    var text = editor
+    var records = ExpandedRecords()
+    records.add(range: NSRange(location: 4, length: 7), original: "{ b }", expanded: "{\n  b\n}")
+    edit(&text, &records, NSRange(location: 9, length: 0), "x")
+    #expect(fileText(text, records) == "{a}\n{bx}\n{c}\n")
+    edit(&text, &records, NSRange(location: 9, length: 1), "")
+    #expect(text == editor)
+    #expect(fileText(text, records) == "{a}\n{ b }\n{c}\n")
+    #expect(!records.isChanged(records.records[0], in: text as NSString))
+}
+
 @Test func aChangedRecordIsCollapsed() throws {
     var (text, records) = (editor, expanded())
     edit(&text, &records, NSRange(location: 9, length: 0), "x")

@@ -18,8 +18,12 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
     /// line as saved (`RecordListView.replaceLines(_:edits:)`).
     public internal(set) var original: String
     public let editor: EditorView
-    /// Whether the text was changed since the record was expanded, or since the last save that wrote it.
+    /// Whether the text was changed since the record was expanded, or since the last save that wrote it. Text typed
+    /// back to what it was then isn't a change, unless the record was changed already (`markOpened(isChanged:)`).
     public internal(set) var isChanged: Bool
+    /// The text when the record was expanded, or as of the last save, and whether it was a change then.
+    private var openedText: String
+    private var wasChanged: Bool
     /// The record's first problem, named with its line ("Line 4: …"), or nil when it has none.
     public internal(set) var problem: Diagnostic?
     private let ownUndo = BlockableUndoManager()
@@ -49,6 +53,8 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
         self.line = line
         self.original = original
         self.isChanged = isChanged
+        openedText = text
+        wasChanged = isChanged
         editor = EditorView(text: text, grammar: grammar, textView: RecordTextView(usingTextLayoutManager: true))
         super.init(frame: NSRect(x: 0, y: 0, width: 400, height: 100))
         let textView = editor.textView
@@ -162,8 +168,21 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
     public func undoManager(for view: NSTextView) -> UndoManager? { ownUndo }
 
     public func textDidChange(_ notification: Notification) {
-        isChanged = true
+        isChanged = wasChanged || !Self.isSame(editor.textView.string, openedText)
         onTextChange?()
+    }
+
+    /// The text now is what the record counts changes from, and `isChanged` says whether it is a change itself, as
+    /// after a save.
+    func markOpened(isChanged: Bool) {
+        openedText = text
+        wasChanged = isChanged
+        self.isChanged = isChanged
+    }
+
+    /// Compares lengths first, which is cheap, as typing usually changes it.
+    private static func isSame(_ a: String, _ b: String) -> Bool {
+        (a as NSString).length == (b as NSString).length && a == b
     }
 
     // The editor's controller is the text view's delegate elsewhere: ask it as it would be asked.

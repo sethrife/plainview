@@ -285,7 +285,7 @@ extension RecordListView {
             let now = edits.text(ofLine: record.line, in: lines)
             record.original = now
             // An unchanged record is valid: it was expanded from its line. Only a changed one is parsed again.
-            record.isChanged = saved != now || (record.isChanged && !collapses(record.text))
+            record.markOpened(isChanged: saved != now || (record.isChanged && !collapses(record.text)))
         }
     }
 

@@ -1368,6 +1368,39 @@ import Synchronization
         #expect(list.expandedRecord(ofLine: 1)?.editor.textView.isEditable == true)
     }
 
+    @Test func aRecordTypedBackToItsTextKeepsItsOriginalLine() async throws {
+        let line = "{ \"a\" :  1 , \"b\": [ 2 ] }"
+        let list = try await scannedList(line + "\n{\"a\":2}\n")
+        var changed: [(Int, String)] = []
+        list.onLineChange = { changed.append(($0, $1)) }
+        #expect(list.expand(line: 0))
+        let record = try #require(list.expandedRecord(ofLine: 0))
+        let textView = record.editor.textView
+        textView.setSelectedRange(NSRange(location: 1, length: 0))
+        textView.insertText("x", replacementRange: textView.selectedRange())
+        #expect(record.isChanged)
+        textView.setSelectedRange(NSRange(location: 1, length: 1))
+        textView.insertText("", replacementRange: textView.selectedRange())
+        #expect(!record.isChanged)
+        #expect(list.expandedSavedLines().isEmpty)
+        #expect(list.collapse(line: 0))
+        #expect(changed.isEmpty)
+        #expect(list.rowTextForTesting(0) == line)
+    }
+
+    @Test func aRestoredChangedRecordStaysChangedWhenTypedBack() async throws {
+        let list = try await scannedList("{\"a\":1}\n")
+        #expect(list.restore(line: 0, original: "{\"a\":1}", text: "{\n  \"a\": 5\n}", isChanged: true))
+        let record = try #require(list.expandedRecord(ofLine: 0))
+        let textView = record.editor.textView
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+        textView.insertText(" ", replacementRange: textView.selectedRange())
+        textView.setSelectedRange(NSRange(location: 0, length: 1))
+        textView.insertText("", replacementRange: textView.selectedRange())
+        #expect(record.isChanged)
+        #expect(list.expandedSavedLines() == [0: "{\"a\":5}"])
+    }
+
     @Test func aMoveKeepsTheFocusAndTypingInARecord() async throws {
         let list = try await scannedList("{\"a\":0}\n{\"a\":1}\n{\"a\":2}\n")
         let window = try #require(list.tableView.window)

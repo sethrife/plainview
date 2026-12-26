@@ -191,7 +191,8 @@ public final class RecordEditor {
             return
         }
         replace(range, with: expanded, actionName: "Expand Record") {
-            let added = $0.add(range: NSRange(location: range.location, length: expanded.utf16.count), original: original)
+            let added = $0.add(range: NSRange(location: range.location, length: expanded.utf16.count), original: original,
+                               expanded: expanded)
             // An expansion that isn't tracked would be saved as several lines.
             assert(added, "The expanded record could not be added.")
         }
@@ -259,7 +260,7 @@ public final class RecordEditor {
 
     /// The record as one line, or its problem with a range in the editor text.
     private func collapsed(_ record: ExpandedRecords.Record) -> Result<String, Diagnostic> {
-        guard record.isChanged else { return .success(record.original) }
+        guard records.isChanged(record, in: textView.string as NSString) else { return .success(record.original) }
         let text = (textView.string as NSString).substring(with: record.range)
         guard let expander else { return .success(ExpandedRecords.joined(text)) }
         do {

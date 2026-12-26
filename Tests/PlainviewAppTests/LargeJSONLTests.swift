@@ -817,6 +817,27 @@ extension AppTests {
             #expect(!document.hasUnautosavedChanges)
         }
 
+        @Test func aRecordTypedBackIsNoChangeToSave() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            let list = try await list(window)
+            let data = try Data(contentsOf: try #require(document.fileURL))
+            window.expandRecord(line: 3)
+            endEvent()
+            let record = try #require(list.expandedRecord(ofLine: 3))
+            let opened = record.text
+            record.text = opened + " "
+            #expect(document.hasUnautosavedChanges)
+            record.text = opened
+            // Checked once typing pauses.
+            #expect(await waitUntil { !document.hasUnautosavedChanges })
+            window.collapseRecord(line: 3)
+            endEvent()
+            #expect(document.lineEdits.isEmpty)
+            #expect(list.rowTextForTesting(3) == Self.spaced(3))
+            #expect(!document.hasUnautosavedChanges)
+            #expect(try Data(contentsOf: try #require(document.fileURL)) == data)
+        }
+
         @Test func collapsingAChangedRecordChangesTheLineAndUndoes() async throws {
             let (document, window) = try open(Self.contents(clean: true))
             let list = try await list(window)
