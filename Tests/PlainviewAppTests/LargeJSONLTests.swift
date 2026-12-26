@@ -838,6 +838,27 @@ extension AppTests {
             #expect(try Data(contentsOf: try #require(document.fileURL)) == data)
         }
 
+        @Test func aRecordTypedBackAfterASaveGetsItsOriginalLineBack() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            let list = try await list(window)
+            let data = try Data(contentsOf: try #require(document.fileURL))
+            window.expandRecord(line: 3)
+            endEvent()
+            let record = try #require(list.expandedRecord(ofLine: 3))
+            let opened = record.text
+            record.text = opened.replacingOccurrences(of: "\"row 3\",", with: "\"row 3\"x,")   // invalid
+            await saved(document)
+            #expect(try savedLine(document, 3) != Self.spaced(3))
+            record.text = opened
+            #expect(record.isChanged)   // the file has the other line now
+            await saved(document)
+            #expect(try Data(contentsOf: try #require(document.fileURL)) == data)
+            window.collapseRecord(line: 3)
+            endEvent()
+            #expect(list.rowTextForTesting(3) == Self.spaced(3))
+            #expect(document.lineEdits.isEmpty)
+        }
+
         @Test func collapsingAChangedRecordChangesTheLineAndUndoes() async throws {
             let (document, window) = try open(Self.contents(clean: true))
             let list = try await list(window)
