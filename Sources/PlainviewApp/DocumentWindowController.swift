@@ -57,6 +57,12 @@ public final class DocumentWindowController: NSWindowController {
     private var lineWorkRun: UUID?
     /// After an undo, working out in the background whether to say it took out changes (`LineChangeNotice`).
     private var undoNoticeCheck: Task<Void, Never>?
+    /// The undo and redo steps that keep a file mapped, oldest first (`keepFileStep(_:)`). Weak, so a step the undo
+    /// manager drops goes from here too.
+    private var fileSteps: [WeakTakenLines] = []
+    #if DEBUG
+    private(set) var releasedFileStepsForTesting = 0
+    #endif
 
     /// The file text, when records are expanded.
     private var expandedFileText: FileText? {
@@ -1012,7 +1018,7 @@ public final class DocumentWindowController: NSWindowController {
         let before = source.lineEdits
         guard var after = make(before) else { return false }
         // What went, for undo: only the lines removed, not the whole document.
-        let taken = before.taken(move.removed, in: lines)
+        let held = TakenLines(before.taken(move.removed, in: lines))
         let saved = list.expandedSavedLines()
         let removed = list.expandedLines.filter { move.line(for: $0) == nil }.compactMap { line in
             list.expandedRecord(ofLine: line).map {
@@ -1029,10 +1035,19 @@ public final class DocumentWindowController: NSWindowController {
         apply(after, move: move, in: list)
         restore(restored, in: list, notice: restored.count < restoring.count)
         let undo = source.undoManager
+        if held.keepsFile { keepFileStep(held) }
         undo?.registerUndo(withTarget: self) { window in
             // A check after the step before is answered by this one.
             window.undoNoticeCheck?.cancel()
             window.undoNoticeCheck = nil
+            // This step is done with now: its undo or redo, registered below, keeps what it needs itself.
+            window.fileSteps.removeAll { $0.value === held }
+            guard let taken = held.taken else {
+                let verb = window.source.undoManager?.isRedoing == true ? "redo" : "undo"
+                window.undoUnavailable("Can't \(verb) \(actionName): Plainview keeps only the last \(Self.maxFileSteps) "
+                                       + "large changes, to save disk space.")
+                return
+            }
             let notice = undoNotice?(window)
             let selected = (window.surface as? RecordListView)?.selectedLine
             let changed = window.changeLines(move.inverse, actionName: actionName, restoring: removed,
@@ -1059,10 +1074,39 @@ public final class DocumentWindowController: NSWindowController {
 
     /// An undo or redo found the lines other than its step left them: every undo step goes, and a notice says why. The
     /// steps are cleared once the undo or redo running now has finished, as the undo manager is in the middle of it.
-    private func undoUnavailable() {
-        show(notice: "Undo isn't available because the file changed.")
+    private func undoUnavailable(_ notice: String = "Undo isn't available because the file changed.") {
+        show(notice: notice)
         Task { [weak self] in self?.source.undoManager?.removeAllActions() }
     }
+
+    /// The most undo and redo steps, together, that keep a file mapped (`LineEdits.Taken.keepsFile`): with a save between
+    /// each, each keeps a whole copy of a large file on disk.
+    static let maxFileSteps = 3
+
+    /// Keeps `step` with the steps that keep a file mapped, and lets the oldest go of their lines while there are more
+    /// than `maxFileSteps`. Undoing or redoing one that let go clears undo, with a notice.
+    private func keepFileStep(_ step: TakenLines) {
+        fileSteps.removeAll { $0.value == nil }
+        fileSteps.append(WeakTakenLines(value: step))
+        while fileSteps.count > Self.maxFileSteps {
+            fileSteps.removeFirst().value?.release()
+            #if DEBUG
+            releasedFileStepsForTesting += 1
+            #endif
+        }
+    }
+
+    #if DEBUG
+    /// The steps that keep a file mapped now.
+    var heldFileStepsForTesting: Int { fileSteps.count { $0.value != nil } }
+
+    /// Lets every step that keeps a file mapped go of it, as the limit does to old ones.
+    func releaseFileStepsForTesting() {
+        for step in fileSteps { step.value?.release() }
+        releasedFileStepsForTesting += fileSteps.count
+        fileSteps = []
+    }
+    #endif
 
     /// Asked before undoing or redoing a change to the list's lines: a notice to show afterwards, or nil.
     private typealias LineChangeNotice = @MainActor (DocumentWindowController) -> Notice?
@@ -1658,4 +1702,22 @@ private final class CancelFlag: Sendable {
     private let flag = Mutex(false)
     var isSet: Bool { flag.withLock { $0 } }
     func set() { flag.withLock { $0 = true } }
+}
+
+/// The lines an undo step keeps to put back, held apart so that an old step can let go of them, and of the file they
+/// keep mapped, before the undo manager drops the step.
+private final class TakenLines {
+    private(set) var taken: [LineEdits.Taken]?
+    let keepsFile: Bool
+
+    init(_ taken: [LineEdits.Taken]) {
+        self.taken = taken
+        keepsFile = taken.contains { $0.keepsFile }
+    }
+
+    func release() { taken = nil }
+}
+
+private struct WeakTakenLines {
+    weak var value: TakenLines?
 }
