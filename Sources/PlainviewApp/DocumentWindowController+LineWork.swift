@@ -249,10 +249,12 @@ extension DocumentWindowController {
 
     /// Runs `work` in the background, then applies the result as one undo step. True when the text holds the result
     /// afterwards, whether it was replaced or already was the result; false when nothing was applied.
-    /// An invalid document stays as it is, and the problem is shown instead.
+    /// An invalid document stays as it is, and the problem is shown instead. A result is dropped when the text changed
+    /// meanwhile, or when `isCurrent` says what it was worked out for no longer holds.
     @discardableResult
     func transform(
         actionName: String, selectionOnly: Bool = false, keepsCharacters: Bool = false,
+        isCurrent: () -> Bool = { true },
         _ work: @escaping @Sendable (String, FormatOptions) throws -> BundleCommand.Result
     ) async -> Bool {
         // The record list's text can't be changed yet; its menus and buttons are off.
@@ -272,7 +274,7 @@ extension DocumentWindowController {
         let options = FormatOptions(tabWidth: settings.tabWidth)
         let count = editCount
         let result = await Task.detached(priority: .userInitiated) { Result { try work(text, options) } }.value
-        guard count == editCount else { return false } // The text changed meanwhile.
+        guard count == editCount, isCurrent() else { return false } // The text changed meanwhile.
 
         switch result {
         case .success(.replace(let new)):

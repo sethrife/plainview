@@ -36,8 +36,8 @@ public final class RecordEditor {
     /// for the records.
     private var registersRecordsAfterEdit = false
 
-    /// Nil means nothing more can expand. Records already expanded, such as ones an undo brings back after
-    /// the file type changed, keep working: they show their control, collapse, and save with their lines joined.
+    /// Nil means nothing more can expand. Records already expanded keep working: they show their control, collapse,
+    /// and save with their lines joined. Undo brings records back only with what they were made with (see `onRestore`).
     /// Setting it doesn't collapse anything: the caller collapses every record first, as the window does.
     public var expander: (any RecordExpander)? {
         didSet {
@@ -54,6 +54,13 @@ public final class RecordEditor {
             controller.onChange?()
         }
     }
+
+    /// What the records are expanded with, such as the file type and its settings, set by the caller whenever that
+    /// changes. Every undo step that brings records back keeps the value it had, and passes it to `onRestore`.
+    public var tag: AnyHashable?
+    /// Called when undo or redo is about to bring back expanded records, with the `tag` they were expanded with,
+    /// so the caller can put that back first if it changed since, such as the file type.
+    public var onRestore: ((AnyHashable?) -> Void)?
 
     /// Options for expanding, read each time.
     public var options: () -> FormatOptions = { FormatOptions() }
@@ -563,14 +570,19 @@ public final class RecordEditor {
         controller.onChange?()
     }
 
-    /// Registers an action that restores `snapshot` and registers itself again, for redo.
+    /// Registers an action that restores `snapshot`, expanded with `tag`, and registers itself again, for redo.
     private func registerUndo(restoring snapshot: ExpandedRecords) {
+        registerUndo(restoring: snapshot, tag: tag)
+    }
+
+    private func registerUndo(restoring snapshot: ExpandedRecords, tag: AnyHashable?) {
         textView.undoManager?.registerUndo(withTarget: self) { editor in
             MainActor.assumeIsolated {
+                if !snapshot.isEmpty { editor.onRestore?(tag) }
                 editor.records = snapshot
                 editor.controller.expandedRangesDidChange()
                 editor.invalidate()
-                editor.registerUndo(restoring: snapshot)
+                editor.registerUndo(restoring: snapshot, tag: tag)
                 editor.controller.onChange?()
             }
         }

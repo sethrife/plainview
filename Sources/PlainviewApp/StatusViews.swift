@@ -32,6 +32,14 @@ final class WindowStatus {
     /// The separators offered in menus, before Other.
     static let separatorChoices: [Character] = [",", ";", "\t", "|"]
 
+    /// Whether `choice` is the separator in use, for its checkmark in menus. Nil stands for Other, chosen when the
+    /// separator isn't one of `separatorChoices`.
+    func isChosen(_ choice: Character?) -> Bool {
+        guard let separator else { return false }
+        guard let choice else { return !Self.separatorChoices.contains(separator) }
+        return choice == separator
+    }
+
     /// A separator's name, such as Comma, or the character in quotes.
     static func name(of separator: Character) -> String {
         switch separator {
@@ -139,11 +147,13 @@ struct StatusBar: View {
             }
             if let separator = status.separator {
                 Menu(WindowStatus.name(of: separator)) {
+                    // Toggles, for the checkmark on the separator in use. Choosing it again changes nothing.
                     ForEach(WindowStatus.separatorChoices, id: \.self) { choice in
-                        Button(WindowStatus.name(of: choice)) { chooseSeparator(choice) }
+                        Toggle(WindowStatus.name(of: choice), isOn: Binding(
+                            get: { status.isChosen(choice) }, set: { _ in chooseSeparator(choice) }))
                     }
                     Divider()
-                    Button("Other…") { chooseSeparator(nil) }
+                    Toggle("Other…", isOn: Binding(get: { status.isChosen(nil) }, set: { _ in chooseSeparator(nil) }))
                 }
                 .menuStyle(.borderlessButton)
                 .controlSize(.small)

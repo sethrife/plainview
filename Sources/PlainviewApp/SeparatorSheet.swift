@@ -9,13 +9,15 @@ final class SeparatorSheet: NSObject {
     let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
     private let offersChoices: Bool
 
-    init(title: String, button: String, offersChoices: Bool = false) {
+    /// With `offersChoices`, the menu starts on the first choice that isn't `current`, the separator in use.
+    init(title: String, button: String, offersChoices: Bool = false, current: Character? = nil) {
         self.offersChoices = offersChoices
         super.init()
         alert.messageText = title
         field.placeholderString = "One character"
         if offersChoices {
             popUp.addItems(withTitles: WindowStatus.separatorChoices.map(WindowStatus.name(of:)) + ["Other"])
+            popUp.selectItem(at: WindowStatus.separatorChoices.firstIndex { $0 != current } ?? 0)
             popUp.target = self
             popUp.action = #selector(choiceChanged(_:))
             field.isEnabled = false

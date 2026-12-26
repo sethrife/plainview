@@ -361,6 +361,448 @@ extension AppTests {
             #expect(SeparatorSheet.separator(from: "\n") == nil)
         }
 
+        /// Ends the event, closing its undo group, as in the app.
+        func endEvent() { RunLoop.current.run(until: Date()) }
+
+        @Test func aSeparatorChangeWithExpandedRowsUndoesAndRedoesAsOneStep() throws {
+            let (_, window) = try open("a,b\n1,2\n3,4\n", name: "rv1.csv")
+            endEvent()
+            window.recordEditor?.toggle(line: 1)
+            endEvent()
+            #expect(window.surface.textView.string == "a,b\na: 1\nb: 2\n3,4\n")
+            window.setSeparator(";")
+            endEvent()
+            #expect(window.surface.textView.string == "a,b\n1,2\n3,4\n")
+            #expect(window.status.separator == ";")
+            let undo = try #require(window.surface.textView.undoManager)
+            undo.undo()
+            endEvent()
+            #expect(window.surface.textView.string == "a,b\na: 1\nb: 2\n3,4\n")
+            #expect(window.status.separator == ",")
+            #expect(window.recordEditor?.records.records.count == 1)
+            undo.redo()
+            endEvent()
+            #expect(window.surface.textView.string == "a,b\n1,2\n3,4\n")
+            #expect(window.status.separator == ";")
+            undo.undo()
+            endEvent()
+            // Collapsing the re-expanded row still gives the original row back.
+            window.recordEditor?.toggle(line: 1)
+            #expect(window.surface.textView.string == "a,b\n1,2\n3,4\n")
+        }
+
+        @Test func convertingWithExpandedRowsIsOneStep() async throws {
+            let (document, window) = try open("a,b\n1,2\n3,4\n", name: "rv2.csv")
+            endEvent()
+            window.recordEditor?.toggle(line: 1)
+            endEvent()
+            await window.convertSeparator(to: ";")
+            endEvent()
+            #expect(window.surface.textView.string == "a;b\n1;2\n3;4\n")
+            #expect(window.status.separator == ";")
+            #expect(Document.readSeparatorSettings(from: try #require(document.fileURL))?.separator == ";")
+            let undo = try #require(window.surface.textView.undoManager)
+            undo.undo()
+            endEvent()
+            #expect(window.surface.textView.string == "a,b\na: 1\nb: 2\n3,4\n")
+            #expect(window.status.separator == ",")
+            #expect(Document.readSeparatorSettings(from: try #require(document.fileURL)) == nil)
+            undo.redo()
+            endEvent()
+            #expect(window.surface.textView.string == "a;b\n1;2\n3;4\n")
+            #expect(window.status.separator == ";")
+        }
+
+        @Test func convertingThenTypingUndoesInTwoSteps() async throws {
+            let (_, window) = try open("a,b\n1,2\n", name: "rv3.csv")
+            endEvent()
+            await window.convertSeparator(to: "|")
+            endEvent()
+            window.surface.textView.setSelectedRange(NSRange(location: 0, length: 0))
+            window.surface.textView.insertText("x", replacementRange: NSRange(location: 0, length: 0))
+            endEvent()
+            let undo = try #require(window.surface.textView.undoManager)
+            undo.undo()
+            endEvent()
+            #expect(window.surface.textView.string == "a|b\n1|2\n")
+            #expect(window.status.separator == "|")
+            undo.undo()
+            endEvent()
+            #expect(window.surface.textView.string == "a,b\n1,2\n")
+            #expect(window.status.separator == ",")
+        }
+
+        @Test func anInvalidRowRefusesTheSeparatorChangeWithoutChangingAnything() throws {
+            let (_, window) = try open("a,b\n1,2\n3,4\n", name: "rv4.csv")
+            endEvent()
+            window.recordEditor?.toggle(line: 1)
+            endEvent()
+            // "a,b\na: 1\nb: 2\n3,4\n": expand row 3,4 too (now at line 3).
+            window.recordEditor?.toggle(line: 3)
+            endEvent()
+            let before = window.surface.textView.string
+            #expect(before == "a,b\na: 1\nb: 2\na: 3\nb: 4\n")
+            // Break the first expanded row: "a: 1" -> "x: 1".
+            let textView = window.surface.textView
+            textView.insertText("x", replacementRange: NSRange(location: 4, length: 1))
+            endEvent()
+            let broken = textView.string
+            window.setSeparator(";")
+            endEvent()
+            #expect(window.status.separator == ",")
+            #expect(textView.string == broken, "valid rows were collapsed although the change was refused")
+            #expect(window.recordEditor?.records.records.count == 2)
+            #expect(window.status.diagnostics?.first?.message.hasPrefix("Line 2: ") == true)
+            #expect(textView.selectedRange().location < (textView.string as NSString).range(of: "a: 3").location)
+            #expect(window.surface.textView.undoManager?.undoActionName != "Change Separator")
+        }
+
+        @Test func anUnusableOrPartialAttributeFallsBack() throws {
+            let url = folder.appending(path: "rv5.csv")
+            try Data("a;b\n1;2\n".utf8).write(to: url)
+            let junk = Data(#"{"separator":"\"","firstRowIsHeader":true}"#.utf8)
+            _ = junk.withUnsafeBytes { setxattr(url.path, Document.separatorAttribute, $0.baseAddress, junk.count, 0, 0) }
+            let document = try Document(contentsOf: url, ofType: "public.data")
+            documents.append(document)
+            // An unusable chosen separator: is the guess (;) used, or the default (,)?
+            #expect(document.bundle?.separatorChoice?.separator == ";", "unusable chosen separator overrides the guess")
+            let partial = Data(#"{"separator":"|"}"#.utf8)
+            _ = partial.withUnsafeBytes { setxattr(url.path, Document.separatorAttribute, $0.baseAddress, partial.count, 0, 0) }
+            let second = try Document(contentsOf: url, ofType: "public.data")
+            documents.append(second)
+            #expect(second.bundle?.separatorChoice?.separator == "|", "attribute without firstRowIsHeader is ignored")
+        }
+
+        @Test func theSettingsSurviveSaveAsAndRevert() async throws {
+            let (document, window) = try open("a,b\n1,2\n", name: "rv6.csv")
+            window.setSeparator(";")
+            window.toggleFirstRowIsHeader(nil)
+            let target = folder.appending(path: "rv6-copy.csv")
+            await withCheckedContinuation { done in
+                document.save(to: target, ofType: "public.data", for: .saveAsOperation) { _ in done.resume() }
+            }
+            #expect(document.fileURL == target)
+            #expect(Document.readSeparatorSettings(from: target) == Document.SeparatorSettings(separator: ";", firstRowIsHeader: false))
+            try document.revert(toContentsOf: target, ofType: "public.data")
+            #expect(window.status.separator == ";")
+            #expect(document.bundle?.separatorChoice?.firstRowIsHeader == false)
+        }
+
+        @Test func theGuessUsesTheFileAsReadNotTheTypedText() throws {
+            let (document, window) = try open("", name: "rv7.txt")
+            window.surface.textView.insertText("a;b\n1;2\n", replacementRange: NSRange(location: 0, length: 0))
+            document.chooseType("csv")
+            // Documented design: the file as read was empty, so comma.
+            #expect(window.status.separator == ",")
+        }
+
+        @Test func csvToJSONToCSVWithExpandedRows() throws {
+            let (document, window) = try open("a,b\n1,2\n", name: "rv8.csv")
+            endEvent()
+            window.recordEditor?.toggle(line: 1)
+            endEvent()
+            document.chooseType("json")
+            endEvent()
+            #expect(window.surface.textView.string == "a,b\n1,2\n")
+            #expect(window.status.separator == nil)
+            document.chooseType("csv")
+            endEvent()
+            #expect(window.status.separator == ",")
+            window.recordEditor?.toggle(line: 1)
+            #expect(window.surface.textView.string == "a,b\na: 1\nb: 2\n")
+        }
+
+        @Test func choosingTheDefaultAgainIsRemembered() throws {
+            // A comma chosen over a guessed semicolon must outlast reopening, so it is kept rather than dropped as the default.
+            let (document, window) = try open("a;b\n1;2\n", name: "rv9.csv")
+            #expect(window.status.separator == ";")
+            window.setSeparator(",")
+            let url = try #require(document.fileURL)
+            #expect(Document.readSeparatorSettings(from: url)?.separator == ",")
+            let reopened = try Document(contentsOf: url, ofType: "public.data")
+            #expect(reopened.bundle?.separatorChoice?.separator == ",")
+        }
+
+        @Test func undoingATypeChangeThenEditingSavesTheRow() throws {
+            let (document, window) = try open("a,b\n1,2\n", name: "rv11.csv")
+            endEvent()
+            window.recordEditor?.toggle(line: 1)
+            endEvent()
+            document.chooseType("tsv")
+            endEvent()
+            window.surface.textView.undoManager?.undo()
+            endEvent()
+            let textView = window.surface.textView
+            #expect(textView.string == "a,b\na: 1\nb: 2\n")
+            #expect(window.status.typeID == "csv")
+            #expect(window.status.separator == ",")
+            // Change value 2 -> 9 on the "b: 2" line.
+            let r = (textView.string as NSString).range(of: "b: 2")
+            textView.insertText("9", replacementRange: NSRange(location: r.location + 3, length: 1))
+            endEvent()
+            #expect(document.textSource?() == "a,b\n1,9\n")
+        }
+
+        @Test func undoingAChangeToJSONLThenEditingSavesTheRow() throws {
+            let (document, window) = try open("a,b\n1,2\n", name: "rv12.csv")
+            endEvent()
+            window.recordEditor?.toggle(line: 1)
+            endEvent()
+            document.chooseType("jsonl")
+            endEvent()
+            window.surface.textView.undoManager?.undo()
+            endEvent()
+            let textView = window.surface.textView
+            #expect(textView.string == "a,b\na: 1\nb: 2\n")
+            #expect(window.status.typeID == "csv")
+            let r = (textView.string as NSString).range(of: "b: 2")
+            textView.insertText("9", replacementRange: NSRange(location: r.location + 3, length: 1))
+            endEvent()
+            #expect(document.textSource?() == "a,b\n1,9\n")
+        }
+
+        @Test func undoingJSONLToPlainTextPutsJSONLBack() throws {
+            let (document, window) = try open("{\"a\":1,\"b\":2}\n", name: "rv13.jsonl")
+            endEvent()
+            window.recordEditor?.toggle(line: 0)
+            endEvent()
+            document.chooseType(Document.plainTextID)
+            endEvent()
+            #expect(window.surface.textView.string == "{\"a\":1,\"b\":2}\n")
+            let undo = try #require(window.surface.textView.undoManager)
+            undo.undo()
+            endEvent()
+            let textView = window.surface.textView
+            #expect(textView.string == "{\n    \"a\": 1,\n    \"b\": 2\n}\n")
+            #expect(window.status.typeID == "jsonl")
+            #expect(document.chosenTypeID == nil)
+            undo.redo()
+            endEvent()
+            #expect(textView.string == "{\"a\":1,\"b\":2}\n")
+            #expect(window.status.typeID == Document.plainTextID)
+            undo.undo()
+            endEvent()
+            textView.insertText("9", replacementRange: (textView.string as NSString).range(of: "2"))
+            endEvent()
+            #expect(document.textSource?() == "{\"a\":1,\"b\":9}\n")
+        }
+
+        @Test func theGuessSurvivesJSONLThenCSV() throws {
+            let (document, window) = try open("a;b\n1;2\n", name: "rv14.csv")
+            document.chooseType("jsonl")
+            #expect(window.status.separator == nil)
+            document.chooseType("tsv")
+            #expect(window.status.separator == "\t")
+            document.chooseType("csv")
+            #expect(window.status.separator == ";")
+        }
+
+        @Test func theHeaderToggleKeepsTheGuess() throws {
+            let (document, window) = try open("a;b\n1;2\n", name: "rv15.csv")
+            window.toggleFirstRowIsHeader(nil)
+            #expect(window.status.separator == ";")
+            #expect(Document.readSeparatorSettings(from: try #require(document.fileURL)) == Document.SeparatorSettings(separator: nil, firstRowIsHeader: false))
+            window.toggleFirstRowIsHeader(nil)
+            #expect(Document.readSeparatorSettings(from: try #require(document.fileURL)) == nil)
+        }
+
+        @Test func undoAcrossATypeChangeNeverReexpandsUnderTheOtherType() throws {
+            let (document, window) = try open("a,b\n1,2\n", name: "rv10.csv")
+            endEvent()
+            window.recordEditor?.toggle(line: 1)
+            endEvent()
+            document.chooseType("tsv")
+            endEvent()
+            window.surface.textView.undoManager?.undo()
+            endEvent()
+            #expect(window.status.typeID == "csv")
+            #expect(window.recordEditor?.records.records.count == 1)
+        }
+
+        @Test func undoAndRedoOfATypeChangeWithExpandedRowsMoveTheTypeWithTheRows() throws {
+            let (document, window) = try open("a,b\n1,2\n3,4\n", name: "cycle.csv")
+            let textView = window.surface.textView
+            let undo = try #require(textView.undoManager)
+            endEvent()
+            window.recordEditor?.toggle(line: 1)
+            endEvent()
+            let expanded = "a,b\na: 1\nb: 2\n3,4\n"
+            document.chooseType("tsv")
+            endEvent()
+            #expect(textView.string == "a,b\n1,2\n3,4\n")
+            #expect(undo.undoActionName == "Change File Type")
+            for _ in 0..<2 {
+                undo.undo()
+                endEvent()
+                #expect(textView.string == expanded)
+                #expect(window.status.typeID == "csv")
+                #expect(document.chosenTypeID == nil)
+                #expect(window.recordEditor?.records.records.count == 1)
+                undo.redo()
+                endEvent()
+                #expect(textView.string == "a,b\n1,2\n3,4\n")
+                #expect(window.status.typeID == "tsv")
+                #expect(window.recordEditor?.records.isEmpty == true)
+            }
+            undo.undo()
+            endEvent()
+            // The row brought back collapses with the rules it was expanded with.
+            window.recordEditor?.toggle(line: 1)
+            #expect(textView.string == "a,b\n1,2\n3,4\n")
+            // Undoing the collapse, then the expansion, leaves nothing to undo, in CSV.
+            undo.undo()
+            endEvent()
+            undo.undo()
+            endEvent()
+            #expect(window.status.typeID == "csv")
+            #expect(!undo.canUndo)
+        }
+
+        @Test func csvToTSVToCSVWithExpandedRowsUndoesToCSV() throws {
+            let (document, window) = try open("a,b\n1,2\n", name: "round.csv")
+            let textView = window.surface.textView
+            let undo = try #require(textView.undoManager)
+            endEvent()
+            window.recordEditor?.toggle(line: 1)
+            endEvent()
+            document.chooseType("tsv")
+            endEvent()
+            // No row is expanded now, so this change of type isn't an undo step, as before.
+            document.chooseType("csv")
+            endEvent()
+            #expect(undo.undoActionName == "Change File Type")
+            undo.undo()
+            endEvent()
+            #expect(textView.string == "a,b\na: 1\nb: 2\n")
+            #expect(window.status.typeID == "csv")
+            undo.redo()
+            endEvent()
+            #expect(textView.string == "a,b\n1,2\n")
+            #expect(window.status.typeID == "tsv")
+        }
+
+        @Test func aTypeChangeWithoutExpandedRowsIsNoUndoStep() throws {
+            let (document, window) = try open("a,b\n1,2\n", name: "plain.csv")
+            let undo = try #require(window.surface.textView.undoManager)
+            endEvent()
+            document.chooseType("tsv")
+            endEvent()
+            #expect(!undo.canUndo)
+            #expect(window.status.typeID == "tsv")
+        }
+
+        @Test func undoingACollapseAfterATypeChangePutsTheRowsTypeBack() throws {
+            let (document, window) = try open("a,b\n1,2\n", name: "earlier.csv")
+            let textView = window.surface.textView
+            endEvent()
+            window.recordEditor?.toggle(line: 1)
+            endEvent()
+            window.recordEditor?.toggle(line: 1)
+            endEvent()
+            document.chooseType("jsonl")
+            endEvent()
+            textView.undoManager?.undo()
+            endEvent()
+            #expect(textView.string == "a,b\na: 1\nb: 2\n")
+            #expect(window.status.typeID == "csv")
+            let r = (textView.string as NSString).range(of: "b: 2")
+            textView.insertText("9", replacementRange: NSRange(location: r.location + 3, length: 1))
+            endEvent()
+            #expect(document.textSource?() == "a,b\n1,9\n")
+        }
+
+        @Test func recordsBroughtBackWithTheirTypeAreCheckedWithIt() async throws {
+            let (document, window) = try open("{\"a\":1}\n", name: "checked.jsonl")
+            let textView = window.surface.textView
+            endEvent()
+            window.recordEditor?.toggle(line: 0)
+            endEvent()
+            window.recordEditor?.toggle(line: 0)
+            endEvent()
+            document.chooseType("csv")
+            endEvent()
+            textView.undoManager?.undo()
+            endEvent()
+            #expect(textView.string == "{\n    \"a\": 1\n}\n")
+            #expect(window.status.typeID == "jsonl")
+            #expect(await waitUntil { window.status.diagnostics?.isEmpty == true })
+        }
+
+        @Test func undoingASeparatorChangeThenATypeChangeKeepsRowsWithTheirSettings() throws {
+            let (document, window) = try open("a,b\n1,2\n", name: "both.csv")
+            let textView = window.surface.textView
+            let undo = try #require(textView.undoManager)
+            endEvent()
+            window.recordEditor?.toggle(line: 1)
+            endEvent()
+            window.setSeparator(";")
+            endEvent()
+            document.chooseType("jsonl")
+            endEvent()
+            undo.undo()
+            endEvent()
+            #expect(textView.string == "a,b\na: 1\nb: 2\n")
+            #expect(window.status.typeID == "csv")
+            #expect(window.status.separator == ",")
+        }
+
+        @Test func turningOffTheTypeInSettingsCollapsesRowsForGood() async throws {
+            let (_, window) = try open("a,b\n1,2\n", name: "off.csv")
+            let textView = window.surface.textView
+            endEvent()
+            window.recordEditor?.toggle(line: 1)
+            endEvent()
+            AppSettings.shared.disabledBundles = ["csv"]
+            defer { AppSettings.shared.disabledBundles = [] }
+            #expect(await waitUntil { window.status.typeID == Document.plainTextID })
+            endEvent()
+            #expect(textView.string == "a,b\n1,2\n")
+            #expect(textView.undoManager?.canUndo == false)
+        }
+
+        @Test func revertingAFileWithoutSettingsKeepsTheSettingsInUse() throws {
+            let (document, window) = try open("a,b\n1,2\n", name: "kept.csv")
+            window.setSeparator(";")
+            let url = try #require(document.fileURL)
+            // Another program replaces the file, dropping its extended attributes.
+            try Data("a,b\n3,4\n".utf8).write(to: url, options: .atomic)
+            #expect(Document.readSeparatorSettings(from: url) == nil)
+            try document.revert(toContentsOf: url, ofType: "public.data")
+            #expect(window.surface.textView.string == "a,b\n3,4\n")
+            #expect(window.status.separator == ";")
+            // A file with settings brings its own.
+            Document.writeSeparatorSettings(Document.SeparatorSettings(separator: "|"), to: url)
+            try document.revert(toContentsOf: url, ofType: "public.data")
+            #expect(window.status.separator == "|")
+        }
+
+        @Test func aConversionIsDroppedWhenTheSeparatorChangedMeanwhile() async throws {
+            let (_, window) = try open("a,b\n1,2\n", name: "stale.csv")
+            async let converting: Void = window.convertSeparator(to: ";")
+            await Task.yield()
+            window.setSeparator("|")
+            await converting
+            #expect(window.surface.textView.string == "a,b\n1,2\n")
+            #expect(window.status.separator == "|")
+        }
+
+        @Test func theSeparatorMenusMarkTheCurrentSeparator() {
+            let status = WindowStatus()
+            status.separator = ";"
+            #expect(status.isChosen(";") && !status.isChosen(",") && !status.isChosen(nil))
+            status.separator = "#"
+            #expect(status.isChosen(nil) && !status.isChosen(","))
+            status.separator = nil
+            #expect(!status.isChosen(nil) && !status.isChosen(","))
+        }
+
+        @Test func convertPreselectsAnotherSeparator() {
+            let comma = SeparatorSheet(title: "Convert", button: "Convert", offersChoices: true, current: ",")
+            #expect(comma.chosen == ";")
+            let semicolon = SeparatorSheet(title: "Convert", button: "Convert", offersChoices: true, current: ";")
+            #expect(semicolon.chosen == ",")
+        }
+
         @Test func expandedRecordsSaveAsOneLine() async throws {
             let (document, window) = try open("{\"a\":1}\n{\"b\": 2}\n", name: "a.jsonl")
             let textView = window.surface.textView
@@ -456,15 +898,15 @@ extension AppTests {
             #expect(document.undoManager?.undoActionName == "Change File Type")
             document.undoManager?.undo()
             #expect(textView.string == "{\n    \"b\": 2\n}\n[1]\n")
+            // The records come back with the type they were expanded with.
+            #expect(window.status.typeID == "jsonl")
             #expect(window.recordEditor?.records.records.count == 1)
             let controller = try #require((window.surface as? EditorView)?.controller)
             #expect(controller.recordMark?(0) == .expanded)
             textView.setSelectedRange(NSRange(location: 2, length: 0))
             #expect(window.isAvailable(#selector(DocumentWindowController.collapseRecord(_:))))
             #expect(window.isAvailable(#selector(DocumentWindowController.collapseAll(_:))))
-            // JSON allows one value, so the second line is a problem, shown where it is in the editor.
-            let location = (textView.string as NSString).range(of: "[1]").location
-            #expect(await waitUntil { window.status.diagnostics?.first?.range.location == location })
+            #expect(await waitUntil { window.status.diagnostics?.isEmpty == true })
             window.collapseRecord(nil)
             #expect(textView.string == "{\"b\": 2}\n[1]\n")
         }

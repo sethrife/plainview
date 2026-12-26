@@ -1,4 +1,5 @@
 import AppKit
+import CSVBundle
 import PlainviewEditor
 import PlainviewKit
 import Synchronization
@@ -208,9 +209,45 @@ public final class Document: NSDocument {
     // MARK: Separator
 
     /// How a file of a type with a separator, such as CSV, is read. `separator` nil means the guess or the default.
-    struct SeparatorSettings: Codable, Equatable, Sendable {
+    struct SeparatorSettings: Codable, Hashable, Sendable {
         var separator: String?
         var firstRowIsHeader = true
+
+        init(separator: String? = nil, firstRowIsHeader: Bool = true) {
+            self.separator = separator
+            self.firstRowIsHeader = firstRowIsHeader
+        }
+
+        /// Reads what it can: a missing key keeps its default, and a separator that can't split fields
+        /// (`CSVParser.isUsableSeparator`) is dropped for the guess or the default.
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            let separator = try? container.decodeIfPresent(String.self, forKey: .separator)
+            if let separator, separator.count == 1, let character = separator.first,
+               CSVParser.isUsableSeparator(character) {
+                self.separator = separator
+            }
+            firstRowIsHeader = (try? container.decodeIfPresent(Bool.self, forKey: .firstRowIsHeader)) ?? true
+        }
+    }
+
+    /// The type chosen and the separator settings, which undoing a change of type puts back together.
+    struct TypeChoice: Hashable, Sendable {
+        var type: String?
+        var settings: SeparatorSettings
+    }
+
+    var typeChoice: TypeChoice { TypeChoice(type: chosenType, settings: separatorSettingsValue) }
+
+    /// Puts back an earlier type choice and settings, such as for undo, and applies them once. When the type then
+    /// isn't `bundleID`, such as after the file's extension changed, `bundleID` is chosen instead. Drafts remember it.
+    func restoreTypeChoice(_ choice: TypeChoice, bundleID: String?) {
+        chosenType = choice.type
+        separatorSettings.withLock { $0 = choice.settings }
+        if bundle?.info.id != bundleID { chosenType = bundleID ?? Self.plainTextID }
+        if isPlainviewDraft, let fileURL { try? drafts.setType(chosenType, of: fileURL) }
+        if let fileURL { Self.writeSeparatorSettings(choice.settings, to: fileURL) }
+        onTypeChange?()
     }
 
     /// The extended attribute that keeps the settings with the file, so they follow it when it moves.
@@ -310,8 +347,11 @@ public final class Document: NSDocument {
     /// Reads large JSONL in line mode, mapping it; any other file is decoded by `read(from:ofType:)` for data.
     /// AppKit reads on the main thread, as `canConcurrentlyReadDocuments` is false: for opening, reverting and versions.
     public override nonisolated func read(from url: URL, ofType typeName: String) throws {
-        let saved = Self.readSeparatorSettings(from: url) ?? SeparatorSettings()
-        separatorSettings.withLock { $0 = saved }
+        // Reading the same file again, such as reverting after another program changed it, keeps the settings in use
+        // when the file has none: programs that replace the file drop its extended attributes.
+        let saved = Self.readSeparatorSettings(from: url)
+        let isSameFile = fileURL.map { $0.standardizedFileURL == url.standardizedFileURL } ?? false
+        if saved != nil || !isSameFile { separatorSettings.withLock { $0 = saved ?? SeparatorSettings() } }
         // Most files are small, or of a type without records: they are read without cloning or mapping them first.
         let size = Self.fileSize(of: url)
         let file = MainActor.assumeIsolated { mayUseLineMode(at: url, size: size) } ? try? LineFile(cloneOf: url) : nil

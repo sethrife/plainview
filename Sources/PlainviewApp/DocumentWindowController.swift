@@ -31,7 +31,9 @@ public final class DocumentWindowController: NSWindowController {
     /// Expanded records in the editor. Nil for the record list and the simplified view.
     private(set) var recordEditor: RecordEditor?
     /// The type and separator settings the editor's expanded records were made with, to know when they no longer fit.
-    private var appliedRecordKey: String?
+    private var appliedType: AppliedType?
+    /// True while the type the records being brought back by undo were made with is put back (see `RecordEditor.onRestore`).
+    private var isRestoringRecordsType = false
     /// The record list's problems, in line order.
     var lineProblems: [LineProblem] = []
     /// The file, as it was, that couldn't be mapped for the record list, so the list isn't tried again until it changes.
@@ -312,6 +314,7 @@ public final class DocumentWindowController: NSWindowController {
                 go(to: problem)
             }
             records.onNotice = { [weak self] in self?.show(notice: $0) }
+            records.onRestore = { [weak self] in self?.restoreType(ofRecords: $0) }
             recordEditor = records
             // Read while the text storage processes an edit, after the records have moved with it.
             editor.controller.expandedRanges = { [weak records] in records?.records.records.map(\.range) ?? [] }
@@ -480,11 +483,20 @@ public final class DocumentWindowController: NSWindowController {
         // A type without records would save the expanded text as it is, and another type or separator would read it
         // with the wrong rules, so collapse it first.
         let current = bundle
-        let recordKey = Self.recordKey(current)
-        if let recordEditor, !recordEditor.records.isEmpty, current?.recordExpander == nil || recordKey != appliedRecordKey {
-            recordEditor.replaceAll(with: recordEditor.fileText.text, actionName: "Change File Type")
+        let applied = AppliedType(choice: source.typeChoice, bundleID: current?.info.id, key: Self.recordKey(current))
+        let previous = appliedType
+        // A type turned off in Settings can't come back with undo, so neither can the records made with it.
+        let isTurnedOff = previous?.bundleID.map {
+            $0 != applied.bundleID && settings.disabledBundles.contains($0)
+                && BundleRegistry.builtIn.bundle(id: $0)?.recordExpander != nil
+        } ?? false
+        if isTurnedOff { surface.textView.undoManager?.removeAllActions() }
+        if let recordEditor, !recordEditor.records.isEmpty, !isRestoringRecordsType,
+           current?.recordExpander == nil || applied.key != previous?.key {
+            collapseRecords(recordEditor, changingFrom: previous, to: applied, undoable: !isTurnedOff)
         }
-        appliedRecordKey = recordKey
+        appliedType = applied
+        recordEditor?.tag = applied
         recordEditor?.expander = current?.recordExpander
         recordEditor?.finder = current?.recordFinder
         // The tokenizer first: with it already set, losing a grammar recolors everything with it.
@@ -498,6 +510,55 @@ public final class DocumentWindowController: NSWindowController {
     }
 
     static let typeDidChange = Notification.Name("PlainviewTypeDidChange")
+
+    /// What expanded records are made with: the type chosen and its settings, the bundle they gave, and its `recordKey`.
+    struct AppliedType: Hashable {
+        let choice: Document.TypeChoice
+        let bundleID: String?
+        let key: String?
+    }
+
+    /// Collapses every expanded record because the type or its settings changed from `previous` to `applied`, as one
+    /// "Change File Type" undo step that also puts `previous` back, before the records: undo never brings records back
+    /// under a type they weren't made with. Redo collapses them again, then puts back `applied`.
+    private func collapseRecords(_ recordEditor: RecordEditor, changingFrom previous: AppliedType?,
+                                 to applied: AppliedType, undoable: Bool) {
+        let undo = surface.textView.undoManager
+        guard undoable else {
+            undo?.disableUndoRegistration()
+            recordEditor.replaceAll(with: recordEditor.fileText.text)
+            undo?.enableUndoRegistration()
+            return
+        }
+        undo?.beginUndoGrouping()
+        recordEditor.replaceAll(with: recordEditor.fileText.text)
+        // Registered after the collapse, so undo puts the type back first, while no record is expanded.
+        if recordEditor.records.isEmpty, let previous { registerTypeUndo(restoring: previous, redoing: applied) }
+        undo?.setActionName("Change File Type")
+        undo?.endUndoGrouping()
+    }
+
+    /// Registers undo that puts back the type and settings of `previous`, and redo that puts back `next`.
+    private func registerTypeUndo(restoring previous: AppliedType, redoing next: AppliedType) {
+        surface.textView.undoManager?.registerUndo(withTarget: self) { controller in
+            MainActor.assumeIsolated {
+                controller.source.restoreTypeChoice(previous.choice, bundleID: previous.bundleID)
+                controller.registerTypeUndo(restoring: next, redoing: previous)
+            }
+        }
+    }
+
+    /// Before undo or redo brings back records made with `tag`: puts back their type and settings if they changed
+    /// since without collapsing them, such as after an undo step that collapsed them, then a change of type with no
+    /// record expanded, which isn't an undo step.
+    private func restoreType(ofRecords tag: AnyHashable?) {
+        guard let tag = tag as? AppliedType, tag.key != appliedType?.key else { return }
+        isRestoringRecordsType = true
+        defer { isRestoringRecordsType = false }
+        source.restoreTypeChoice(tag.choice, bundleID: tag.bundleID)
+        // Applying the type checked the text before the records came back: check it again once they have.
+        scheduleValidation()
+    }
 
     /// What decides how expanded records read: the type, and its separator and header setting if it has them.
     static func recordKey(_ bundle: (any LanguageBundle)?) -> String? {
@@ -944,12 +1005,9 @@ extension DocumentWindowController: NSToolbarItemValidation, NSMenuItemValidatio
     public func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(stopLineWork(_:)) { item.title = status.stopTitle }
         if item.action == #selector(chooseSeparator(_:)) {
-            item.state = (item.representedObject as? String)?.first == separatorChoice?.separator ? .on : .off
+            item.state = (item.representedObject as? String)?.first.map(status.isChosen) == true ? .on : .off
         }
-        if item.action == #selector(chooseOtherSeparator(_:)) {
-            let separator = separatorChoice?.separator
-            item.state = separator.map { !WindowStatus.separatorChoices.contains($0) } == true ? .on : .off
-        }
+        if item.action == #selector(chooseOtherSeparator(_:)) { item.state = status.isChosen(nil) ? .on : .off }
         if item.action == #selector(toggleFirstRowIsHeader(_:)) {
             item.state = separatorChoice?.firstRowIsHeader == true ? .on : .off
         }
