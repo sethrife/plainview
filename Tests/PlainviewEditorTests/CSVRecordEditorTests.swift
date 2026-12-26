@@ -47,6 +47,23 @@ private final class CSVFixture {
     var marks: [RecordMark?] { (0..<lineCount).map { records.mark(onLine: $0) } }
     var labels: [Int?] { (0..<lineCount).map { records.label(ofLine: $0) } }
     var recordEnd: Int { NSMaxRange(records.records.records[0].range) }
+
+    /// Colors rows as the window does: with the tokenizer, and expanded rows from the records.
+    func colorsRows() {
+        editor.controller.expandedRanges = { [weak records] in records?.records.records.map(\.range) ?? [] }
+        editor.controller.tokenizer = CSVLanguage.csv.tokenizer
+    }
+
+    /// The color shown for the first occurrence of `string`.
+    func color(of string: String) -> NSColor? {
+        let text = textView.string as NSString
+        let target = text.range(of: string)
+        guard target.location != NSNotFound, let storage = textView.textContentStorage else { return nil }
+        let paragraph = text.paragraphRange(for: target)
+        let display = editor.controller.textContentStorage(storage, textParagraphWith: paragraph)
+        return display?.attributedString.attribute(.foregroundColor, at: target.location - paragraph.location,
+                                                   effectiveRange: nil) as? NSColor
+    }
 }
 
 /// CSV's expander, noting every text it is asked to collapse.
@@ -418,5 +435,49 @@ private final class CollapseSpy: RecordExpander, @unchecked Sendable {
         #expect(result.steps == 400)
         #expect(result.fullScans < 20, "\(result.fullScans) full scans")
     }
-}
 
+    // MARK: Colors
+
+    @Test func expandingARowColorsItsLabels() {
+        let fixture = CSVFixture("id,city\n42,x\n")
+        fixture.colorsRows()
+        fixture.records.toggle(line: 1)
+        #expect(fixture.textView.string.contains("city:"))
+        #expect(fixture.color(of: "city:") == TokenColors.color(for: .key))
+        #expect(fixture.color(of: "42") == TokenColors.color(for: .number))
+    }
+
+    @Test func collapsingARowColorsItAsARow() {
+        let fixture = CSVFixture("id,city\n42,x\n")
+        fixture.colorsRows()
+        fixture.records.toggle(line: 1)
+        fixture.records.toggle(line: 1)
+        #expect(fixture.textView.string == "id,city\n42,x\n")
+        #expect(fixture.color(of: "42") == TokenColors.color(for: .number))
+    }
+
+    @Test func undoingAndRedoingAnExpansionRecolors() {
+        let fixture = CSVFixture("id,city\n42,x\n")
+        fixture.colorsRows()
+        fixture.records.toggle(line: 1)
+        fixture.textView.undoManager?.undo()
+        #expect(fixture.textView.string == "id,city\n42,x\n")
+        #expect(fixture.color(of: "42") == TokenColors.color(for: .number))
+        fixture.textView.undoManager?.redo()
+        #expect(fixture.textView.string.contains("city:"))
+        #expect(fixture.color(of: "city:") == TokenColors.color(for: .key))
+    }
+
+    @Test func undoingACollapseColorsTheLabels() {
+        let fixture = CSVFixture("id,city\n42,x\n")
+        fixture.colorsRows()
+        fixture.records.toggle(line: 1)
+        // Each in its own event, so undo takes back only the collapse.
+        RunLoop.current.run(until: Date())
+        fixture.records.collapse(fixture.records.records.records[0])
+        RunLoop.current.run(until: Date())
+        fixture.textView.undoManager?.undo()
+        #expect(fixture.textView.string.contains("city:"))
+        #expect(fixture.color(of: "city:") == TokenColors.color(for: .key))
+    }
+}

@@ -215,4 +215,82 @@ import PlainviewKit
         #expect(FoldingController.changedRange(from: old, to: [token(0, 2, .key), token(9, 2)]) == NSRange(location: 5, length: 1))
         #expect(FoldingController.changedRange(from: [], to: old) == NSRange(location: 0, length: 11))
     }
+
+    // MARK: What TextKit shows
+
+    /// An editor in a window, so TextKit lays out and keeps the colored paragraphs, with texts over 10 characters
+    /// colored in the background.
+    func windowedEditor(_ text: String) -> (EditorView, NSWindow) {
+        let editor = EditorView(text: "")
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = editor.scrollView
+        editor.controller.immediateParseLimit = 10
+        editor.textView.string = text
+        return (editor, window)
+    }
+
+    /// The color TextKit has kept for the first occurrence of `string`, which is what's drawn until it is told to redraw.
+    func displayed(_ string: String, _ editor: EditorView) -> NSColor? {
+        let storage = editor.textView.textContentStorage!
+        let target = (editor.textView.string as NSString).range(of: string).location
+        var color: NSColor?
+        storage.enumerateTextElements(from: storage.documentRange.location, options: []) { element in
+            guard let paragraph = element as? NSTextParagraph, let range = paragraph.elementRange else { return true }
+            let start = storage.offset(from: storage.documentRange.location, to: range.location)
+            let end = storage.offset(from: storage.documentRange.location, to: range.endLocation)
+            guard target >= start, target < end else { return true }
+            color = paragraph.attributedString.attribute(.foregroundColor, at: target - start, effectiveRange: nil) as? NSColor
+            return false
+        }
+        return color
+    }
+
+    func settle(_ editor: EditorView) async {
+        for _ in 0..<40 { try? await Task.sleep(for: .milliseconds(10)) }
+        let layout = editor.textView.textLayoutManager!
+        layout.ensureLayout(for: layout.documentRange)
+    }
+
+    /// What the window does when the separator changes: the new tokenizer, then no grammar again.
+    @Test func changingTheSeparatorOfALongTextRedrawsRowsThatLoseTheirColors() async {
+        for clearsGrammarFirst in [false, true] {
+            let (editor, window) = windowedEditor("a,b\n1,2\nx,y\n")
+            defer { window.close() }
+            editor.controller.tokenizer = CSVLanguage.csv.tokenizer
+            await settle(editor)
+            #expect(displayed("2", editor) == TokenColors.color(for: .number))
+            let semicolons = CSVLanguage.csv.configured(separator: ";", firstRowIsHeader: true).tokenizer
+            if clearsGrammarFirst { editor.controller.grammar = nil }
+            editor.controller.tokenizer = semicolons
+            if !clearsGrammarFirst { editor.controller.grammar = nil }
+            await settle(editor)
+            #expect(editor.controller.plainTokens.allSatisfy { $0.kind != .number })
+            #expect(displayed("2", editor) != TokenColors.color(for: .number), "clears grammar first: \(clearsGrammarFirst)")
+        }
+    }
+
+    @Test func noGrammarAgainKeepsTheTokensDrawn() async {
+        let (editor, window) = windowedEditor("a,b\n1,2\nx,y\n")
+        defer { window.close() }
+        let tokenizer = FixedTokenizer()
+        tokenizer.tokens = [Token(range: NSRange(location: 6, length: 1), kind: .number)]
+        editor.controller.tokenizer = tokenizer
+        await settle(editor)
+        #expect(displayed("2", editor) == TokenColors.color(for: .number))
+        // Only the last row has a token now, so only a diff from the tokens drawn redraws the row before it.
+        tokenizer.tokens = [Token(range: NSRange(location: 8, length: 1), kind: .key)]
+        editor.controller.grammar = nil
+        editor.controller.tokenizer = tokenizer
+        await settle(editor)
+        #expect(displayed("2", editor) != TokenColors.color(for: .number))
+        #expect(displayed("x", editor) == TokenColors.color(for: .key))
+    }
+}
+
+/// Gives whatever tokens it is set to.
+private final class FixedTokenizer: Tokenizer, @unchecked Sendable {
+    var tokens: [Token] = []
+    func tokens(in text: String, expanded: [NSRange]) -> [Token] { tokens }
 }

@@ -164,6 +164,7 @@ public final class RecordEditor {
     /// The caller must also clear the undo stack, as the window's reload does: undo would restore records that no longer exist.
     public func reset() {
         records = ExpandedRecords()
+        controller.expandedRangesDidChange()
         invalidate()
         controller.onChange?()
     }
@@ -537,6 +538,8 @@ public final class RecordEditor {
         textView.textStorage?.replaceCharacters(in: range, with: string)
         textView.didChangeText()
         update(&records)
+        // The text was colored while the records still had their old ranges.
+        controller.expandedRangesDidChange()
         cached = nil
         savedBreaks = [:]
         // The edit moved the records; with them changed too, the starts are found again around the edit.
@@ -556,6 +559,7 @@ public final class RecordEditor {
         textView.undoManager?.registerUndo(withTarget: self) { editor in
             MainActor.assumeIsolated {
                 editor.records = snapshot
+                editor.controller.expandedRangesDidChange()
                 editor.invalidate()
                 editor.registerUndo(restoring: snapshot)
                 editor.controller.onChange?()

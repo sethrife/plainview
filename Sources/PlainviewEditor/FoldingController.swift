@@ -44,10 +44,13 @@ public final class FoldingController: NSObject {
     /// The language used for coloring and collapsing. Nil for plain text.
     public var grammar: Grammar? {
         didSet {
+            // Still none: the tokenizer's colors stay, and so do the tokens they were drawn from, which the next run
+            // diffs against to redraw only what changed.
+            if oldValue == nil, grammar == nil { return }
             // Without a grammar, the tokenizer's colors replace the old tree's everywhere.
             if tree != nil, grammar == nil, tokenizer != nil { refresh(NSRange(location: 0, length: lines.length)) }
             tree = nil
-            plainTokens = []
+            if grammar != nil { plainTokens = [] }
             state.setFolds([])
             parse(text: textView.string, afterEdit: false)
         }
@@ -63,6 +66,12 @@ public final class FoldingController: NSObject {
 
     /// The ranges of expanded records, sorted, which `tokenizer` colors as such. Read each time it runs.
     public var expandedRanges: () -> [NSRange] = { [] }
+
+    /// Colors again after `expandedRanges` changed without an edit, such as when records change after their text does.
+    public func expandedRangesDidChange() {
+        guard grammar == nil, tokenizer != nil else { return }
+        parse(text: textView.string, afterEdit: false)
+    }
 
     /// The tokenizer's tokens for the whole text, sorted. Moved by edits until it runs again.
     private(set) var plainTokens: [Token] = []
