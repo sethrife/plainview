@@ -114,6 +114,53 @@ private func values(_ text: String, _ parser: CSVParser = comma) -> [[String]] {
         }
     }
 
+    @Test func quotesFollowedByACombiningMarkAreStillDoubled() {
+        #expect(comma.written("a\"\u{301}b") == "\"a\"\"\u{301}b\"")
+        #expect(comma.written("\"\u{301}") == "\"\"\"\u{301}\"")
+        let row = comma.line(values: ["a\"\u{301}b", "x"], original: nil)
+        #expect(comma.rows(in: row).first?.fields.map(\.value) == ["a\"\u{301}b", "x"])
+    }
+
+    @Test func aRowOfOneEmptyFieldIsWrittenAsTwoQuotes() {
+        #expect(comma.line(values: [""], original: nil) == "\"\"")
+        #expect(comma.line(values: [""], original: "x") == "\"\"")
+        #expect(comma.line(values: [""], original: "\"\"") == "\"\"")
+        #expect(comma.line(values: ["", ""], original: nil) == ",")
+    }
+
+    @Test func onlyUsableSeparatorsAreUsed() {
+        for separator: Character in [",", ";", "\t", "|", "x", "é"] {
+            #expect(CSVParser.isUsableSeparator(separator), "\(separator)")
+        }
+        for separator: Character in ["\"", "\n", "\r", "\r\n", "😀", "e\u{301}"] {
+            #expect(!CSVParser.isUsableSeparator(separator), "\(separator.debugDescription)")
+        }
+        #expect(CSVParser(separator: "😀").separator == ",")
+        #expect(CSVParser(separator: "\"").separator == ",")
+        #expect(CSVParser(separator: ";").separator == ";")
+    }
+
+    @Test func noRowStartsForALimitOfZeroOrLess() {
+        let text = "a\nb\n" as NSString
+        #expect(comma.recordStarts(in: text, range: NSRange(location: 0, length: text.length), limit: 0) == [])
+        #expect(comma.recordStarts(in: text, range: NSRange(location: 0, length: text.length), limit: -1) == [])
+    }
+
+    @Test func writtenFieldsPastTheReadLimitsDontFit() {
+        #expect(comma.fitsInOneField("plain"))
+        #expect(comma.fitsInOneField("\"" + String(repeating: "\n", count: CSVParser.quotedLineLimit) + "\""))
+        #expect(!comma.fitsInOneField("\"" + String(repeating: "\n", count: CSVParser.quotedLineLimit + 1) + "\""))
+        #expect(!comma.fitsInOneField("\"" + String(repeating: "x", count: CSVParser.quotedLengthLimit) + "\""))
+        #expect(comma.fitsInOneField("\"" + String(repeating: "x", count: CSVParser.quotedLengthLimit - 1) + "\""))
+    }
+
+    @Test func guessingOpensQuotesOnlyAtTheStartOfAField() {
+        #expect(CSVParser.guessSeparator(in: "5\" bolt;size\n1;2\n") == ";")
+        #expect(CSVParser.guessSeparator(in: "a\"b|c|d\ne,f\n") == "|")
+        #expect(CSVParser.guessSeparator(in: "\"a\"\"b,c\";d\n") == ";")
+        #expect(CSVParser.guessSeparator(in: "x;\"a,b\"\n") == ";")
+    }
+
     @Test func guessesSemicolonsAndPipesFromTheFirstRow() {
         #expect(CSVParser.guessSeparator(in: "a;b;c\n1;2;3\n") == ";")
         #expect(CSVParser.guessSeparator(in: "a|b\n") == "|")

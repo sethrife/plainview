@@ -19,7 +19,7 @@ public struct CSVLanguage: LanguageBundle, SeparatorChoice {
     init(info: BundleInfo, defaultSeparator: Character, separator: Character? = nil, firstRowIsHeader: Bool = true) {
         self.info = info
         self.defaultSeparator = defaultSeparator
-        self.separator = separator ?? defaultSeparator
+        self.separator = separator.flatMap { CSVParser.isUsableSeparator($0) ? $0 : nil } ?? defaultSeparator
         self.firstRowIsHeader = firstRowIsHeader
         parser = CSVParser(separator: self.separator)
     }
@@ -39,6 +39,7 @@ public struct CSVLanguage: LanguageBundle, SeparatorChoice {
         defaultSeparator == "," ? CSVParser.guessSeparator(in: text) : nil
     }
 
+    /// An unusable separator (`CSVParser.isUsableSeparator`) gives the default separator instead.
     public func configured(separator: Character, firstRowIsHeader: Bool) -> any LanguageBundle {
         CSVLanguage(info: info, defaultSeparator: defaultSeparator, separator: separator, firstRowIsHeader: firstRowIsHeader)
     }

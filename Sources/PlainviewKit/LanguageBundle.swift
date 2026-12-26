@@ -120,9 +120,11 @@ public struct RecordContext: Sendable, Equatable {
 
 /// Finds where records start, for a format whose records can span lines, such as CSV.
 public protocol RecordFinder: Sendable {
-    /// UTF-16 offsets where records start within `range` of `text`, sorted, at most `limit` of them. `range` starts
-    /// where a record starts, which is always the first offset; an empty range gives just its start. A line break at
-    /// the very end of `range` doesn't start another record.
+    /// UTF-16 offsets where records start within `range` of `text`, sorted, at most `limit` of them; none when `limit`
+    /// is zero or less. `range` starts where a record starts, which is always the first offset; an empty range gives
+    /// just its start. `range` must end where a record ends or at the end of the text: a record still open at its end,
+    /// such as a quote not yet closed, is read as if the text ended there (a CSV quote is taken as never closed). A
+    /// line break at the very end of `range` doesn't start another record.
     func recordStarts(in text: NSString, range: NSRange, limit: Int) -> [Int]
 }
 
@@ -135,7 +137,7 @@ public protocol Tokenizer: Sendable {
 
 /// A file type whose fields are split by a separator the user can choose, such as CSV.
 public protocol SeparatorChoice: Sendable {
-    /// The separator this bundle reads fields with.
+    /// The separator this bundle reads fields with: one UTF-16 unit that isn't a quote or a line break.
     var separator: Character { get }
     /// Whether the first row gives the labels of the fields.
     var firstRowIsHeader: Bool { get }
@@ -143,7 +145,8 @@ public protocol SeparatorChoice: Sendable {
     var defaultSeparator: Character { get }
     /// The separator `text` suggests when the user hasn't chosen one, or nil for the default.
     func guessedSeparator(in text: String) -> Character?
-    /// The same type reading fields split by `separator`, with or without a header row.
+    /// The same type reading fields split by `separator`, with or without a header row. A separator that isn't one
+    /// UTF-16 unit, or is a quote or a line break, can't split fields: the default separator is used instead.
     func configured(separator: Character, firstRowIsHeader: Bool) -> any LanguageBundle
     /// `text` with every row written with `separator` instead, quoting only what needs it.
     /// Throws a `Diagnostic` for the first quote that's never closed.

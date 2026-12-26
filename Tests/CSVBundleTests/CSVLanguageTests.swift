@@ -42,6 +42,15 @@ private func format(_ text: String) throws -> String {
         #expect(bundle.validator?.validate("a;b\n1\n").isEmpty == true)
     }
 
+    @Test func configuringWithAnUnusableSeparatorKeepsTheDefault() throws {
+        for separator: Character in ["\"", "\n", "\r\n", "😀"] {
+            let choice = try #require(CSVLanguage.csv.configured(separator: separator, firstRowIsHeader: true).separatorChoice)
+            #expect(choice.separator == ",", "\(separator.debugDescription)")
+        }
+        let tsv = try #require(CSVLanguage.tsv.configured(separator: "\"", firstRowIsHeader: true).separatorChoice)
+        #expect(tsv.separator == "\t")
+    }
+
     @Test func validFilesHaveNoProblems() {
         #expect(problems("a,b\n1,2\n").isEmpty)
         #expect(problems("a,b\n1,\"x\ny\"\n").isEmpty)

@@ -39,10 +39,18 @@ public struct CSVParser: RecordFinder {
     public let separator: Character
     let separatorUnit: UInt16
 
-    /// `separator` must be one UTF-16 unit that isn't a quote or a line break.
+    /// Reads fields split by `separator`, or by a comma when `separator` isn't usable (`isUsableSeparator`).
     public init(separator: Character) {
-        self.separator = separator
-        separatorUnit = separator.utf16.first ?? 0x2C
+        let usable: Character = Self.isUsableSeparator(separator) ? separator : ","
+        self.separator = usable
+        separatorUnit = usable.utf16.first ?? 0x2C
+    }
+
+    /// Whether `separator` can split fields: one UTF-16 unit that isn't a quote or a line break.
+    public static func isUsableSeparator(_ separator: Character) -> Bool {
+        let units = separator.utf16
+        guard units.count == 1, let unit = units.first else { return false }
+        return unit != quote && unit != lf && unit != cr
     }
 
     // MARK: Reading
@@ -190,6 +198,7 @@ public struct CSVParser: RecordFinder {
     }
 
     public func recordStarts(in text: NSString, range: NSRange, limit: Int) -> [Int] {
+        guard limit > 0 else { return [] }
         var units = [UInt16](repeating: 0, count: range.length)
         units.withUnsafeMutableBufferPointer { buffer in
             if let base = buffer.baseAddress { text.getCharacters(base, range: range) }
@@ -226,11 +235,17 @@ public struct CSVParser: RecordFinder {
         let needsQuotes = units.contains { $0 == separatorUnit || $0 == Self.quote || $0 == Self.lf || $0 == Self.cr }
             || units.first == 0x20 || units.first == 0x09 || units.last == 0x20 || units.last == 0x09
         guard needsQuotes else { return value }
-        return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"", options: .literal) + "\""
     }
 
-    /// A row from its values. A field of `original` with the same value keeps its text as written there.
+    /// A row from its values. A field of `original` with the same value keeps its text as written there. A row of one
+    /// empty field is written `""`, so it doesn't become a blank line.
     public func line(values: [String], original: String?) -> String {
+        Self.joined(fields(values: values, original: original), separator: separator)
+    }
+
+    /// The fields of a row from its values, as `line(values:original:)` writes them.
+    func fields(values: [String], original: String?) -> [String] {
         let originalText = original.map { $0 as NSString }
         let fields = original.map { firstRow(in: $0).fields } ?? []
         return values.enumerated().map { index, value in
@@ -238,28 +253,54 @@ public struct CSVParser: RecordFinder {
                 return originalText.substring(with: fields[index].range)
             }
             return written(value)
-        }.joined(separator: String(separator))
+        }
+    }
+
+    /// Fields joined into a row; a row of one empty field is written `""`.
+    static func joined(_ fields: [String], separator: Character) -> String {
+        if fields.count == 1, fields[0].isEmpty { return "\"\"" }
+        return fields.joined(separator: String(separator))
+    }
+
+    /// Whether `field`, as written in a row, reads back as one field: false for a quoted field past
+    /// `quotedLineLimit` line breaks or `quotedLengthLimit` UTF-16 units, which would read as never closed.
+    func fitsInOneField(_ field: String) -> Bool {
+        guard field.utf16.first == Self.quote else { return true }
+        return !firstRow(in: field).problems.contains { $0.severity == .error }
     }
 
     // MARK: Guessing
 
     /// The separator a CSV file's first row suggests: a semicolon or a pipe when the row has one of those and no comma
     /// outside quotes, whichever it has more of, a semicolon when equal. Nil means a comma.
+    /// A quote opens a quoted section only at the start of the text or right after a comma, semicolon or pipe.
     public static func guessSeparator(in text: String) -> Character? {
         var commas = 0, semicolons = 0, pipes = 0
+        let units = Array(text.utf16.prefix(65_536))
         var inQuotes = false
-        for unit in text.utf16.prefix(65_536) {
-            if unit == quote {
-                inQuotes.toggle()
+        var atFieldStart = true
+        var i = 0
+        while i < units.count {
+            let unit = units[i]
+            i += 1
+            if inQuotes {
+                if unit == quote {
+                    if i < units.count, units[i] == quote { i += 1 } else { inQuotes = false }
+                }
                 continue
             }
-            guard !inQuotes else { continue }
+            if unit == quote, atFieldStart {
+                inQuotes = true
+                atFieldStart = false
+                continue
+            }
             if unit == lf || unit == cr { break }
+            atFieldStart = true
             switch unit {
             case 0x2C: commas += 1
             case 0x3B: semicolons += 1
             case 0x7C: pipes += 1
-            default: break
+            default: atFieldStart = false
             }
         }
         guard commas == 0, semicolons + pipes > 0 else { return nil }
