@@ -32,8 +32,9 @@ public final class RecordEditor {
     private var isReplacing = false
     /// True while expanding, collapsing or replacing the whole text changes the text.
     public var isChangingRecords: Bool { isReplacing }
-    /// True between a change that removes whole records and its edit, which then registers undo for the records.
-    private var removesRecords = false
+    /// True between a change that removes whole records or joins text to one and its edit, which then registers undo
+    /// for the records.
+    private var registersRecordsAfterEdit = false
 
     /// Nil means nothing more can expand. Records already expanded, such as ones an undo brings back after
     /// the file type changed, keep working: they show their control, collapse, and save with their lines joined.
@@ -82,8 +83,8 @@ public final class RecordEditor {
             } else {
                 updateStarts(after: range, delta: delta)
             }
-            if removesRecords {
-                removesRecords = false
+            if registersRecordsAfterEdit {
+                registersRecordsAfterEdit = false
                 registerUndo(restoring: records)
             }
         }
@@ -478,16 +479,24 @@ public final class RecordEditor {
 
     // MARK: Helpers
 
-    /// Before the user deletes or types over whole records, registers undo that brings them back.
+    /// Before the user deletes or types over whole records, or, where edits at a record's edges join it (CSV), changes
+    /// text that sticks out of a record it meets, registers undo that brings the records back: undoing such a change
+    /// puts back a line break inside the record it joined, which following the edit can't take out again.
     /// The text view asks before it registers its own undo, so this comes first, as in `replace`,
-    /// and the edit registers the records after it.
+    /// and the edit registers the records after it. Typing, which changes no text, still coalesces.
     private func willChange(_ range: NSRange) {
-        guard !isReplacing, records.records.contains(where: {
-            range.location <= $0.range.location && NSMaxRange($0.range) <= NSMaxRange(range)
+        guard !isReplacing else { return }
+        let joins = range.length > 0 && expander?.editsAtEdgesJoin == true
+        guard records.records.contains(where: {
+            let start = $0.range.location, end = NSMaxRange($0.range)
+            if range.location <= start && end <= NSMaxRange(range) { return true }
+            guard joins else { return false }
+            return range.location < start && NSMaxRange(range) >= start
+                || range.location <= end && NSMaxRange(range) > end
         }) else { return }
         textView.breakUndoCoalescing()
         registerUndo(restoring: records)
-        removesRecords = true
+        registersRecordsAfterEdit = true
     }
 
     /// The record as one line, or its problem with a range in the editor text.

@@ -274,7 +274,8 @@ private final class CollapseSpy: RecordExpander, @unchecked Sendable {
         fixture.type("\n\n      c", at: fixture.recordEnd)
         #expect(fixture.records.savedText == "id,name\n1,2\n\n      c\n")
         fixture.type("      ", at: fixture.recordEnd + 1)
-        #expect(fixture.records.savedText == "id,name\n1,\"2\n\nc\"\n")
+        // The indented line joins; the line after it was already there, so it stays its own row.
+        #expect(fixture.records.savedText == "id,name\n1,\"2\n\"\n      c\n")
     }
 
     @Test func anIndentedRowAfterAnExpandedRowJoinsOnlyWhenEdited() {
@@ -479,5 +480,93 @@ private final class CollapseSpy: RecordExpander, @unchecked Sendable {
         fixture.textView.undoManager?.undo()
         #expect(fixture.textView.string.contains("city:"))
         #expect(fixture.color(of: "city:") == TokenColors.color(for: .key))
+    }
+
+    // MARK: Undo at a row's edges
+
+    /// Ends the current event, so the next change is its own undo step.
+    private func endEvent() { RunLoop.current.run(until: Date()) }
+
+    @Test func backspaceAtTheStartOfAnExpandedRowThenUndoRestoresTheRow() {
+        let fixture = CSVFixture("id,name\n1,2\n3,4\n")
+        fixture.records.toggle(line: 2)
+        endEvent()
+        let expanded = fixture.textView.string
+        let before = fixture.records.records.records.map(\.range)
+        fixture.delete(NSRange(location: before[0].location - 1, length: 1))
+        endEvent()
+        fixture.textView.undoManager?.undo()
+        #expect(fixture.textView.string == expanded)
+        #expect(fixture.records.records.records.map(\.range) == before)
+        #expect(fixture.records.savedText == "id,name\n1,2\n3,4\n")
+    }
+
+    @Test func deleteAtTheEndOfAnExpandedRowThenUndoRestoresTheRow() {
+        let fixture = CSVFixture("id,name\n1,2\n3,4\n")
+        fixture.records.toggle(line: 1)
+        endEvent()
+        let before = fixture.records.records.records.map(\.range)
+        fixture.delete(NSRange(location: NSMaxRange(before[0]), length: 1))
+        endEvent()
+        fixture.textView.undoManager?.undo()
+        #expect(fixture.records.records.records.map(\.range) == before)
+        #expect(fixture.records.savedText == "id,name\n1,2\n3,4\n")
+    }
+
+    @Test func undoAndRedoOfEditsAtARowsEdgesRestoreTheRows() {
+        let text = "id,name\n1,2\n3,4\n"
+        let edits: [(name: String, line: Int, edit: (CSVFixture) -> Void)] = [
+            ("continuation", 1, { $0.type("\n      c", at: $0.recordEnd) }),
+            ("type at end", 1, { $0.type("b", at: $0.recordEnd) }),
+            ("type before label", 1, { $0.type("x", at: $0.records.records.records[0].range.location) }),
+            ("backspace at start", 2, { $0.delete(NSRange(location: $0.records.records.records[0].range.location - 1, length: 1)) }),
+            ("delete at end", 1, { $0.delete(NSRange(location: $0.recordEnd, length: 1)) }),
+            ("return at end", 1, { $0.type("\n", at: $0.recordEnd) }),
+            ("select across end and delete", 1, { $0.delete(NSRange(location: $0.recordEnd - 1, length: 3)) }),
+            ("paste over start", 2, {
+                $0.textView.insertText("Q\nR", replacementRange: NSRange(location: $0.records.records.records[0].range.location - 2,
+                                                                           length: 3))
+            }),
+        ]
+        for (name, line, edit) in edits {
+            let fixture = CSVFixture(text)
+            fixture.records.toggle(line: line)
+            endEvent()
+            let before = (fixture.textView.string, fixture.records.records.records.map(\.range), fixture.records.savedText)
+            edit(fixture)
+            endEvent()
+            let after = (fixture.textView.string, fixture.records.records.records.map(\.range), fixture.records.savedText)
+            fixture.textView.undoManager?.undo()
+            endEvent()
+            let undone = (fixture.textView.string, fixture.records.records.records.map(\.range), fixture.records.savedText)
+            #expect(undone == before, "undo \(name)")
+            fixture.textView.undoManager?.redo()
+            endEvent()
+            let redone = (fixture.textView.string, fixture.records.records.records.map(\.range), fixture.records.savedText)
+            #expect(redone == after, "redo \(name)")
+        }
+    }
+
+    // MARK: Rows that start with spaces
+
+    @Test func editingAPaddedRowAfterAnExpandedRowKeepsItARow() {
+        let fixture = CSVFixture("id,name\n       1,  a\n       2,  b\n       3,  c\n")
+        fixture.records.toggle(line: 1)
+        fixture.type("b", at: fixture.offset(of: "  b") + 3)
+        #expect(fixture.records.savedText == "id,name\n       1,  a\n       2,  bb\n       3,  c\n")
+    }
+
+    @Test func aContinuationLineStopsAtAnIndentedRowAfterIt() {
+        let fixture = CSVFixture("id,name\n1,2\n        3,4\n")
+        fixture.records.toggle(line: 1)
+        fixture.type("\n      c", at: fixture.recordEnd)
+        #expect(fixture.records.savedText == "id,name\n1,\"2\nc\"\n        3,4\n")
+    }
+
+    @Test func deletingTheRowBeforeAPaddedRowKeepsItARow() {
+        let fixture = CSVFixture("id,name\n1,2\nx,y\n        3,4\n")
+        fixture.records.toggle(line: 1)
+        fixture.replace("x,y\n", with: "")
+        #expect(fixture.records.savedText == "id,name\n1,2\n        3,4\n")
     }
 }

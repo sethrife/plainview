@@ -112,10 +112,11 @@ public struct ExpandedRecords: Sendable, Equatable {
     }
 
     /// After an edit, takes into each record the lines right after it that continue it, such as a CSV value's next
-    /// line typed indented to the value column, and marks it changed. The first of those lines must meet the edit, so
-    /// lines that were already there, such as a row that starts with spaces, stay out until edited. Each line taken in
-    /// starts with at least `indent(record)` spaces (none when nil or zero) and holds no other record's start; an
-    /// unindented line, even an empty one, ends them. The record then ends where the last one's contents end, so it
+    /// line typed indented to the value column, and marks it changed. The first of those lines must meet the edit, and
+    /// every character on each of them outside the edit must be a space, so lines that were already there, such as
+    /// rows that start with spaces, stay out even when edited. Each line taken in starts with at least
+    /// `indent(record)` spaces (none when nil or zero) and holds no other record's start; the first line that fails
+    /// any of this, even an empty one, ends them. The record then ends where the last one's contents end, so it
     /// still never holds the line break after it. `editedRange` is in the new text, `text`.
     public mutating func takeInContinuationLines(after editedRange: NSRange, in text: NSString,
                                                  indent: (Record) -> Int?) {
@@ -136,7 +137,9 @@ public struct ExpandedRecords: Sendable, Equatable {
             var lineStart = lineEnd
             while true {
                 text.getLineStart(nil, end: &lineEnd, contentsEnd: &contentsEnd, for: NSRange(location: lineStart, length: 0))
-                guard nextStart > contentsEnd, Self.startsWithSpaces(width, at: lineStart, before: contentsEnd, in: text)
+                guard nextStart > contentsEnd, Self.startsWithSpaces(width, at: lineStart, before: contentsEnd, in: text),
+                      Self.onlySpaces(in: NSRange(location: lineStart, length: contentsEnd - lineStart), outside: editedRange,
+                                      in: text)
                 else { break }
                 newEnd = contentsEnd
                 guard lineEnd > contentsEnd else { break }
@@ -146,6 +149,14 @@ public struct ExpandedRecords: Sendable, Equatable {
             records[index].range.length = newEnd - record.range.location
             records[index].isChanged = true
         }
+    }
+
+    /// Whether every character in `range` outside `edit` is a space.
+    private static func onlySpaces(in range: NSRange, outside edit: NSRange, in text: NSString) -> Bool {
+        for index in range.location..<NSMaxRange(range) where !NSLocationInRange(index, edit) {
+            if text.character(at: index) != 0x20 { return false }
+        }
+        return true
     }
 
     /// Whether the text at `offset` starts with `count` spaces, all before `limit`.
