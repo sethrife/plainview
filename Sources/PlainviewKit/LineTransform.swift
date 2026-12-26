@@ -15,10 +15,10 @@ public enum LineTransform {
     static let progressFloor = Duration.milliseconds(10)
 
     /// Writes every line of `document` that isn't blank (`LineChecker.isBlank`) as `change` makes it, to `url`, and
-    /// returns the new file's line starts and size. Lines end with the file's ending (`LineList.defaultEnding`); the
-    /// last ends with one when the document would as Save writes it (`LineDocument.endsWithBreak`). A line ending in a
-    /// carriage return gets CRLF in place of an LF, which would join it, as `LineFileWriter` writes it. The byte order
-    /// mark stays.
+    /// returns the new file's line starts, size and the digest of its lines (`LineDigest`). Lines end with the file's
+    /// ending (`LineList.defaultEnding`); the last ends with one when the document would as Save writes it
+    /// (`LineDocument.endsWithBreak`). A line ending in a carriage return gets CRLF in place of an LF, which would join
+    /// it, as `LineFileWriter` writes it. The byte order mark stays.
     ///
     /// Blocks the calling thread until done: call it off the main actor. The lines are changed in blocks on a large
     /// stack, each ending after `every` lines or 50 ms, whichever comes first. Between blocks, on the calling thread,
@@ -78,6 +78,7 @@ public enum LineTransform {
         let crlf = Data("\r\n".utf8)
         var starts: ContiguousArray<UInt32>
         var endings: LineEndings = []
+        var digest = LineDigest()
         /// Bytes written so far, buffered ones included.
         var written = 0
         var buffer = Data()
@@ -160,7 +161,10 @@ public enum LineTransform {
                         message: "Line \(line + 1): The change made more than one line of it."))
                 }
                 if hasLine { try endLine() }
-                try new.withUTF8 { try put(UnsafeRawBufferPointer($0)) }
+                try new.withUTF8 { bytes in
+                    try put(UnsafeRawBufferPointer(bytes))
+                    digest.add(UnsafeRawBufferPointer(bytes))
+                }
                 hasLine = true
                 lastEndsInCR = new.utf8.last == 0x0D
             }
@@ -172,7 +176,7 @@ public enum LineTransform {
             try flush()
             isClosed = true
             try handle.close()
-            return LineFileWriter.Output(starts: starts, size: written, endings: endings)
+            return LineFileWriter.Output(starts: starts, size: written, endings: endings, digest: digest)
         }
 
         func close() {

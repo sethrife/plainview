@@ -68,9 +68,13 @@ public final class Document: NSDocument {
     }
 
     /// Counts changes to what the document holds: every change to the text or the lines, undo included
-    /// (`textDidChange()`, which changing lines goes through), a reload, and a change of encoding. Not a save, nor
+    /// (`textDidChange()`, which changing lines goes through), a reload, entering and leaving line mode, and a change of
+    /// encoding. Not a save, nor
     /// anything that only asks for one, such as Try Again or Keep Mine, which count an edit but leave the text as it was.
     private(set) var contentVersion = 0
+    /// Whether the document is reading its file again by itself, as another program changed it and there was nothing
+    /// unsaved to keep.
+    private(set) var isRevertingForDiskChange = false
 
     public nonisolated override var hasUnautosavedChanges: Bool { counts.withLock { $0.edits != $0.saved } }
     public nonisolated override var isDocumentEdited: Bool { hasUnautosavedChanges }
@@ -118,6 +122,11 @@ public final class Document: NSDocument {
 
     /// Counts an edit in AppKit only, as an undo step or a change typed during a save does. For tests.
     func countAppKitEditForTesting() { super.updateChangeCount(.changeDone) }
+
+    /// Runs `hook` on the thread of the next save in line mode, once it has its snapshot, before it writes: a test can
+    /// hold the save there.
+    func beforeNextLineWriteForTesting(_ hook: @escaping @Sendable () -> Void) { writeHook.withLock { $0 = hook } }
+    private nonisolated let writeHook = Mutex<(@Sendable () -> Void)?>(nil)
 
     public override class var autosavesInPlace: Bool { true }
     /// Any file opens as text. Without this, AppKit finds no type it can read and turns off File > Open….
@@ -293,6 +302,7 @@ public final class Document: NSDocument {
               let file = try? LineFile(cloneOf: url), let format = lineFormat(for: file, at: url) else { return false }
         lines = LineList(file: file)
         lineEdits = LineEdits()
+        contentVersion += 1
         loadedText = ""
         self.format = format
         diskText = nil
@@ -310,6 +320,7 @@ public final class Document: NSDocument {
         let (text, format) = try TextFile.decode(lines.file.data)
         self.lines = nil
         lineEdits = LineEdits()
+        contentVersion += 1
         loadedText = text
         self.format = format
         diskText = text
@@ -515,6 +526,10 @@ public final class Document: NSDocument {
     public override nonisolated func write(to url: URL, ofType typeName: String) throws {
         guard let snapshot = LineSaveWriting.snapshot else { return try super.write(to: url, ofType: typeName) }
         unblockUserInteraction()
+        writeHook.withLock { hook in
+            defer { hook = nil }
+            return hook
+        }?()
         let output = try LineFileWriter.write(snapshot.lines, edits: snapshot.edits, to: url)
         let date = Self.modificationDate(of: url)
         lineSaves.withLock { saves in
@@ -757,6 +772,8 @@ public final class Document: NSDocument {
         if hasUnautosavedChanges {
             problem = .changedOnDisk
         } else {
+            isRevertingForDiskChange = true
+            defer { isRevertingForDiskChange = false }
             do { try revert(toContentsOf: url, ofType: fileType ?? "public.data") }
             catch { problem = .changedOnDisk }
         }

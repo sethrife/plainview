@@ -14,6 +14,7 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
     private let languageItem = NSMenuItem()
     private let palette = CommandPalette()
     private let controller: DocumentController
+    private var stopItem: NSMenuItem?
 
     init(controller: DocumentController) {
         self.controller = controller
@@ -125,7 +126,9 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
         item(menu, "Add Record Below", #selector(DocumentWindowController.addRecordBelow(_:)), "\r")
         menu.addItem(.separator())
         // Named for the work while it runs, such as Stop Format, and on only then.
-        item(menu, "Stop", #selector(DocumentWindowController.stopLineWork(_:)), ".")
+        stopItem = item(menu, "Stop", #selector(DocumentWindowController.stopLineWork(_:)), ".")
+        // Validation names it for the work; with no window to, it is plain Stop again.
+        menu.delegate = self
         return menu
     }
 
@@ -173,6 +176,10 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
     func menuNeedsUpdate(_ menu: NSMenu) {
         if menu === languageMenu {
             updateLanguageMenu()
+            return
+        }
+        if let stopItem, menu === stopItem.menu {
+            stopItem.title = "Stop"
             return
         }
         menu.removeAllItems()

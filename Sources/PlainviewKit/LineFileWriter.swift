@@ -15,11 +15,15 @@ public enum LineFileWriter {
         public let size: Int
         /// The kinds of line break in the new file, as a scan would find them, if known.
         public let endings: LineEndings?
+        /// The digest of the lines written, as `LineDocument.digest(isCancelled:)` reads them back, when the writer
+        /// worked it out: `LineTransform` does, a save doesn't.
+        public let digest: LineDigest?
 
-        public init(starts: ContiguousArray<UInt32>, size: Int, endings: LineEndings? = nil) {
+        public init(starts: ContiguousArray<UInt32>, size: Int, endings: LineEndings? = nil, digest: LineDigest? = nil) {
             self.starts = starts
             self.size = size
             self.endings = endings
+            self.digest = digest
         }
     }
 

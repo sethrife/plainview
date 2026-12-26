@@ -219,27 +219,48 @@ extension LineTransformTests {
                                     change: { $0 })
         }
     }
+}
 
-    @Test func aDocumentKnowsWhetherItReadsAnotherFilesLines() throws {
-        let format = try document("a\nb\nc\n").lines
-        let same = LineDocument(lines: try document("x\n").lines, edits: .lines(of: format, replacing: try document("x\n").lines))
-        #expect(same.reads(format))
-        // Saved from it: another file with the same bytes.
-        #expect(try document("a\nb\nc\n").reads(format))
-        #expect(try document("a\nb\nc").reads(format))   // the last line's ending doesn't count
-        #expect(try !document("a\nB\nc\n").reads(format))
-        #expect(try !document("a\nb\n").reads(format))
-        // Lines deleted and put back as text.
-        var edits = same.edits
-        edits.delete(1..<2)
-        edits.insert(["b"], at: 1)
-        #expect(LineDocument(lines: same.lines, edits: edits).reads(format))
-        edits.replace(line: 1, with: "B", original: nil)
-        #expect(!LineDocument(lines: same.lines, edits: edits).reads(format))
-        // Lines of the file, but moved.
-        var moved = same.edits
-        moved.delete(0..<1)
-        moved.insert(["a"], at: 2)
-        #expect(!LineDocument(lines: same.lines, edits: moved).reads(format))
+extension LineTransformTests {
+    @Test func theWriteGivesTheDigestOfTheLinesItWrote() throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: "plainview-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let output = try LineTransform.write(try document("a\n\n b\r\nc\r"), to: url, change: { $0.uppercased() })
+        var written = LineList(file: try LineFile(data: try Data(contentsOf: url)))
+        written.scanAll()
+        let digest = try #require(output.digest)
+        #expect(digest.count == 3)
+        #expect(LineDocument(lines: written).digest() == digest)
+        // The same lines read through changes, from another file, give the same digest; other lines don't.
+        var edits = LineEdits()
+        edits.replace(line: 1, with: " B", original: nil)
+        #expect(try document("A\nx\nC\r\r\n", edits: edits).digest() == digest)
+        #expect(try document("A\n B\nC\r").digest() == digest)
+        #expect(try document("A\n B\nC\r\nD\n").digest() != digest)
+        #expect(try document("A\n b\nC\r").digest() != digest)
+        #expect(try document("A B\nC\r").digest() != digest)
+        // The writer's output for a save has none.
+        let saved = url.appendingPathExtension("saved")
+        defer { try? FileManager.default.removeItem(at: saved) }
+        #expect(try LineFileWriter.write(written, edits: LineEdits(), to: saved).digest == nil)
+    }
+
+    @Test func aDigestCanBeCancelled() throws {
+        let lines = (0..<200_000).map { "line \($0)" }.joined(separator: "\n")
+        let document = try document(lines)
+        let asked = Counter()
+        #expect(document.digest(isCancelled: { asked.add() > 1 }) == nil)
+        #expect(document.digest()?.count == 200_000)
+    }
+
+    @Test func digestsTellLongAndShortLinesApart() {
+        var a = LineDigest(), b = LineDigest()
+        a.add("abcdefgh12345678x")
+        b.add("abcdefgh12345678y")
+        #expect(a != b)
+        var c = LineDigest(), d = LineDigest()
+        c.add("ab"); c.add("c")
+        d.add("a"); d.add("bc")
+        #expect(c != d)
     }
 }
