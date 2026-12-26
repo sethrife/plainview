@@ -27,7 +27,7 @@ let package = Package(
         ]),
         .target(name: "CSVBundle", dependencies: ["PlainviewKit"]),
         .target(name: "PlainviewEditor", dependencies: ["PlainviewKit"]),
-        .target(name: "PlainviewApp", dependencies: ["PlainviewEditor", "PlainviewKit", "JSONBundle", "YAMLBundle"]),
+        .target(name: "PlainviewApp", dependencies: ["PlainviewEditor", "PlainviewKit", "JSONBundle", "YAMLBundle", "CSVBundle"]),
         .executableTarget(name: "Plainview", dependencies: ["PlainviewApp"]),
         .testTarget(name: "PlainviewKitTests", dependencies: ["PlainviewKit"]),
         .testTarget(name: "JSONBundleTests", dependencies: ["JSONBundle", "PlainviewKit"]),

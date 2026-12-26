@@ -259,6 +259,12 @@ extension AppTests {
             #expect(try !open("[1]\n").1.isAvailable(#selector(DocumentWindowController.expandRecord(_:))))
         }
 
+        @Test func csvAndTSVFilesOpenWithTheirTypes() throws {
+            #expect(try open("a,b\n", name: "a.csv").1.status.typeID == "csv")
+            #expect(try open("a\tb\n", name: "b.tsv").1.status.typeID == "tsv")
+            #expect(try open("a\tb\n", name: "c.tab").1.status.typeID == "tsv")
+        }
+
         @Test func expandedRecordsSaveAsOneLine() async throws {
             let (document, window) = try open("{\"a\":1}\n{\"b\": 2}\n", name: "a.jsonl")
             let textView = window.surface.textView
