@@ -196,8 +196,11 @@ import PlainviewKit
             let location = Int.random(in: 0...length, using: &generator)
             let range = NSRange(location: location, length: Int.random(in: 0...min(3, length - location), using: &generator))
             let insert = ["", "x", ",", "\"", "\n", "12"].randomElement(using: &generator)!
+            let before = editor.controller.plainTokens
             editor.textView.insertText(insert, replacementRange: range)
             let tokens = editor.controller.plainTokens
+            let edited = NSRange(location: location, length: insert.utf16.count)
+            #expect(tokens == before.compactMap { $0.moved(by: edited, delta: insert.utf16.count - range.length) })
             let newLength = (editor.textView.string as NSString).length
             #expect(zip(tokens, tokens.dropFirst()).allSatisfy { NSMaxRange($0.range) <= $1.range.location })
             #expect(tokens.allSatisfy { $0.range.location >= 0 && NSMaxRange($0.range) <= newLength })
@@ -214,6 +217,10 @@ import PlainviewKit
                 == NSRange(location: 5, length: 2))
         #expect(FoldingController.changedRange(from: old, to: [token(0, 2, .key), token(9, 2)]) == NSRange(location: 5, length: 1))
         #expect(FoldingController.changedRange(from: [], to: old) == NSRange(location: 0, length: 11))
+        #expect(FoldingController.changedRange(from: old, to: []) == NSRange(location: 0, length: 11))
+        #expect(FoldingController.changedRange(from: old, to: [token(0, 2, .key), token(3, 1), token(5, 1), token(9, 2)])
+                == NSRange(location: 3, length: 1))
+        #expect(FoldingController.changedRange(from: old, to: [token(1, 3), token(9, 2)]) == NSRange(location: 0, length: 6))
     }
 
     // MARK: What TextKit shows

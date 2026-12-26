@@ -224,9 +224,17 @@ public final class FoldingController: NSObject {
             oldEnd -= 1
             newEnd -= 1
         }
-        let changed = old[start..<oldEnd] + new[start..<newEnd]
-        guard let first = changed.map(\.range.location).min(), let last = changed.map({ NSMaxRange($0.range) }).max()
-        else { return nil }
+        // Tokens are sorted and never overlap, so each side's differing tokens span from its first to its last.
+        var first = Int.max, last = Int.min
+        if start < oldEnd {
+            first = old[start].range.location
+            last = NSMaxRange(old[oldEnd - 1].range)
+        }
+        if start < newEnd {
+            first = min(first, new[start].range.location)
+            last = max(last, NSMaxRange(new[newEnd - 1].range))
+        }
+        guard first <= last else { return nil }
         return NSRange(location: first, length: last - first)
     }
 
@@ -395,15 +403,32 @@ extension FoldingController: @MainActor NSTextStorageDelegate {
 extension FoldingController {
     /// Tokens the edit touched are dropped. TextKit redraws the edited lines itself; the rest of a dropped token that
     /// spans lines, such as a quoted CSV header name, is redrawn here.
+    /// As `Token.moved(by:delta:)` moves each token, but in place: tokens are sorted and never overlap, so those the
+    /// edit touched lie between the ones that end at or before it and the ones that start at or after its old end.
     private func movePlainTokens(by editedRange: NSRange, delta: Int, in text: NSString) {
+        var first = 0, high = plainTokens.count
+        while first < high {
+            let middle = (first + high) / 2
+            if NSMaxRange(plainTokens[middle].range) <= editedRange.location { first = middle + 1 } else { high = middle }
+        }
+        let oldEnd = NSMaxRange(editedRange) - delta
+        var end = first
+        while end < plainTokens.count, plainTokens[end].range.location < oldEnd { end += 1 }
         var lost: NSRange?
-        plainTokens = plainTokens.compactMap { token in
-            if let moved = token.moved(by: editedRange, delta: delta) { return moved }
-            let start = min(token.range.location, editedRange.location)
-            let end = max(NSMaxRange(editedRange), NSMaxRange(token.range) + delta)
-            let range = NSRange(location: start, length: end - start)
-            lost = lost.map { NSUnionRange($0, range) } ?? range
-            return nil
+        if first < end {
+            let start = min(plainTokens[first].range.location, editedRange.location)
+            let stop = max(NSMaxRange(editedRange), NSMaxRange(plainTokens[end - 1].range) + delta)
+            lost = NSRange(location: start, length: stop - start)
+            plainTokens.removeSubrange(first..<end)
+        }
+        if delta != 0, first < plainTokens.count {
+            plainTokens.withUnsafeMutableBufferPointer { tokens in
+                for index in first..<tokens.count {
+                    let range = tokens[index].range
+                    tokens[index] = Token(range: NSRange(location: range.location + delta, length: range.length),
+                                          kind: tokens[index].kind)
+                }
+            }
         }
         guard let lost else { return }
         let edited = text.paragraphRange(for: editedRange)
