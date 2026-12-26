@@ -2019,6 +2019,7 @@ extension AppTests {
             document.undoManager?.undo()
             #expect(list.rowTextForTesting(0) == Self.spaced(0))
             #expect(list.lineCount == Self.recordCount + 1)
+            await window.undoNoticeCheckForTesting?.value
             #expect(document.problem == nil)   // nothing made after Format went
             await saved(document)
             #expect(try String(contentsOf: try #require(document.fileURL), encoding: .utf8) == lines.joined(separator: "\n") + "\n")
@@ -2174,12 +2175,6 @@ extension AppTests {
         }
 
         @Test func closingWhileFormatRunsDropsItAndItsFile() async throws {
-            let temporary = FileManager.default.temporaryDirectory
-            func formatFiles() throws -> Set<String> {
-                Set(try FileManager.default.contentsOfDirectory(atPath: temporary.path).filter {
-                    $0.hasPrefix("plainview-") && $0.hasSuffix(".jsonl")
-                })
-            }
             let before = try formatFiles()
             let (document, window) = try open(Self.spacedContents())
             _ = try await list(window)
@@ -2191,6 +2186,138 @@ extension AppTests {
             await running.value
             #expect(document.lineEdits.isEmpty)
             #expect(try formatFiles() == before)
+        }
+
+        /// The files Format is writing.
+        func formatFiles() throws -> Set<String> {
+            let folder = DocumentWindowController.formatFolder
+            guard FileManager.default.fileExists(atPath: folder.path) else { return [] }
+            return Set(try FileManager.default.contentsOfDirectory(atPath: folder.path))
+        }
+
+        @Test func formatWritesInItsOwnFolderWhoseOldFilesAreSwept() throws {
+            let folder = DocumentWindowController.formatFolder
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let old = folder.appending(path: "plainview-old-\(UUID().uuidString).jsonl")
+            let new = folder.appending(path: "plainview-new-\(UUID().uuidString).jsonl")
+            try Data("{}".utf8).write(to: old)
+            try Data("{}".utf8).write(to: new)
+            defer { try? FileManager.default.removeItem(at: new) }
+            try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-2 * 86_400)],
+                                                  ofItemAtPath: old.path)
+            DocumentWindowController.sweepFormatFolder()
+            #expect(!FileManager.default.fileExists(atPath: old.path))
+            #expect(FileManager.default.fileExists(atPath: new.path))
+        }
+
+        static func stoppedNotice(_ action: String) -> String {
+            "\(action) stopped because the document changed while it ran. Choose \(action) again."
+        }
+
+        @Test func aChangeDuringFormatStopsItWithANotice() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            let lines = try await list(window).lines
+            let gate = LineGate()
+            let running = await startHeldFormat(window, gate: gate)
+            document.replaceLine(0, with: "{\"x\":1}")
+            gate.open()
+            await running.value
+            endEvent()
+            #expect(document.lineEdits.text(ofLine: 0, in: lines) == "{\"x\":1}")
+            #expect(document.lineEdits.text(ofLine: 1, in: lines) == Self.spaced(1))
+            #expect(document.undoManager?.undoActionName != "Format")
+            #expect(document.problem == .notice(Self.stoppedNotice("Format")))
+            #expect(!window.isFormattingForTesting && window.status.work == nil)
+        }
+
+        @Test func tryingASaveAgainDuringFormatLeavesItToApply() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            let list = try await list(window)
+            window.deleteLines([0])
+            endEvent()
+            let gate = LineGate()
+            let running = await startHeldFormat(window, gate: gate)
+            // Counted as an edit, so it saves, but the text is as it was.
+            document.retrySave()
+            #expect(await waitUntil { document.lineEdits.isEmpty && !document.hasUnautosavedChanges })
+            gate.open()
+            await running.value
+            endEvent()
+            #expect(list.rowTextForTesting(0) == Self.formatted(1))
+            #expect(document.undoManager?.undoActionName == "Format")
+            #expect(document.problem == nil)
+        }
+
+        @Test func theStopButtonStopsFormat() async throws {
+            let before = try formatFiles()
+            let (document, window) = try open(Self.spacedContents())
+            let list = try await list(window)
+            window.expandRecord(line: 1)
+            endEvent()
+            let gate = LineGate()
+            let running = await startHeldFormat(window, gate: gate)
+            #expect(window.status.workAction == "Format")
+            window.pressStopButtonForTesting()
+            #expect(!window.isFormattingForTesting)
+            #expect(!list.isReadOnly)
+            #expect(window.status.work == nil)
+            #expect(document.undoManager?.canUndo == true)
+            gate.open()
+            await running.value
+            #expect(document.lineEdits.isEmpty)
+            #expect(list.rowTextForTesting(0) == Self.spaced(0))
+            #expect(document.problem == nil)
+            #expect(document.undoManager?.undoActionName == "Expand Record")
+            #expect(await waitUntil { (try? self.formatFiles()) == before })
+        }
+
+        @Test func commandPeriodStopsFormat() async throws {
+            _ = NSApplication.shared
+            let menu = MainMenu(controller: testController).menu
+            let view = try #require(menu.items.first { $0.title == "View" }?.submenu)
+            let stop = try #require(view.items.first { $0.action == #selector(DocumentWindowController.stopLineWork(_:)) })
+            #expect(stop.keyEquivalent == "." && stop.keyEquivalentModifierMask == .command)
+            let (document, window) = try open(Self.spacedContents())
+            _ = try await list(window)
+            #expect(!window.validateMenuItem(stop))
+            let gate = LineGate()
+            let running = await startHeldFormat(window, gate: gate)
+            #expect(window.validateMenuItem(stop))
+            #expect(stop.title == "Stop Format")
+            window.stopLineWork(stop)
+            #expect(!window.isFormattingForTesting)
+            #expect(!window.validateMenuItem(stop))
+            gate.open()
+            await running.value
+            #expect(document.lineEdits.isEmpty)
+            #expect(document.problem == nil)
+        }
+
+        @Test func escapeInTheTableStopsFormat() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            let list = try await list(window)
+            #expect(!list.tableView.handle(key: .escape))
+            let gate = LineGate()
+            let running = await startHeldFormat(window, gate: gate)
+            #expect(list.tableView.handle(key: .escape))
+            #expect(!window.isFormattingForTesting)
+            gate.open()
+            await running.value
+            #expect(document.lineEdits.isEmpty)
+            #expect(document.problem == nil)
+        }
+
+        @Test func undoAndRedoOfFormatKeepTheSelectedLine() async throws {
+            let (document, window) = try open(Self.spacedContents())
+            let list = try await list(window)
+            list.select(line: 5)
+            await window.format()
+            endEvent()
+            #expect(list.selectedLine == 5)
+            document.undoManager?.undo()
+            #expect(list.selectedLine == 5)
+            document.undoManager?.redo()
+            #expect(list.selectedLine == 5)
         }
 
         @Test func formatStillAppliesAfterASaveDuringIt() async throws {
@@ -2239,7 +2366,8 @@ extension AppTests {
             #expect(document.undoManager?.undoActionName == "Format")
             document.undoManager?.undo()
             #expect(list.rowTextForTesting(0) == Self.spaced(0))
-            #expect(document.problem == .notice(Self.formatNotice))
+            // Worked out in the background, as it may read the whole file.
+            #expect(await waitUntil { document.problem == .notice(Self.formatNotice) })
             document.undoManager?.redo()
             #expect(list.rowTextForTesting(0) == "{\"typed\":1}")
         }
@@ -2260,6 +2388,7 @@ extension AppTests {
             #expect(document.undoManager?.undoActionName == "Format")
             document.undoManager?.undo()
             #expect(list.rowTextForTesting(1) == Self.spaced(1))
+            // Known at once, without reading the lines.
             #expect(document.problem == .notice(Self.formatNotice))
         }
 
@@ -2274,6 +2403,7 @@ extension AppTests {
             endEvent()
             document.undoManager?.undo()
             #expect(list.rowTextForTesting(1) == Self.spaced(1))
+            await window.undoNoticeCheckForTesting?.value
             #expect(document.problem == nil)
         }
 

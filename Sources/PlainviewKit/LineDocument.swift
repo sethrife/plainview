@@ -22,8 +22,12 @@ public struct LineDocument: Sendable {
 
     /// Whether every line reads the same bytes as the line of `other`, a complete list, of the same number, and there
     /// are as many: lines of `other` itself in place, lines of another file with the same bytes, such as the file a
-    /// save wrote from it, and new text that is the same. Line endings count, but for the last line's. Reads every
-    /// line not of `other` itself, comparing runs of a file's lines a block at a time.
+    /// save wrote from it, and new text that is the same. Reads every line not of `other` itself.
+    ///
+    /// A run of a file's lines is compared as one block, from its first line's start to the end of its last line's
+    /// text, so the line endings between its lines must match too, CRLF against LF included; the ending after a run's
+    /// last line, and after a line of new text, isn't compared. Lines that differ only in such an ending may read as
+    /// different, never the other way round.
     public func reads(_ other: LineList) -> Bool {
         precondition(other.isComplete, "Compare with a complete list.")
         guard count == other.count else { return false }

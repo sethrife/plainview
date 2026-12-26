@@ -123,6 +123,9 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
         item(menu, "Expand Record", #selector(DocumentWindowController.expandRecord(_:)))
         item(menu, "Collapse Record", #selector(DocumentWindowController.collapseRecord(_:)))
         item(menu, "Add Record Below", #selector(DocumentWindowController.addRecordBelow(_:)), "\r")
+        menu.addItem(.separator())
+        // Named for the work while it runs, such as Stop Format, and on only then.
+        item(menu, "Stop", #selector(DocumentWindowController.stopLineWork(_:)), ".")
         return menu
     }
 

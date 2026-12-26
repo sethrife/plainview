@@ -50,6 +50,9 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     public var onCollapseRequest: ((Int) -> Void)?
     /// Called for the Delete key with the selected lines. Nil does nothing.
     public var onDeleteRequest: ((IndexSet) -> Void)?
+    /// Escape in the table, not in a record, where it goes back to the table: true when it did something, such as
+    /// stopping Format. Otherwise the table has it.
+    public var onEscape: (() -> Bool)?
     /// Whether the user can't change records: the row's button and the keys expand, collapse and delete nothing, and
     /// no record's text can be typed in, such as while Format runs. `expand(line:)` and `collapse(line:)` still work.
     public var isReadOnly = false {
@@ -743,6 +746,8 @@ public enum ListKey: Sendable {
     case tab
     /// Delete or Forward Delete: delete the selected rows.
     case delete
+    /// Escape: whatever `RecordListView.onEscape` does, such as stopping Format.
+    case escape
 }
 
 /// The table, which copies whole lines and handles the Find menu and the keys for the list.
@@ -775,6 +780,7 @@ public final class RecordTable: NSTableView, NSMenuItemValidation {
         case 123: .left
         case 48: .tab
         case 51, 117: .delete
+        case 53: .escape
         default: nil
         }
         if modifiers.isEmpty, let key, handle(key: key) { return }

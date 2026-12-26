@@ -67,9 +67,10 @@ public final class Document: NSDocument {
         undoManager = BlockableUndoManager()
     }
 
-    /// Changes made so far, counted as edits: the count goes up with every change to the text or the lines, undo
-    /// included, but not with a save, which leaves the text as it was, nor with a reload.
-    var editCount: Int { counts.withLock { $0.edits } }
+    /// Counts changes to what the document holds: every change to the text or the lines, undo included
+    /// (`textDidChange()`, which changing lines goes through), a reload, and a change of encoding. Not a save, nor
+    /// anything that only asks for one, such as Try Again or Keep Mine, which count an edit but leave the text as it was.
+    private(set) var contentVersion = 0
 
     public nonisolated override var hasUnautosavedChanges: Bool { counts.withLock { $0.edits != $0.saved } }
     public nonisolated override var isDocumentEdited: Bool { hasUnautosavedChanges }
@@ -234,6 +235,7 @@ public final class Document: NSDocument {
         MainActor.assumeIsolated {
             self.lines = LineList(file: file)
             self.lineEdits = LineEdits()
+            self.contentVersion += 1
             self.loadedText = ""
             self.format = format
             self.counts.withLock { $0.saved = $0.edits }
@@ -248,6 +250,7 @@ public final class Document: NSDocument {
         MainActor.assumeIsolated {
             self.lines = nil
             self.lineEdits = LineEdits()
+            self.contentVersion += 1
             self.loadedText = text
             self.format = format
             self.counts.withLock { $0.saved = $0.edits }
@@ -594,6 +597,7 @@ public final class Document: NSDocument {
 
     /// Called by the window after every change to the text, including undo.
     func textDidChange() {
+        contentVersion += 1
         markEdited()
         scheduleSave()
     }
@@ -721,6 +725,8 @@ public final class Document: NSDocument {
     }
 
     public func convertToUTF8() {
+        // The bytes saved change, though the text doesn't. (Never in line mode, whose files are UTF-8 already.)
+        contentVersion += 1
         format.encoding = .utf8
         format.byteOrderMark = []
         diskText = nil

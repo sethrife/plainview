@@ -335,6 +335,7 @@ extension RecordListView {
     /// delete the selected lines (`onDeleteRequest`).
     func handle(_ key: ListKey) -> Bool {
         guard !isClosed else { return false }
+        if key == .escape { return onEscape?() ?? false }
         if key == .delete {
             guard !isReadOnly, let onDeleteRequest, !selectedLines.isEmpty else { return false }
             onDeleteRequest(selectedLines)
@@ -360,7 +361,7 @@ extension RecordListView {
             guard let record = records[line] else { return false }
             tableView.window?.makeFirstResponder(record.editor.textView)
             return true
-        case .delete:
+        case .delete, .escape:
             return false
         }
     }

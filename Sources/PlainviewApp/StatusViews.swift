@@ -33,6 +33,8 @@ final class WindowStatus {
     /// Work under way on every line, such as Format, with how far it has got ("Format… 42%"). Shown in place of
     /// `validity`.
     var work: String?
+    /// The name of the work under way, such as Format, for its stop button.
+    var workAction: String?
 
     var validity: String? {
         guard diagnostics != nil || isChecking else { return nil }
@@ -50,6 +52,7 @@ struct StatusBar: View {
     let status: WindowStatus
     let chooseType: (String) -> Void
     let showFirstProblem: () -> Void
+    let stopWork: () -> Void
 
     var body: some View {
         HStack(spacing: 14) {
@@ -57,6 +60,11 @@ struct StatusBar: View {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
                     Text(work).lineLimit(1)
+                    let stop = "Stop \(status.workAction ?? "")"
+                    Button(action: stopWork) { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.borderless)
+                        .help(stop)
+                        .accessibilityLabel(stop)
                 }
             } else if let validity = status.validity {
                 let noProblems = status.diagnostics?.isEmpty != false
