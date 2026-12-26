@@ -608,6 +608,21 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         tableView.scrollRowToVisible(row)
     }
 
+    /// Whether the selected row, the first of several, shows at least in part.
+    public var isSelectionVisible: Bool {
+        let row = tableView.selectedRow
+        return row >= 0 && tableView.rect(ofRow: row).intersects(tableView.visibleRect)
+    }
+
+    /// Scrolls so the selected row, the first of several, shows. Call after the list was resized: the table's height
+    /// follows the scroll view's until it is next tiled, which would leave the last rows out of reach.
+    public func scrollSelectionToVisible() {
+        let row = tableView.selectedRow
+        guard row >= 0 else { return }
+        tableView.tile()
+        tableView.scrollRowToVisible(row)
+    }
+
     /// The selected lines: each line once, though its record covers several rows.
     public var selectedLines: IndexSet {
         let selected = tableView.selectedRowIndexes

@@ -1617,7 +1617,16 @@ public final class DocumentWindowController: NSWindowController {
         status.isLarge = surface is LargeTextView
         status.problem = source.problem
         status.canConvertToUTF8 = source.format.encoding == .windowsCP1252
+        // The banner showing or going resizes the list: the selected row stays in view if it was, as after Format
+        // refused the last line, which it selects.
+        let list = surface as? RecordListView
+        let keepsSelection = list?.isSelectionVisible == true
+        let wasHidden = banner.isHidden
         banner.isHidden = source.problem == nil
+        if banner.isHidden != wasHidden, keepsSelection, let list {
+            window?.contentView?.layoutSubtreeIfNeeded()
+            list.scrollSelectionToVisible()
+        }
         refreshPosition()
     }
 

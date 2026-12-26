@@ -2763,6 +2763,19 @@ extension AppTests {
             #expect(await waitUntil { document.undoManager?.canUndo == false && document.undoManager?.canRedo == false })
         }
 
+        @Test func aNoticeKeepsTheSelectedRowInView() async throws {
+            let (document, window) = try open(Self.contents(clean: true))
+            let list = try await list(window)
+            let table = try #require(list.scrollView.documentView as? NSTableView)
+            window.window?.contentView?.layoutSubtreeIfNeeded()
+            list.select(line: list.lineCount - 1)
+            let row = table.selectedRow
+            #expect(table.visibleRect.contains(table.rect(ofRow: row)))
+            document.show(notice: "Line \(list.lineCount): Expected a key in double quotes.")
+            window.window?.contentView?.layoutSubtreeIfNeeded()
+            #expect(table.visibleRect.contains(table.rect(ofRow: row)))
+        }
+
         @Test func formatAndCommandsAreInTheListsMenus() async throws {
             _ = NSApplication.shared
             let (_, window) = try open(Self.contents(clean: true))
