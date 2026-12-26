@@ -122,6 +122,41 @@ private func values(_ text: String, _ parser: CSVParser = comma) -> [[String]] {
         }
     }
 
+    @Test func limitedRowStartsAgreeWithAFullScanAcrossChunks() {
+        var seed: UInt64 = 7
+        func next() -> UInt64 {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return seed >> 33
+        }
+        let long = String(repeating: "x", count: CSVParser.firstChunk - 3)
+        let pieces = ["a", ",", "\"", "\n", "\r", "\r\n", "\"\"", long, String(long.prefix(1500)), "\"" + long + "\"\n"]
+        for _ in 0..<150 {
+            let text = (0..<Int(next() % 16)).map { _ in pieces[Int(next() % UInt64(pieces.count))] }.joined() as NSString
+            let all = NSRange(location: 0, length: text.length)
+            let full = comma.scanRecordStarts(in: text, range: all, limit: .max)
+            for limit in [1, 2, 3, 7] {
+                #expect(comma.recordStarts(in: text, range: all, limit: limit) == Array(full.starts.prefix(limit)),
+                        "\(limit) \((text as String).debugDescription)")
+            }
+            // From a later row start to the end.
+            let from = full.starts[Int(next() % UInt64(full.starts.count))]
+            let rest = NSRange(location: from, length: text.length - from)
+            #expect(comma.recordStarts(in: text, range: rest, limit: 2)
+                    == Array(comma.recordStarts(in: text, range: rest, limit: .max).prefix(2)))
+        }
+    }
+
+    @Test func aScanSaysWhenARowDependsOnTextAfterIt() {
+        func scan(_ text: String, limit: Int = .max) -> RecordScan {
+            comma.scanRecordStarts(in: text as NSString, range: NSRange(location: 0, length: text.utf16.count), limit: limit)
+        }
+        #expect(scan("a\n\"b\"\nc\n") == RecordScan(starts: [0, 2, 6], readsPastEnds: false))
+        #expect(scan("a\n\"b\nc\n") == RecordScan(starts: [0, 2, 5], readsPastEnds: true))
+        #expect(scan("a\n\"b\nc\n", limit: 2) == RecordScan(starts: [0, 2], readsPastEnds: false))
+        let pastTheLimit = "\"" + String(repeating: "\n", count: CSVParser.quotedLineLimit + 1) + "\"\n"
+        #expect(scan(pastTheLimit).readsPastEnds)
+    }
+
     @Test func quotesFollowedByACombiningMarkAreStillDoubled() {
         #expect(comma.written("a\"\u{301}b") == "\"a\"\"\u{301}b\"")
         #expect(comma.written("\"\u{301}") == "\"\"\"\u{301}\"")

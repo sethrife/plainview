@@ -135,6 +135,29 @@ public protocol RecordFinder: Sendable {
     /// such as a quote not yet closed, is read as if the text ended there (a CSV quote is taken as never closed). A
     /// line break at the very end of `range` doesn't start another record.
     func recordStarts(in text: NSString, range: NSRange, limit: Int) -> [Int]
+    /// As `recordStarts(in:range:limit:)`, and whether where some record ends depends on text after it, such as a CSV
+    /// quote that's never closed, which an edit further on could close. Without that, an edit can't move a start
+    /// before it, so starts can be found again from the last one before an edit.
+    func scanRecordStarts(in text: NSString, range: NSRange, limit: Int) -> RecordScan
+}
+
+extension RecordFinder {
+    /// Not knowing, says that records can depend on text after them.
+    public func scanRecordStarts(in text: NSString, range: NSRange, limit: Int) -> RecordScan {
+        RecordScan(starts: recordStarts(in: text, range: range, limit: limit), readsPastEnds: true)
+    }
+}
+
+/// Where records start, from `RecordFinder.scanRecordStarts(in:range:limit:)`.
+public struct RecordScan: Sendable, Equatable {
+    public var starts: [Int]
+    /// Whether where some record ends depends on text after it, such as a CSV quote that's never closed.
+    public var readsPastEnds: Bool
+
+    public init(starts: [Int], readsPastEnds: Bool) {
+        self.starts = starts
+        self.readsPastEnds = readsPastEnds
+    }
 }
 
 /// Colors text for a bundle without a Tree-sitter grammar.

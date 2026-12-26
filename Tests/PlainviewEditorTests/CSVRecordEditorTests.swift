@@ -305,5 +305,118 @@ private final class CollapseSpy: RecordExpander, @unchecked Sendable {
             #expect(!(text.hasSuffix("\n") || text.hasSuffix("\r")), "\(text.debugDescription)")
         }
     }
+
+    // MARK: Line numbers and the header
+
+    @Test func linesAfterARowWithALoneCarriageReturnOrALineSeparatorCountItsLines() {
+        for text in ["id,name\n1,\"a\rb\"\n2,c\n", "id,name\n1,a\u{2028}b\n2,c\n", "id,name\n1,\"a\u{85}b\"\n2,c\n"] {
+            let fixture = CSVFixture(text)
+            fixture.records.toggle(line: 1)
+            #expect(fixture.records.savedText == text)
+            #expect(fixture.labels == [1, 2, nil, nil, 4, 5], "\(text.debugDescription)")
+            // Changed, it saves a line break where the lone "\r" was, and still counts two lines.
+            fixture.replace("id:   1", with: "id:   9")
+            #expect(fixture.labels == [1, 2, nil, nil, 4, 5], "\(text.debugDescription)")
+        }
+    }
+
+    @Test func linesAfterAnInvalidRowCountItAsOneLine() {
+        let fixture = CSVFixture()
+        fixture.records.toggle(line: 1)
+        fixture.replace("name:", with: "nome:")
+        #expect(fixture.labels == [1, 2, nil, nil, 3, 4])
+    }
+
+    @Test func rowsExpandWithTheLabelsOfAnExpandedHeader() {
+        let changed = CSVFixture("id,name\n1,2\n")
+        changed.records.toggle(line: 0)
+        changed.replace("2: name", with: "2: label")
+        changed.records.toggle(line: 2)
+        #expect(changed.textView.string == "1: id\n2: label\nid:    1\nlabel: 2\n")
+        // An invalid header gives the labels it had.
+        let invalid = CSVFixture("id,name\n1,2\n")
+        invalid.records.toggle(line: 0)
+        invalid.replace("2: name", with: "2 name")
+        invalid.records.toggle(line: 2)
+        #expect(invalid.textView.string == "1: id\n2 name\nid:   1\nname: 2\n")
+    }
+
+    @Test func theHeaderIsReadBeforeTheFirstExpandedRow() {
+        let fixture = CSVFixture("id,name\n1,2\n3,4\n")
+        fixture.records.toggle(line: 1)
+        fixture.records.toggle(line: 3)
+        #expect(fixture.textView.string == "id,name\nid:   1\nname: 2\nid:   3\nname: 4\n")
+    }
+
+    // MARK: Row starts kept up to date
+
+    /// Edits, expands, collapses and undoes at random, checking after each step that the row starts kept up to date
+    /// are the ones a full scan finds.
+    private func checkRowStartsAfterRandomEdits(pieces: [String], seed: UInt64, rounds: Int, steps: Int,
+                                                undoes: Bool) -> (fullScans: Int, steps: Int) {
+        var seed = seed
+        func next(_ bound: Int) -> Int {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return Int((seed >> 33) % UInt64(max(1, bound)))
+        }
+        var fullScans = 0
+        for round in 0..<rounds {
+            let text = (0..<(5 + next(30))).map { _ in pieces[next(pieces.count)] }.joined()
+            let fixture = CSVFixture(text)
+            fixture.records.rescanLimit = 2
+            _ = fixture.records.recordStarts()
+            for step in 0..<steps {
+                let length = (fixture.textView.string as NSString).length
+                switch next(10) {
+                case 0, 1:
+                    fixture.records.toggle(line: next(fixture.lineCount))
+                case 2 where undoes:
+                    fixture.textView.undoManager?.undo()
+                default:
+                    let location = next(length + 1)
+                    let range = NSRange(location: location, length: min(next(6), length - location))
+                    let replacement = (0..<next(3)).map { _ in pieces[next(pieces.count)] }.joined()
+                    fixture.textView.insertText(replacement, replacementRange: range)
+                }
+                RunLoop.current.run(until: Date())
+                let kept = fixture.records.recordStarts()
+                let scanned = fixture.records.recordStartsFromScratch()
+                #expect(kept == scanned, "round \(round) step \(step): \(fixture.textView.string.debugDescription)")
+                if kept != scanned { return (fullScans, 0) }
+            }
+            fullScans += fixture.records.fullScans
+        }
+        return (fullScans, rounds * steps)
+    }
+
+    @Test func rowStartsKeptUpToDateMatchAFullScan() {
+        let pieces = ["a", "b,c", ",", "\n", "\r", "\r\n", " ", "      ", "\"\"", "\"x\ny\"", "\"", "1,2\n", "\u{2028}"]
+        _ = checkRowStartsAfterRandomEdits(pieces: pieces, seed: 11, rounds: 30, steps: 40, undoes: true)
+    }
+
+    @Test func rowStartsAreFoundAgainFromBeforeTheEdit() {
+        // "\n" typed after a lone "\r" makes one line break of the two: the row start that was after the "\r" goes.
+        let fixture = CSVFixture("a\rb\nc\n")
+        #expect(fixture.records.recordStarts() == [0, 2, 4])
+        fixture.type("\n", at: 2)
+        #expect(fixture.records.recordStarts() == [0, 3, 5])
+        // Backspace at the start of an expanded row takes the row before into it.
+        let rows = CSVFixture("id,name\n1,2\n3,4\n5,6\n")
+        rows.records.toggle(line: 2)
+        #expect(rows.records.recordStarts() == [0, 8, 12, 28])
+        rows.delete(NSRange(location: 11, length: 1))
+        #expect(rows.records.recordStarts() == [0, 8, 27])
+        #expect(rows.records.recordStarts() == rows.records.recordStartsFromScratch())
+        #expect(rows.records.fullScans == 1)
+    }
+
+    @Test func rowStartsAreFoundAgainOnlyAroundEachEdit() {
+        // Without undo, which restores records, only the first scan of each round and edits made while a quote is never
+        // closed (collapsed rows write quotes, which later edits can cut) find every start again.
+        let pieces = ["a", "b,c", ",", "\n", "\r\n", " ", "      ", "1,2\n"]
+        let result = checkRowStartsAfterRandomEdits(pieces: pieces, seed: 5, rounds: 10, steps: 40, undoes: false)
+        #expect(result.steps == 400)
+        #expect(result.fullScans < 20, "\(result.fullScans) full scans")
+    }
 }
 

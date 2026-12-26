@@ -14,8 +14,20 @@ public final class RecordEditor {
     private var textView: NSTextView { controller.textView }
     public private(set) var records = ExpandedRecords()
     private var cached: FileText?
-    /// Where records start, outside expanded ones, worked out from `finder` when first needed after a change.
+    /// Where records start, outside expanded ones, worked out from `finder` when first needed, then kept up to date
+    /// after each edit by finding them again only around it. Nil when not known.
     private var starts: [Int]?
+    /// Whether, in `starts`, where some record ends depends on text after it, such as a CSV quote that's never closed.
+    /// An edit could then move a start before it, so `starts` is found again in full instead.
+    private var startsReadPastEnds = false
+    /// How many record starts each step of finding them again after an edit asks `finder` for.
+    var rescanLimit = 32
+    /// The edit `replace` made, whose starts it finds again once it has changed the records.
+    private var replacedEdit: (range: NSRange, delta: Int)?
+    /// How many times every record start was found from scratch, for tests.
+    private(set) var fullScans = 0
+    /// How many line breaks each expanded record keeps when saved, by its location. Kept until the next edit.
+    private var savedBreaks: [Int: Int] = [:]
     /// True while `replace` changes the text, which registers its own undo for the records.
     private var isReplacing = false
     /// True while expanding, collapsing or replacing the whole text changes the text.
@@ -53,7 +65,8 @@ public final class RecordEditor {
         self.controller = controller
         controller.onEdit = { [weak self] range, delta in
             guard let self else { return }
-            invalidate()
+            cached = nil
+            savedBreaks = [:]
             let string = textView.string as NSString
             records.joinsEditsAtEdges = expander?.editsAtEdgesJoin ?? false
             records.applyEdit(editedRange: range, delta: delta, in: string)
@@ -62,6 +75,12 @@ public final class RecordEditor {
                 records.takeInContinuationLines(after: range, in: string) {
                     expander.continuationIndent(context: $0.context, record: string.substring(with: $0.range))
                 }
+            }
+            if isReplacing {
+                // `replace` changes the records next, then finds the starts again around both.
+                replacedEdit = (range, delta)
+            } else {
+                updateStarts(after: range, delta: delta)
             }
             if removesRecords {
                 removesRecords = false
@@ -111,10 +130,11 @@ public final class RecordEditor {
         return try expander.collapse(text, context: context)
     }
 
-    /// Forgets what was worked out from the text: the file text and where records start.
+    /// Forgets what was worked out from the text: the file text, where records start and saved line breaks.
     private func invalidate() {
         cached = nil
         starts = nil
+        savedBreaks = [:]
     }
 
     /// Problems found in `file`, moved to the editor, and each expanded record's own problems.
@@ -178,56 +198,147 @@ public final class RecordEditor {
         records.fileLine(ofEditorLine: line, lines: controller.lines, savedLineBreaks: savedLineBreaks).line + 1
     }
 
-    /// How many line breaks an expanded record keeps when saved: none for JSONL, and those in quoted fields for CSV.
+    /// How many line breaks an expanded record keeps when saved: none for JSONL, and those in quoted fields for CSV,
+    /// counted as `LineIndex` counts lines. Works out only that record's saved line, once per edit.
     private func savedLineBreaks(_ record: ExpandedRecords.Record) -> Int {
         guard finder != nil else { return 0 }
-        let file = fileText
-        guard let piece = file.pieces.first(where: { $0.editor == record.range }) else { return 0 }
-        return (file.text as NSString).substring(with: piece.file).utf16.count { $0 == 0x0A }
+        if let known = savedBreaks[record.range.location] { return known }
+        let string = textView.string as NSString
+        let line = ExpandedRecords.savedLine(text: string.substring(with: record.range), original: record.original,
+                                             isChanged: records.isChanged(record, in: string)) {
+            try collapseText($0, context: record.context)
+        }
+        let breaks = LineIndex(line).count - 1
+        savedBreaks[record.range.location] = breaks
+        return breaks
     }
 
     // MARK: Where records are
 
     /// Sorted offsets where records start: those `finder` finds between expanded records, and each expanded record's start.
-    private func recordStarts() -> [Int] {
+    func recordStarts() -> [Int] {
         if let starts { return starts }
         guard let finder else { return [] }
-        let string = textView.string as NSString
+        fullScans += 1
+        let scan = scanStarts(in: textView.string as NSString, finder: finder, from: 0, limit: .max) { _ in nil }
+        starts = scan?.starts ?? []
+        startsReadPastEnds = scan?.readsPastEnds ?? true
+        return starts ?? []
+    }
+
+    /// Record starts found from scratch, for comparing with the ones kept up to date.
+    func recordStartsFromScratch() -> [Int] {
+        guard let finder else { return [] }
+        return scanStarts(in: textView.string as NSString, finder: finder, from: 0, limit: .max) { _ in nil }?.starts ?? []
+    }
+
+    /// Finds record starts from `anchor`, a record start outside expanded records, in steps of `limit` starts, until
+    /// the end of the text or until `stop` gives a value for a start found, which is kept. Nil when `anchor` is inside
+    /// an expanded record or the scan runs far past `giveUpAfter` without stopping.
+    private func scanStarts(in string: NSString, finder: any RecordFinder, from anchor: Int, limit: Int,
+                            giveUpAfter: Int = .max,
+                            stop: (Int) -> Int?) -> (starts: [Int], readsPastEnds: Bool, stoppedAt: Int?)? {
+        let expanded = records.records
+        var index = expanded.firstIndex { NSMaxRange($0.range) >= anchor } ?? expanded.count
+        if index < expanded.count, expanded[index].range.location < anchor { return nil }
         var found: [Int] = []
-        var cursor = 0
-        for record in records.records {
-            if record.range.location > cursor {
-                found += finder.recordStarts(in: string, range: NSRange(location: cursor, length: record.range.location - cursor),
-                                             limit: .max)
+        var readsPast = false
+        var cursor = anchor
+        while true {
+            if index < expanded.count, expanded[index].range.location <= cursor {
+                let record = expanded[index].range
+                found.append(record.location)
+                if let stopped = stop(record.location) { return (found, readsPast, stopped) }
+                cursor = Self.pastLineBreak(NSMaxRange(record), in: string)
+                index += 1
+                continue
             }
-            found.append(record.range.location)
-            cursor = Self.pastLineBreak(NSMaxRange(record.range), in: string)
+            let segmentEnd = index < expanded.count ? expanded[index].range.location : string.length
+            guard cursor < segmentEnd else { return (found, readsPast, nil) }
+            let scan = finder.scanRecordStarts(in: string, range: NSRange(location: cursor, length: segmentEnd - cursor),
+                                               limit: limit)
+            readsPast = readsPast || scan.readsPastEnds
+            // A step after the first starts at the last start the step before found.
+            for start in scan.starts where found.last != start {
+                found.append(start)
+                if let stopped = stop(start) { return (found, readsPast, stopped) }
+            }
+            if scan.starts.count < limit {
+                cursor = segmentEnd
+            } else {
+                // With at least two starts a step, the last is past the cursor.
+                guard let last = scan.starts.last, last <= giveUpAfter else { return nil }
+                cursor = last
+            }
         }
-        if cursor < string.length {
-            found += finder.recordStarts(in: string, range: NSRange(location: cursor, length: string.length - cursor), limit: .max)
+    }
+
+    /// Keeps `starts` up to date after `editedRange`, in the text as it is now, replaced text `delta` longer, and the
+    /// records changed to match. Starts before the edit stay, unless an expanded record now reaching the edit begins
+    /// earlier. From the last start before both, starts are found again until one matches a start after the edit,
+    /// moved by `delta`: from there the text and records are as before, so the rest are kept, moved.
+    /// Falls back to finding them all again, later, when a record's end could depend on text after it.
+    private func updateStarts(after editedRange: NSRange, delta: Int) {
+        // Taken out, so the list is changed in place rather than copied.
+        guard var list = starts else { return }
+        starts = nil
+        guard let finder, !startsReadPastEnds else { return }
+        let string = textView.string as NSString
+        let editEnd = NSMaxRange(editedRange)
+        var low = editedRange.location
+        for record in records.records where NSMaxRange(record.range) >= editedRange.location {
+            low = min(low, record.range.location)
         }
-        starts = found
-        return found
+        // Strictly before: whether a start right at the edit is still one depends on the edit, as when "\n" is typed
+        // after a "\r" that ended the line before.
+        let anchorIndex = Self.lastIndex(in: list, atOrBefore: low - 1)
+        let anchor = anchorIndex.map { list[$0] } ?? 0
+        let firstNew = anchorIndex ?? 0
+        let scan = scanStarts(in: string, finder: finder, from: anchor, limit: max(2, rescanLimit),
+                              giveUpAfter: editEnd + 65_536) { start in
+            guard start >= editEnd, let index = Self.lastIndex(in: list, atOrBefore: start - delta),
+                  list[index] == start - delta, index > (anchorIndex ?? -1) else { return nil }
+            return index
+        }
+        guard let scan else { return }
+        if let stopped = scan.stoppedAt {
+            if delta != 0, stopped + 1 < list.count {
+                list.withUnsafeMutableBufferPointer { buffer in
+                    for index in (stopped + 1)..<buffer.count { buffer[index] += delta }
+                }
+            }
+            list.replaceSubrange(firstNew...stopped, with: scan.starts)
+        } else {
+            list.replaceSubrange(firstNew..<list.count, with: scan.starts)
+        }
+        starts = list
+        startsReadPastEnds = scan.readsPastEnds
+    }
+
+    /// The index of the last of `sorted` at or before `offset`, or nil if none is.
+    private static func lastIndex(in sorted: [Int], atOrBefore offset: Int) -> Int? {
+        var low = 0, high = sorted.count
+        while low < high {
+            let middle = (low + high) / 2
+            if sorted[middle] <= offset { low = middle + 1 } else { high = middle }
+        }
+        return low > 0 ? low - 1 : nil
     }
 
     /// The start of the record containing `offset`.
     private func recordStart(containing offset: Int) -> Int? {
         let starts = recordStarts()
-        var low = 0, high = starts.count
-        while low < high {
-            let middle = (low + high) / 2
-            if starts[middle] <= offset { low = middle + 1 } else { high = middle }
-        }
-        return low > 0 ? starts[low - 1] : nil
+        return Self.lastIndex(in: starts, atOrBefore: offset).map { starts[$0] }
     }
 
     /// The text of the record containing the start of `line`, without its final line break, or nil for none.
     private func recordContent(ofLine line: Int) -> NSRange? {
         guard finder != nil else { return contentRange(ofLine: line) }
-        guard let start = recordStart(containing: controller.lines.starts[line]) else { return nil }
         let starts = recordStarts()
+        guard let index = Self.lastIndex(in: starts, atOrBefore: controller.lines.starts[line]) else { return nil }
+        let start = starts[index]
         let string = textView.string as NSString
-        var end = starts.first(where: { $0 > start }) ?? string.length
+        var end = index + 1 < starts.count ? starts[index + 1] : string.length
         if end > start, string.character(at: end - 1) == 0x0A { end -= 1 }
         if end > start, string.character(at: end - 1) == 0x0D { end -= 1 }
         // The empty line after the last line break belongs to no record.
@@ -243,20 +354,23 @@ public final class RecordEditor {
         return unit == 0x0A || unit == 0x0D ? offset + 1 : offset
     }
 
-    /// The first record as it will be saved, which gives a CSV file's labels.
-    private func headerText() -> String {
-        let file = savedText as NSString
-        guard file.length > 0 else { return "" }
-        if let finder {
-            let starts = finder.recordStarts(in: file, range: NSRange(location: 0, length: file.length), limit: 2)
-            var end = starts.count > 1 ? starts[1] : file.length
-            if end > 0, file.character(at: end - 1) == 0x0A { end -= 1 }
-            if end > 0, file.character(at: end - 1) == 0x0D { end -= 1 }
-            return file.substring(to: end)
+    /// The first record, which gives a CSV file's labels: an expanded one's original when unchanged or invalid, and
+    /// what it collapses to when valid; otherwise as it is in the text, found without reading further.
+    private func headerText(finder: any RecordFinder) -> String {
+        let string = textView.string as NSString
+        if let first = records.records.first, first.range.location == 0 {
+            guard records.isChanged(first, in: string), let expander,
+                  let line = try? expander.collapse(string.substring(with: first.range), context: first.context)
+            else { return first.original }
+            return line
         }
-        var contentsEnd = 0
-        file.getLineStart(nil, end: nil, contentsEnd: &contentsEnd, for: NSRange(location: 0, length: 0))
-        return file.substring(to: contentsEnd)
+        let length = records.records.first?.range.location ?? string.length
+        guard length > 0 else { return "" }
+        let starts = finder.recordStarts(in: string, range: NSRange(location: 0, length: length), limit: 2)
+        var end = starts.count > 1 ? starts[1] : length
+        if end > 0, string.character(at: end - 1) == 0x0A { end -= 1 }
+        if end > 0, string.character(at: end - 1) == 0x0D { end -= 1 }
+        return string.substring(to: end)
     }
 
     // MARK: Expanding and collapsing
@@ -294,9 +408,10 @@ public final class RecordEditor {
             onNotice?(Self.limitNotice)
             return
         }
-        // The first record is the header of a format with one, such as CSV: it and every record of other formats
-        // expand without labels.
-        var context = range.location == 0 ? RecordContext.none : expander.context(forHeader: headerText())
+        // The first record is the header of a format with one, such as CSV: it and every record of formats whose
+        // records are lines, such as JSONL, expand without labels.
+        var context = RecordContext.none
+        if range.location > 0, let finder { context = expander.context(forHeader: headerText(finder: finder)) }
         context.original = original
         let expanded: String
         do {
@@ -410,6 +525,7 @@ public final class RecordEditor {
         // NSTextView registers its own undo in `shouldChangeText`, after the action restoring the records
         // from before, which must come first. So ask first whether the text view would refuse the change.
         isReplacing = true
+        replacedEdit = nil
         defer { isReplacing = false }
         guard textView.isEditable, controller.allowsChange?([range]) ?? true else { return }
         let undo = textView.undoManager
@@ -421,7 +537,15 @@ public final class RecordEditor {
         textView.textStorage?.replaceCharacters(in: range, with: string)
         textView.didChangeText()
         update(&records)
-        invalidate()
+        cached = nil
+        savedBreaks = [:]
+        // The edit moved the records; with them changed too, the starts are found again around the edit.
+        if let edit = replacedEdit {
+            updateStarts(after: edit.range, delta: edit.delta)
+        } else {
+            starts = nil
+        }
+        replacedEdit = nil
         registerUndo(restoring: records)
         if let actionName { undo?.setActionName(actionName) }
         controller.onChange?()

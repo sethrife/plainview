@@ -155,7 +155,9 @@ public struct CSVParser: RecordFinder {
     }
 
     /// Where the row after the one starting at `start` starts, by the same rules as `readRow`, without reading values.
-    func nextRowStart(_ u: [UInt16], from start: Int, end: Int) -> Int {
+    /// `unclosed` is set for a quote that's never closed, whose row then depends on text after where it ends, and
+    /// `unclosedReachedEnd` when looking for its closing quote reached `end`.
+    func nextRowStart(_ u: [UInt16], from start: Int, end: Int, unclosed: inout Bool, unclosedReachedEnd: inout Bool) -> Int {
         var i = start
         while true {
             if i < end, u[i] == Self.quote {
@@ -185,6 +187,8 @@ public struct CSVParser: RecordFinder {
                     j += 1
                 }
                 guard closed else {
+                    unclosed = true
+                    if j >= end { unclosedReachedEnd = true }
                     return Self.pastLineBreak(in: u, at: Self.lineBreak(in: u, after: open, end: end), end: end)
                 }
                 i = j
@@ -199,20 +203,48 @@ public struct CSVParser: RecordFinder {
     }
 
     public func recordStarts(in text: NSString, range: NSRange, limit: Int) -> [Int] {
-        guard limit > 0 else { return [] }
-        var units = [UInt16](repeating: 0, count: range.length)
-        units.withUnsafeMutableBufferPointer { buffer in
-            if let base = buffer.baseAddress { text.getCharacters(base, range: range) }
+        scanRecordStarts(in: text, range: range, limit: limit).starts
+    }
+
+    /// Copies only as much of `range` as it reads: a small `limit` reads a little, starting with `firstChunk` units
+    /// and doubling. A row is only taken from a copy when reading it never needed text past the copy's end.
+    public func scanRecordStarts(in text: NSString, range: NSRange, limit: Int) -> RecordScan {
+        guard limit > 0 else { return RecordScan(starts: [], readsPastEnds: false) }
+        var units: [UInt16] = []
+        func copy(upTo count: Int) {
+            let old = units.count
+            units.append(contentsOf: repeatElement(0, count: count - old))
+            units.withUnsafeMutableBufferPointer { buffer in
+                if let base = buffer.baseAddress {
+                    text.getCharacters(base + old, range: NSRange(location: range.location + old, length: count - old))
+                }
+            }
         }
+        copy(upTo: limit == .max ? range.length : min(range.length, Self.firstChunk))
         var starts: [Int] = []
+        var readsPast = false
         var i = 0
         repeat {
             starts.append(range.location + i)
             if starts.count >= limit { break }
-            i = nextRowStart(units, from: i, end: units.count)
-        } while i < units.count
-        return starts
+            while true {
+                var unclosed = false, unclosedReachedEnd = false
+                let next = nextRowStart(units, from: i, end: units.count, unclosed: &unclosed,
+                                        unclosedReachedEnd: &unclosedReachedEnd)
+                if units.count < range.length, next >= units.count || unclosedReachedEnd {
+                    copy(upTo: min(range.length, units.count * 2))
+                    continue
+                }
+                readsPast = readsPast || unclosed
+                i = next
+                break
+            }
+        } while i < range.length
+        return RecordScan(starts: starts, readsPastEnds: readsPast)
     }
+
+    /// How many UTF-16 units a scan for a limited number of row starts copies first.
+    static let firstChunk = 4096
 
     /// The first line break after `index`, or `end`.
     static func lineBreak(in u: [UInt16], after index: Int, end: Int) -> Int {
