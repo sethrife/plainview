@@ -171,8 +171,9 @@ public final class RecordEditor {
     /// Forgets every record, after the text was replaced from disk.
     /// The caller must also clear the undo stack, as the window's reload does: undo would restore records that no longer exist.
     public func reset() {
+        let hadRecords = !records.isEmpty
         records = ExpandedRecords()
-        controller.expandedRangesDidChange()
+        if hadRecords { controller.expandedRangesDidChange() }
         invalidate()
         controller.onChange?()
     }
@@ -463,10 +464,11 @@ public final class RecordEditor {
         if !valid.isEmpty {
             let undo = textView.undoManager
             undo?.beginUndoGrouping()
-            // From the end, so the ranges of the records still to do stay right.
+            // From the end, so the ranges of the records still to do stay right. Colored once, after them all.
             for (record, line) in valid.reversed() {
-                replace(record.range, with: line, actionName: nil) { $0.remove(at: record.range.location) }
+                replace(record.range, with: line, actionName: nil, recolors: false) { $0.remove(at: record.range.location) }
             }
+            controller.expandedRangesDidChange()
             undo?.setActionName("Collapse All Records")
             undo?.endUndoGrouping()
         }
@@ -486,20 +488,26 @@ public final class RecordEditor {
 
     // MARK: Helpers
 
-    /// Before the user deletes or types over whole records, or, where edits at a record's edges join it (CSV), changes
-    /// text that sticks out of a record it meets, registers undo that brings the records back: undoing such a change
-    /// puts back a line break inside the record it joined, which following the edit can't take out again.
-    /// The text view asks before it registers its own undo, so this comes first, as in `replace`,
-    /// and the edit registers the records after it. Typing, which changes no text, still coalesces.
+    /// Before an edit whose undo can't bring the records back by following the edit, registers undo that does, and
+    /// has the edit register the records after it: one that deletes or types over whole records; text selected
+    /// across a record's start or end, whose undo would put back text and line breaks next to the record; and where
+    /// edits at a record's edges join it (CSV), a selection from outside up to an edge, or from inside up to an edge
+    /// over a line break, and typing at a record's start, which redo would otherwise follow as if typed before it.
+    /// The text view asks before it registers its own undo, so this comes first, as in `replace`.
+    /// Other typing and deleting inside a record, or at its end, still coalesces.
     private func willChange(_ range: NSRange) {
         guard !isReplacing else { return }
-        let joins = range.length > 0 && expander?.editsAtEdgesJoin == true
+        let joins = expander?.editsAtEdgesJoin == true
+        let rangeEnd = NSMaxRange(range)
         guard records.records.contains(where: {
             let start = $0.range.location, end = NSMaxRange($0.range)
-            if range.location <= start && end <= NSMaxRange(range) { return true }
-            guard joins else { return false }
-            return range.location < start && NSMaxRange(range) >= start
-                || range.location <= end && NSMaxRange(range) > end
+            if range.location <= start && end <= rangeEnd { return true }
+            guard range.length > 0 else { return joins && range.location == start }
+            if range.location < start && rangeEnd > start || range.location < end && rangeEnd > end { return true }
+            guard joins, range.location <= start && rangeEnd >= start || range.location <= end && rangeEnd >= end
+            else { return false }
+            if range.location < start || rangeEnd > end { return true }
+            return (textView.string as NSString).rangeOfCharacter(from: .newlines, options: [], range: range).location != NSNotFound
         }) else { return }
         textView.breakUndoCoalescing()
         registerUndo(restoring: records)
@@ -537,7 +545,8 @@ public final class RecordEditor {
 
     /// Replaces text and updates the records as one undo step. See "Undo" in the plan's background.
     /// A refused change does nothing and makes no undo step.
-    private func replace(_ range: NSRange, with string: String, actionName: String?,
+    /// Without `recolors`, the caller colors the text again once the records are done.
+    private func replace(_ range: NSRange, with string: String, actionName: String?, recolors: Bool = true,
                          then update: (inout ExpandedRecords) -> Void) {
         // NSTextView registers its own undo in `shouldChangeText`, after the action restoring the records
         // from before, which must come first. So ask first whether the text view would refuse the change.
@@ -555,7 +564,7 @@ public final class RecordEditor {
         textView.didChangeText()
         update(&records)
         // The text was colored while the records still had their old ranges.
-        controller.expandedRangesDidChange()
+        if recolors { controller.expandedRangesDidChange() }
         cached = nil
         savedBreaks = [:]
         // The edit moved the records; with them changed too, the starts are found again around the edit.
@@ -579,8 +588,10 @@ public final class RecordEditor {
         textView.undoManager?.registerUndo(withTarget: self) { editor in
             MainActor.assumeIsolated {
                 if !snapshot.isEmpty { editor.onRestore?(tag) }
+                // The text was colored with the records as they are: again only if their ranges change.
+                let recolors = !editor.records.records.elementsEqual(snapshot.records) { $0.range == $1.range }
                 editor.records = snapshot
-                editor.controller.expandedRangesDidChange()
+                if recolors { editor.controller.expandedRangesDidChange() }
                 editor.invalidate()
                 editor.registerUndo(restoring: snapshot, tag: tag)
                 editor.controller.onChange?()

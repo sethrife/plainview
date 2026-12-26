@@ -66,6 +66,17 @@ private final class CSVFixture {
     }
 }
 
+/// CSV's tokenizer, counting how many times it colors the text.
+private final class CountingTokenizer: Tokenizer, @unchecked Sendable {
+    let base = CSVLanguage.csv.tokenizer!
+    var count = 0
+
+    func tokens(in text: String, expanded: [NSRange]) -> [Token] {
+        count += 1
+        return base.tokens(in: text, expanded: expanded)
+    }
+}
+
 /// CSV's expander, noting every text it is asked to collapse.
 private final class CollapseSpy: RecordExpander, @unchecked Sendable {
     let base = CSVLanguage.csv.recordExpander!
@@ -482,6 +493,54 @@ private final class CollapseSpy: RecordExpander, @unchecked Sendable {
         #expect(fixture.color(of: "city:") == TokenColors.color(for: .key))
     }
 
+    @Test func collapsingAllRowsColorsTheTextOnceAfterTheEdits() {
+        let fixture = CSVFixture("id,city\n1,a\n2,b\n3,c\n")
+        fixture.colorsRows()
+        let tokenizer = CountingTokenizer()
+        fixture.editor.controller.tokenizer = tokenizer
+        for line in [3, 2, 1] { fixture.records.toggle(line: line) }
+        RunLoop.current.run(until: Date())
+        tokenizer.count = 0
+        #expect(fixture.records.collapseAll())
+        // Each edit colors the text as it happens, then once more with the rows collapsed.
+        #expect(tokenizer.count == 4)
+        #expect(fixture.textView.string == "id,city\n1,a\n2,b\n3,c\n")
+        #expect(fixture.color(of: "3") == TokenColors.color(for: .number))
+    }
+
+    @Test func undoAndRedoColorAgainOnlyWhenTheRowsChange() {
+        let fixture = CSVFixture("id,city\n42,x\n")
+        fixture.colorsRows()
+        let tokenizer = CountingTokenizer()
+        fixture.editor.controller.tokenizer = tokenizer
+        fixture.records.toggle(line: 1)
+        RunLoop.current.run(until: Date())
+        tokenizer.count = 0
+        // Undoing the edit takes the row out with it, so the rows put back are already the ones there.
+        fixture.textView.undoManager?.undo()
+        #expect(tokenizer.count == 1)
+        #expect(fixture.color(of: "42") == TokenColors.color(for: .number))
+        tokenizer.count = 0
+        // Redoing the edit leaves the line it replaced a plain row, which the rows put back then expand.
+        fixture.textView.undoManager?.redo()
+        #expect(tokenizer.count == 2)
+        #expect(fixture.color(of: "city:") == TokenColors.color(for: .key))
+    }
+
+    @Test func forgettingNoRowsDoesNotColorAgain() {
+        let fixture = CSVFixture("id,city\n42,x\n")
+        fixture.colorsRows()
+        let tokenizer = CountingTokenizer()
+        fixture.editor.controller.tokenizer = tokenizer
+        tokenizer.count = 0
+        fixture.records.reset()
+        #expect(tokenizer.count == 0)
+        fixture.records.toggle(line: 1)
+        tokenizer.count = 0
+        fixture.records.reset()
+        #expect(tokenizer.count == 1)
+    }
+
     // MARK: Undo at a row's edges
 
     /// Ends the current event, so the next change is its own undo step.
@@ -527,6 +586,13 @@ private final class CollapseSpy: RecordExpander, @unchecked Sendable {
                 $0.textView.insertText("Q\nR", replacementRange: NSRange(location: $0.records.records.records[0].range.location - 2,
                                                                            length: 3))
             }),
+            // From inside a row to its edge, over a line break: undo puts the line break back at the edge.
+            ("delete from inside to the end", 1, { $0.delete(($0.textView.string as NSString).range(of: "1\nname: 2")) }),
+            ("type over inside to the end", 1, { $0.replace("1\nname: 2", with: "Z") }),
+            ("delete from the start to inside", 1, { $0.delete(NSRange(location: $0.records.records.records[0].range.location, length: 9)) }),
+            ("type over the start to inside", 1, {
+                $0.textView.insertText("Z", replacementRange: NSRange(location: $0.records.records.records[0].range.location, length: 9))
+            }),
         ]
         for (name, line, edit) in edits {
             let fixture = CSVFixture(text)
@@ -545,6 +611,158 @@ private final class CollapseSpy: RecordExpander, @unchecked Sendable {
             let redone = (fixture.textView.string, fixture.records.records.records.map(\.range), fixture.records.savedText)
             #expect(redone == after, "redo \(name)")
         }
+    }
+
+    /// Types `string` at the selection, as a key press does.
+    private func key(_ string: String, _ fixture: CSVFixture) {
+        fixture.textView.insertText(string, replacementRange: fixture.textView.selectedRange())
+        endEvent()
+    }
+
+    /// The text, the records and the saved text.
+    private func state(_ fixture: CSVFixture) -> String {
+        "\(fixture.textView.string.debugDescription) \(fixture.records.records.records.map(\.range)) \(fixture.records.savedText.debugDescription)"
+    }
+
+    /// How many undo steps there are, undoing them all.
+    private func undoSteps(_ fixture: CSVFixture) -> Int {
+        var steps = 0
+        while fixture.textView.undoManager?.canUndo == true, steps < 20 {
+            fixture.textView.undoManager?.undo()
+            endEvent()
+            steps += 1
+        }
+        return steps
+    }
+
+    @Test func typingAtARowsStartThenReturnRedoesToTheSameRow() {
+        let fixture = CSVFixture("id,name\n1,2\n3,4\n")
+        fixture.records.toggle(line: 1)
+        endEvent()
+        fixture.textView.undoManager?.removeAllActions()
+        let before = state(fixture)
+        fixture.textView.setSelectedRange(NSRange(location: fixture.records.records.records[0].range.location, length: 0))
+        key("a", fixture)
+        let typed = state(fixture)
+        key("\n", fixture)
+        let after = state(fixture)
+        fixture.textView.undoManager?.undo()
+        endEvent()
+        fixture.textView.undoManager?.redo()
+        endEvent()
+        #expect(state(fixture) == after)
+        fixture.textView.undoManager?.undo()
+        endEvent()
+        #expect(state(fixture) == typed)
+        fixture.textView.undoManager?.undo()
+        endEvent()
+        #expect(state(fixture) == before)
+    }
+
+    @Test func keysInsideARowAndAtItsEndAreOneUndoStep() {
+        let text = "id,name\n1,2\n3,4\n"
+        let edits: [(name: String, edit: (CSVFixture) -> Void)] = [
+            ("typing inside", { fixture in
+                fixture.textView.setSelectedRange(NSRange(location: fixture.recordEnd - 1, length: 0))
+                for character in ["a", "b", "c"] { self.key(character, fixture) }
+            }),
+            ("typing at the end", { fixture in
+                fixture.textView.setSelectedRange(NSRange(location: fixture.recordEnd, length: 0))
+                for character in ["a", "b", "c"] { self.key(character, fixture) }
+            }),
+            ("backspace at the end", { fixture in
+                fixture.textView.setSelectedRange(NSRange(location: fixture.recordEnd, length: 0))
+                for _ in 0..<2 {
+                    fixture.textView.deleteBackward(nil)
+                    self.endEvent()
+                }
+            }),
+        ]
+        for (name, edit) in edits {
+            let fixture = CSVFixture(text)
+            fixture.records.toggle(line: 1)
+            endEvent()
+            fixture.textView.undoManager?.removeAllActions()
+            let before = state(fixture)
+            edit(fixture)
+            #expect(undoSteps(fixture) == 1, "\(name)")
+            #expect(state(fixture) == before, "\(name)")
+        }
+    }
+
+    /// Random key presses and selections at expanded rows' edges, with a fixed seed: undoing them all brings back the
+    /// text and rows from before, and redoing them all those from after.
+    @Test func undoingAndRedoingKeysAtRowsEdgesRestoresTheRows() {
+        var seed: UInt64 = 7
+        func next(_ bound: Int) -> Int {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return Int((seed >> 33) % UInt64(max(1, bound)))
+        }
+        func caret(_ fixture: CSVFixture, _ offset: Int) {
+            fixture.textView.setSelectedRange(NSRange(location: offset, length: 0))
+        }
+        var failures: [String] = []
+        for round in 0..<150 {
+            let fixture = CSVFixture("id,name\n1,2\n3,\"a\nb\"\n5,6\n7,8\n")
+            fixture.records.toggle(line: 1 + next(3))
+            endEvent()
+            if next(2) == 0 {
+                fixture.records.toggle(line: fixture.lineCount - 2)
+                endEvent()
+            }
+            let before = state(fixture)
+            fixture.textView.undoManager?.removeAllActions()
+            var log: [String] = []
+            for _ in 0..<8 {
+                let ranges = fixture.records.records.records.map(\.range)
+                guard !ranges.isEmpty else { break }
+                let row = ranges[next(ranges.count)]
+                let length = (fixture.textView.string as NSString).length
+                switch next(7) {
+                case 0:
+                    guard row.location > 0 else { break }
+                    log.append("backspace at \(row.location)")
+                    caret(fixture, row.location)
+                    fixture.textView.deleteBackward(nil)
+                case 1:
+                    log.append("backspace")
+                    fixture.textView.deleteBackward(nil)
+                case 2:
+                    guard NSMaxRange(row) < length else { break }
+                    log.append("delete at \(NSMaxRange(row))")
+                    caret(fixture, NSMaxRange(row))
+                    fixture.textView.deleteForward(nil)
+                case 3:
+                    log.append("delete")
+                    if fixture.textView.selectedRange().location < length { fixture.textView.deleteForward(nil) }
+                case 4:
+                    let character = ["x", " ", "\n", ","][next(4)]
+                    log.append("key \(character.debugDescription)")
+                    fixture.textView.insertText(character, replacementRange: fixture.textView.selectedRange())
+                case 5:
+                    let edge = next(2) == 0 ? row.location : NSMaxRange(row)
+                    let from = max(0, edge - next(3)), to = min(length, edge + next(3))
+                    log.append("select \(from)..<\(to)")
+                    fixture.textView.setSelectedRange(NSRange(location: from, length: to - from))
+                default:
+                    log.append("caret at the end")
+                    caret(fixture, NSMaxRange(row))
+                }
+                endEvent()
+            }
+            let after = state(fixture)
+            _ = undoSteps(fixture)
+            guard state(fixture) == before else {
+                failures.append("round \(round) undo: \(state(fixture))\n want \(before)\n \(log)")
+                continue
+            }
+            while fixture.textView.undoManager?.canRedo == true {
+                fixture.textView.undoManager?.redo()
+                endEvent()
+            }
+            if state(fixture) != after { failures.append("round \(round) redo: \(state(fixture))\n want \(after)\n \(log)") }
+        }
+        #expect(failures.isEmpty, "\(failures.prefix(3).joined(separator: "\n"))")
     }
 
     // MARK: Rows that start with spaces
