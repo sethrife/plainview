@@ -284,8 +284,10 @@ public final class Document: NSDocument {
     /// Behind a lock: saves, which write the settings to the file, may run away from the main thread.
     private nonisolated let separatorSettings = Mutex(SeparatorSettings())
     /// The separator the file's text suggests, for one type, worked out once each time the file is read (see
-    /// `loadedText`), so it doesn't change while the user types.
+    /// `loadedText`), so it doesn't change while the user types, nor in line mode when a save maps another file.
     private var guessedSeparator: (typeID: String, value: Character?)?
+    /// A file about to be mapped in line mode, whose start the separator is guessed from while its list is made.
+    private var fileBeingMapped: LineFile?
 
     var separatorSettingsValue: SeparatorSettings { separatorSettings.withLock { $0 } }
 
@@ -314,11 +316,36 @@ public final class Document: NSDocument {
         if let cached = guessedSeparator, cached.typeID == bundle.info.id {
             guessed = cached.value
         } else {
-            guessed = choice.guessedSeparator(in: String(loadedText.prefix(65_536)))
+            guessed = choice.guessedSeparator(in: separatorSample)
             guessedSeparator = (bundle.info.id, guessed)
         }
         return choice.configured(separator: settings.separator?.first ?? guessed ?? choice.defaultSeparator,
                                  firstRowIsHeader: settings.firstRowIsHeader)
+    }
+
+    /// The start of the text the separator is guessed from: in line mode, the first 64 KB of the mapped file, read as
+    /// UTF-8 up to its last whole character; otherwise the first 64K characters of the text as read.
+    private var separatorSample: String {
+        guard let file = fileBeingMapped ?? lines?.file else { return String(loadedText.prefix(65_536)) }
+        var end = min(file.data.count, file.bodyStart + 65_536)
+        if end < file.data.count {
+            // Back to the start of a character cut at the end.
+            while end > file.bodyStart, file.data[end] & 0xC0 == 0x80 { end -= 1 }
+        }
+        return String(decoding: file.data[file.bodyStart..<end], as: UTF8.self)
+    }
+
+    /// The row scanner of this document's type, with its separator, for its lines in line mode: nil for a type whose
+    /// records are lines, such as JSONL.
+    var rowScanner: (any RowScanner)? { bundle?.recordFinder?.rowScanner }
+
+    /// A new list of `file` to scan, with the row scanner its type and settings give, the separator guessed from the
+    /// file's start when not chosen. Forgets an earlier guess, as reading a file does.
+    private func newList(of file: LineFile) -> LineList {
+        guessedSeparator = nil
+        fileBeingMapped = file
+        defer { fileBeingMapped = nil }
+        return LineList(file: file, scanner: rowScanner)
     }
 
     nonisolated static func readSeparatorSettings(from url: URL) -> SeparatorSettings? {
@@ -388,10 +415,10 @@ public final class Document: NSDocument {
             return
         }
         MainActor.assumeIsolated {
-            self.lines = LineList(file: file)
+            self.loadedText = ""
+            self.lines = self.newList(of: file)
             self.lineEdits = LineEdits()
             self.contentVersion += 1
-            self.loadedText = ""
             self.format = format
             self.counts.withLock { $0.saved = $0.edits }
             self.diskText = nil
@@ -446,10 +473,10 @@ public final class Document: NSDocument {
         guard !isLineMode, let url = fileURL, !hasUnautosavedChanges, problem != .changedOnDisk,
               mayUseLineMode(at: url, size: Self.fileSize(of: url)),
               let file = try? LineFile(cloneOf: url), let format = lineFormat(for: file, at: url) else { return false }
-        lines = LineList(file: file)
+        loadedText = ""
+        lines = newList(of: file)
         lineEdits = LineEdits()
         contentVersion += 1
-        loadedText = ""
         self.format = format
         diskText = nil
         isDiskUnknown = false
@@ -476,8 +503,44 @@ public final class Document: NSDocument {
 
     /// The window's scan of `lines` has finished: keep the complete list, which saving needs.
     func linesScanned(_ scanned: LineList) {
-        guard let lines, scanned.file.id == lines.file.id, scanned.isComplete, !lines.isComplete else { return }
+        guard let lines, scanned.file.id == lines.file.id, scanned.scansAlike(lines), scanned.isComplete,
+              !lines.isComplete else { return }
         self.lines = scanned
+    }
+
+    /// Finds the rows of the mapped file again with the row scanner the type and settings give now, such as after a
+    /// change of separator, which moves where CSV rows end. Only with nothing to save: the changes, and any save under
+    /// way, would read rows of the old list. False, changing nothing, otherwise, or when the rows are already found
+    /// that way. The window scans the new list.
+    @discardableResult
+    func rescanLines() -> Bool {
+        guard let lines, !linesMatchScanner, !hasUnautosavedChanges, lineEdits.isEmpty, !isWritingLines else { return false }
+        self.lines = LineList(file: lines.file, scanner: rowScanner)
+        lineMoves += 1
+        contentVersion += 1
+        return true
+    }
+
+    /// Whether the document's rows are found as its type and settings say now (`rowScanner`).
+    var linesMatchScanner: Bool {
+        guard let lines else { return true }
+        return lines.scansAlike(LineList(file: lines.file, scanner: rowScanner))
+    }
+
+    /// Puts back lines and changes kept from before, or new lines read another way, such as undo of a separator
+    /// change, which brings back the rows as the old separator found them, with the changes that read them: lists
+    /// scanned two ways never mix. With `lines` of the file mapped now and no changes, the document matches it as it
+    /// did; lines of another file, such as one written by Convert Separator or mapped before a save since, are saved.
+    func restoreLines(_ lines: LineList, edits: LineEdits) {
+        guard self.lines != nil else { return }
+        precondition(lines.isComplete || edits.isAligned, "Delete or add lines once the file is scanned.")
+        let sameFile = lines.file.id == self.lines?.file.id
+        self.lines = lines
+        lineEdits = edits
+        lineMoves += 1
+        // The disk holds another file: whatever it holds, these lines are written over it.
+        if !sameFile { isDiskUnknown = true }
+        lineEditsDidChange()
     }
 
     // MARK: Line mode changes
@@ -514,7 +577,8 @@ public final class Document: NSDocument {
             return list.keepsCarriageReturn(ofLine: at)
         } ?? false
         if !keepsCR { while text.utf8.last == 0x0D { text.removeLast() } }
-        lineEdits.replace(line: line, with: text, original: lineEdits.original(ofLine: line, in: lines), mayEndInCR: keepsCR)
+        lineEdits.replace(line: line, with: text, original: lineEdits.original(ofLine: line, in: lines), mayEndInCR: keepsCR,
+                          mayHoldLineBreaks: lines.scanner != nil)
         lineEditsDidChange()
     }
 
@@ -605,7 +669,7 @@ public final class Document: NSDocument {
         // Expanded records are on document lines, which deleted and added lines make other than the file's.
         let count = lineEdits.count(in: lines)
         let expanded = (expandedLinesSource?() ?? [:]).filter { line, _ in line < count }
-        for (line, text) in expanded { edits.set(line: line, to: text) }
+        for (line, text) in expanded { edits.set(line: line, to: text, mayHoldLineBreaks: lines.scanner != nil) }
         return (edits, expanded)
     }
 
@@ -698,12 +762,15 @@ public final class Document: NSDocument {
         }
         let date = Self.modificationDate(of: url)
         var saved: LineList
+        // The rows are found as the list written found them.
+        let scanner = snapshot.lines.scanner
         if file.data.count == output.size, Int(output.starts[0]) == file.bodyStart,
-           writtenDate == nil || date == nil || writtenDate == date {
-            saved = LineList(file: file, starts: output.starts, endings: output.endings)
+           writtenDate == nil || date == nil || writtenDate == date, !output.needsRescan {
+            saved = LineList(file: file, starts: output.starts, endings: output.endings, spans: output.spans ?? [],
+                             scanner: scanner)
         } else {
-            // Changed again since it was written: scan it.
-            saved = LineList(file: file)
+            // Changed again since it was written, or in row mode written where rows may read otherwise: scan it.
+            saved = LineList(file: file, scanner: scanner)
             saved.scanAll()
         }
         let left: LineEdits
@@ -830,9 +897,11 @@ public final class Document: NSDocument {
                 // undone while it was written may leave nothing to save.
                 if snapshot != nil { self.linesMayMatchDisk() }
             } else {
-                if let snapshot, let lines = self.lines, lines.file.id != snapshot.lines.file.id {
+                if let snapshot, let lines = self.lines,
+                   lines.file.id != snapshot.lines.file.id || !lines.scansAlike(snapshot.lines) {
                     // Another save replaced the mapped file after this one started, such as an autosave under way when
-                    // a Save As began: the changes left are relative to that file, not this one. Save them again here.
+                    // a Save As began, or undo put back another list (`restoreLines(_:edits:)`): the changes left are
+                    // relative to that list, not this one. Save them again here.
                     self.markEdited()
                     self.saveNow()
                 } else {

@@ -344,11 +344,13 @@ extension AppTests {
             #expect(window.surface.textView.string == "a,b\n1,2\n")
         }
 
-        @Test func largeCSVFilesKeepTheSimplifiedViewForNow() throws {
+        /// Since stage 2, large CSV files open in the record list (more in `LargeCSVTests`).
+        @Test func largeCSVFilesOpenAsTheList() throws {
             let row = String(repeating: "x", count: 99) + "\n"
             let (_, window) = try open("h\n" + String(repeating: row, count: 52_000), name: "large.csv")
-            #expect(window.status.isLarge)
-            #expect(window.status.separator == nil)
+            #expect(window.surface is RecordListView)
+            #expect(!window.status.isLarge)
+            #expect(window.status.separator == ",")
         }
 
         @Test func otherSeparatorsAreOneCharacter() {

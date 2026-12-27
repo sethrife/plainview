@@ -99,7 +99,7 @@ extension DocumentWindowController {
             }
         }
         if refused.atLimit { show(notice: RecordListView.limitNotice) } else if refused.any { NSSound.beep() }
-        list.edits = source.lineEdits
+        showLineEdits(in: list)
         recheck(lines: collapsed.map(\.line))
         if !restored.isEmpty {
             let undo = source.undoManager
@@ -139,9 +139,23 @@ extension DocumentWindowController {
     /// A collapse changed a line: the document keeps the change, and the line is checked again.
     func lineChanged(_ line: Int, to text: String) {
         source.replaceLine(line, with: text)
-        (surface as? RecordListView)?.edits = source.lineEdits
+        if let list = surface as? RecordListView { showLineEdits(in: list) }
         recheck(lines: [line])
         if source.isPlainviewDraft { synchronizeWindowTitleWithDocumentName() }
+    }
+
+    /// Gives the list the document's changes, made in place: in row mode a row may now hold more or fewer line breaks,
+    /// and the window's problems after it then name the file lines their rows start on now, as the list's own do.
+    /// Set before the window's problems are checked again (`recheck(lines:)`), which the list would move once more.
+    func showLineEdits(in list: RecordListView) {
+        guard list.lines.scanner != nil, !lineProblems.isEmpty, list.edits != source.lineEdits else {
+            list.edits = source.lineEdits
+            return
+        }
+        let before = list.fileLines
+        list.edits = source.lineEdits
+        lineProblems = LineMove().move(lineProblems, from: before, to: list.fileLines).problems
+        status.diagnostics = lineProblems.map(\.diagnostic)
     }
 
     /// A problem from expanding or collapsing a record in the list: held while collapsing several, otherwise shown
@@ -153,8 +167,10 @@ extension DocumentWindowController {
         }
         NSSound.beep()
         guard let list = surface as? RecordListView, let number = Self.lineNumber(in: problem.message) else { return }
-        list.select(line: number - 1)
-        guard let record = list.expandedRecord(ofLine: number - 1) else {
+        // The message names a file line: the row holding it, in row mode, where rows can span lines.
+        let line = list.line(containingFileLine: number - 1)
+        list.select(line: line)
+        guard let record = list.expandedRecord(ofLine: line) else {
             window?.makeFirstResponder(list.focusView)
             return
         }

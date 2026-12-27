@@ -44,7 +44,7 @@ private struct Generator {
         #expect(CSVLanguage.csv.recordFinder != nil)
         #expect(CSVLanguage.csv.tokenizer != nil)
         #expect(CSVLanguage.csv.separatorChoice != nil)
-        #expect(!CSVLanguage.csv.canUseRecordList)
+        #expect(CSVLanguage.csv.canUseRecordList)
     }
 
     @Test func onlyCSVGuessesItsSeparator() {

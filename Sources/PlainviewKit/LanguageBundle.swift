@@ -24,9 +24,11 @@ extension LanguageBundle {
     public var tokenizer: (any Tokenizer)? { nil }
     public var separatorChoice: (any SeparatorChoice)? { nil }
 
-    /// Whether large files of this type open as a record list. Records that can span lines, such as CSV rows, need a
-    /// scan that follows quotes, which the list doesn't have yet.
-    public var canUseRecordList: Bool { recordExpander != nil && recordFinder == nil }
+    /// Whether large files of this type open as a record list: records on one line each, or records that can span
+    /// lines, such as CSV rows, found in the file's bytes by the finder's row scanner (`RecordFinder.rowScanner`).
+    public var canUseRecordList: Bool {
+        recordExpander != nil && (recordFinder == nil || recordFinder?.rowScanner != nil)
+    }
 }
 
 public struct BundleInfo: Sendable, Hashable, Identifiable {

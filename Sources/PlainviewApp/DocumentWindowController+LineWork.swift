@@ -11,7 +11,7 @@ extension DocumentWindowController {
 
     /// Changes every line as Format would, with `change`, which a test may hold up.
     func changeEveryLineForTesting(actionName: String, _ change: @escaping @Sendable (String) throws -> String) async {
-        await changeEveryLine(actionName: actionName, change)
+        await changeEveryLine(actionName: actionName, change: change)
     }
     #endif
 
@@ -27,7 +27,15 @@ extension DocumentWindowController {
     /// the undo step's redo, which keeps the lines it takes out. The undo step keeps only their digest, to tell whether
     /// undoing takes out changes made since. Closing the window, reloading, changing the type and stopping it end the
     /// work (`endLineWork()`), and a result for a document changed since it started is dropped, with a notice.
-    func changeEveryLine(actionName: String, _ change: @escaping @Sendable (String) throws -> String) async {
+    ///
+    /// Lines `isBlank` says are blank are left out (`LineTransform`). In row mode the new file's rows are found as
+    /// `scanner`, or the document's scanner, reads them: from what was written, or by scanning it again where that
+    /// may not be what a scan finds (`LineFileWriter.Output.needsRescan`). `apply`, when given, applies the new lines
+    /// instead of the undo step that reads them as changes, such as for Convert Separator, whose new rows are found
+    /// with another scanner and can't be changes to the old ones.
+    func changeEveryLine(actionName: String, isBlank: @escaping @Sendable (String) -> Bool = LineChecker.isBlank,
+                         scanner newScanner: (any RowScanner)? = nil, apply: ((_ new: LineList) -> Void)? = nil,
+                         change: @escaping @Sendable (String) throws -> String) async {
         guard let list = surface as? RecordListView, canChangeLines(in: list), let lines = source.lines else { return }
         if let problem = firstRecordProblem(in: list) {
             showRecordProblem(problem)
@@ -35,8 +43,11 @@ extension DocumentWindowController {
         }
         let before = source.lineEdits
         var edits = before
-        for (line, saved) in list.expandedSavedLines() { edits.set(line: line, to: saved) }
+        for (line, saved) in list.expandedSavedLines() {
+            edits.set(line: line, to: saved, mayHoldLineBreaks: lines.scanner != nil)
+        }
         let document = LineDocument(lines: lines, edits: edits)
+        let scanner = newScanner ?? lines.scanner
         let version = source.contentVersion
         if !Self.hasSweptFormatFolder {
             Self.hasSweptFormatFolder = true
@@ -62,14 +73,20 @@ extension DocumentWindowController {
                     let output = try LineTransform.write(document, to: url, progress: { share in
                         // In order, before the result, which comes back on the main queue too.
                         DispatchQueue.main.async { MainActor.assumeIsolated { self?.showProgress(share, of: run) } }
-                    }, isCancelled: isCancelled, change: change)
+                    }, isCancelled: isCancelled, isBlank: isBlank, change: change)
                     // Mapped from a clone, which is deleted, as `url` is, so the lines live only as long as they are read.
                     let file = try LineFile(cloneOf: url)
                     guard file.data.count == output.size, Int(output.starts[0]) == file.bodyStart,
                           let digest = output.digest else {
                         throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: url.path])
                     }
-                    return (LineList(file: file, starts: output.starts, endings: output.endings), digest)
+                    guard !output.needsRescan else {
+                        var scanned = LineList(file: file, scanner: scanner)
+                        scanned.scanAll()
+                        return (scanned, digest)
+                    }
+                    return (LineList(file: file, starts: output.starts, endings: output.endings, spans: output.spans ?? [],
+                                     scanner: scanner), digest)
                 }
             }
         }
@@ -89,6 +106,8 @@ extension DocumentWindowController {
             return
         }
         switch result {
+        case .success(let (new, _)) where apply != nil:
+            apply?(new)
         case .success(let (new, digest)):
             let count = source.lineEdits.count(in: now)
             let selected = list.selectedLine
@@ -191,18 +210,20 @@ extension DocumentWindowController {
 
     /// The problem of the first expanded record that was changed and can't be collapsed, named with its line, as
     /// collapsing it would show it.
-    private func firstRecordProblem(in list: RecordListView) -> Diagnostic? {
+    func firstRecordProblem(in list: RecordListView) -> Diagnostic? {
         guard let expander = list.expander else { return nil }
         for line in list.expandedLines {
             guard let record = list.expandedRecord(ofLine: line), record.isChanged,
                   !RecordListView.isEmptyRecord(record.text) else { continue }
+            // Named with the file line its row starts on: the row itself without a scanner.
+            let number = list.fileLine(ofLine: line) + 1
             do {
-                _ = try expander.collapse(record.text)
+                _ = try expander.collapse(record.text, context: record.context)
             } catch let problem as Diagnostic {
-                return Diagnostic(range: problem.range, severity: problem.severity, message: "Line \(line + 1): \(problem.message)")
+                return Diagnostic(range: problem.range, severity: problem.severity, message: "Line \(number): \(problem.message)")
             } catch {
                 return Diagnostic(range: NSRange(location: 0, length: (record.text as NSString).length),
-                                  message: "Line \(line + 1): \(error.localizedDescription)")
+                                  message: "Line \(number): \(error.localizedDescription)")
             }
         }
         return nil
@@ -218,6 +239,30 @@ extension DocumentWindowController {
         return .later { isCancelled in
             guard let now = document.digest(isCancelled: isCancelled) else { return nil }
             return now == digest ? nil : notice
+        }
+    }
+
+    /// `notice` if the document doesn't read as `expected` does: an expanded record is changed, known at once, or its
+    /// rows read otherwise, which reads both in the background, scanning first a list not yet scanned to the end. For
+    /// undo that puts back a whole list, such as a change of separator's, to say it takes out changes made since.
+    /// Rows are compared one by one: `expected` must find rows as the document does, with the same scanner.
+    func notice(ifNotReading expected: LineDocument, _ notice: String) -> Notice? {
+        guard let list = surface as? RecordListView, let lines = source.lines else { return nil }
+        if !list.expandedSavedLines().isEmpty { return .now(notice) }
+        let document = LineDocument(lines: lines, edits: source.lineEdits)
+        if document.lines == expected.lines, document.edits == expected.edits { return nil }
+        return .later { isCancelled in
+            /// The document, its lines scanned to the end if they weren't: only changes that add or delete rows need
+            /// that, and none was made before the scan ended.
+            func complete(_ document: LineDocument) -> LineDocument {
+                guard !document.lines.isComplete else { return document }
+                var lines = document.lines
+                lines.scanAll()
+                return LineDocument(lines: lines, edits: document.edits)
+            }
+            guard let now = complete(document).digest(isCancelled: isCancelled),
+                  let then = complete(expected).digest(isCancelled: isCancelled) else { return nil }
+            return now == then ? nil : notice
         }
     }
 
@@ -241,7 +286,7 @@ extension DocumentWindowController {
 
     func run(_ command: BundleCommand) async {
         if surface is RecordListView {
-            if let change = command.lineChange { await changeEveryLine(actionName: command.title, change) }
+            if let change = command.lineChange { await changeEveryLine(actionName: command.title, change: change) }
             return
         }
         await transform(actionName: command.title, selectionOnly: command.scope == .selection, command.run)
