@@ -531,3 +531,23 @@ extension RowModeTests {
         #expect(rowTime / plainTime < 1.6, "row mode \(rowTime), without a scanner \(plainTime)")
     }
 }
+
+extension RowModeTests {
+    @Test func withoutAScannerOrQuotesNeverClosedASaveNeedsNoScan() throws {
+        var plain = LineList(file: try LineFile(data: Data("a\n\"b\n".utf8)))
+        plain.scanAll()
+        let url = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        var edits = LineEdits()
+        edits.insert(["\"x"], at: 1)
+        #expect(try !LineFileWriter.write(plain, edits: edits, to: url).needsRescan)
+        #expect(try !LineTransform.write(LineDocument(lines: plain), to: url) { $0 + "\"" }.needsRescan)
+        let rows = try list("a\nb\\\nc\n")
+        #expect(!rows.readsPastEnds)
+        edits = LineEdits()
+        edits.insert(["p\\\nq"], at: 1, mayHoldLineBreaks: true)
+        #expect(try !LineFileWriter.write(rows, edits: edits, to: url).needsRescan)
+        edits.insert(["p\nq"], at: 1, mayHoldLineBreaks: true)   // two rows, as the scanner reads it
+        #expect(try LineFileWriter.write(rows, edits: edits, to: url).needsRescan)
+    }
+}

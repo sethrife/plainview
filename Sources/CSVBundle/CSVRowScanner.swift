@@ -22,7 +22,7 @@ struct CSVRowScanner: RowScanner {
         var rowStart = start
         var row = 0
         while rowStart < end {
-            let (next, extra, ending) = nextRow(b, from: rowStart, end: end)
+            let (next, extra, ending) = nextRow(b, from: rowStart, end: end, readsPast: &scan.readsPastEnds)
             if extra > 0 { scan.spans.append(RowSpan(row: row, extraLines: extra)) }
             guard let ending else {   // the last row, without a line break
                 scan.end = end
@@ -39,8 +39,10 @@ struct CSVRowScanner: RowScanner {
     }
 
     /// Where the row starting at `start` ends: the next row's start, the line breaks inside the row, and the kind of
-    /// line break that ended it, or nil when it ran to `end`.
-    private func nextRow(_ b: UnsafePointer<UInt8>, from start: Int, end: Int) -> (Int, Int, LineEndings?) {
+    /// line break that ended it, or nil when it ran to `end`. Sets `readsPast` for a quote never closed, whose row's end
+    /// depends on the bytes after it.
+    private func nextRow(_ b: UnsafePointer<UInt8>, from start: Int, end: Int,
+                         readsPast: inout Bool) -> (Int, Int, LineEndings?) {
         let first = separator[0]
         let width = separator.count
         var i = start
@@ -72,6 +74,7 @@ struct CSVRowScanner: RowScanner {
                 }
                 guard closed else {
                     // Unclosed: the row ends at the first line break after the quote.
+                    readsPast = true
                     var k = open + 1
                     while k < end, b[k] != 0x0A, b[k] != 0x0D { k += 1 }
                     return finish(b, at: k, end: end, extra: extra)

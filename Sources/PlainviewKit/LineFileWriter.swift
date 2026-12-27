@@ -21,14 +21,21 @@ public enum LineFileWriter {
         /// In row mode (`LineList.scanner`), the new file's rows that span several file lines, sorted, as a scan would
         /// find them when the scanner reads each row written as one; nil for a list without a scanner.
         public let spans: RowSpans?
+        /// In row mode, whether `starts`, `endings` and `spans` may differ from what a scan of the new file finds, so
+        /// the new file must be scanned again with the list's scanner before its list is used: when a row written
+        /// may end where the bytes after it decide, being copied from a list some of whose rows do
+        /// (`LineList.readsPastEnds`), such as a CSV quote never closed, which a quote written after it can close; or
+        /// when a row of new text doesn't read on its own as exactly one such row. False without a scanner.
+        public let needsRescan: Bool
 
         public init(starts: ContiguousArray<UInt32>, size: Int, endings: LineEndings? = nil, digest: LineDigest? = nil,
-                    spans: RowSpans? = nil) {
+                    spans: RowSpans? = nil, needsRescan: Bool = false) {
             self.starts = starts
             self.size = size
             self.endings = endings
             self.digest = digest
             self.spans = spans
+            self.needsRescan = needsRescan
         }
     }
 
@@ -46,9 +53,10 @@ public enum LineFileWriter {
     /// document, and "a\nb" with line 1 emptied is written as "a\n\n".
     ///
     /// In row mode (`LineList.scanner`), rows may hold line breaks and end in a lone CR, and the output carries the new
-    /// file's spans: those of rows copied, and the line breaks counted in new text (`LineBreakCount`). An LF that would
+    /// file's spans: those of rows copied, and the line breaks inside new text as the scanner reads it. An LF that would
     /// follow a CR written just before, such as an empty row's after a row ending in a lone CR, is written as CRLF, so
-    /// the two don't read as one ending; where it begins rows copied, a CR goes before it.
+    /// the two don't read as one ending; where it begins rows copied, a CR goes before it. Where rows may not read
+    /// back as written, the output says to scan the new file again (`Output.needsRescan`).
     public static func write(_ lines: LineList, edits: LineEdits, to url: URL) throws -> Output {
         precondition(lines.isComplete, "Write a list once it has been scanned.")
         guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
@@ -63,8 +71,10 @@ public enum LineFileWriter {
         var starts = ContiguousArray<UInt32>([UInt32(lines.file.bodyStart)])
         var endings: LineEndings = []
         starts.reserveCapacity(edits.count(in: lines) + 1)
-        let isRowMode = lines.scanner != nil
+        let scanner = lines.scanner
+        let isRowMode = scanner != nil
         var spans = RowSpans()
+        var needsRescan = false
         var written = 0   // bytes written so far, buffered ones included
         var lastIsCR = false   // whether the last byte written is a carriage return
         var buffer = Data()
@@ -129,7 +139,10 @@ public enum LineFileWriter {
                 let joinsCR = lastIsCR && to > from && data[from] == 0x0A
                 if joinsCR { try put(Data([0x0D])) }
                 let delta = written - from
-                if isRowMode { appendSpans(of: list, in: range, at: starts.count - 1) }   // before the copied starts
+                if isRowMode {
+                    appendSpans(of: list, in: range, at: starts.count - 1)   // before the copied starts
+                    if list.readsPastEnds { needsRescan = true }
+                }
                 // The copied lines' endings: the byte before each line feed, which is the copied line's own, or the
                 // line feed before for an empty one, here as there; in row mode, a lone CR.
                 list.starts.withUnsafeBufferPointer { old in
@@ -147,11 +160,15 @@ public enum LineFileWriter {
                 endingAtEnd = nil
             case .text(let text, let origin):
                 try endOpenLine()
-                if isRowMode {
-                    let extra = LineBreakCount.in(text)
+                let bytes = Data(text.utf8)
+                if let scanner {
+                    let extra = bytes.withUnsafeBytes { scanner.lineBreaks(inOneRow: $0) } ?? {
+                        needsRescan = true
+                        return LineBreakCount.in(text)
+                    }()
                     if extra > 0 { spans.append(RowSpan(row: starts.count - 1, extraLines: extra)) }
                 }
-                try put(Data(text.utf8))
+                try put(bytes)
                 let own = origin.map { let (list, at) = $0.place(in: lines); return list.ending(ofLine: at) } ?? Data()
                 isOpen = true
                 if own.isEmpty {
@@ -166,6 +183,7 @@ public enum LineFileWriter {
         try flush()
         isClosed = true
         try handle.close()
-        return Output(starts: starts, size: written, endings: endings, spans: isRowMode ? spans : nil)
+        return Output(starts: starts, size: written, endings: endings, spans: isRowMode ? spans : nil,
+                      needsRescan: needsRescan)
     }
 }

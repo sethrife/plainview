@@ -150,3 +150,102 @@ import Testing
         #expect(output.starts == again.starts)
     }
 }
+
+// MARK: Rows whose end depends on what follows them
+
+extension CSVRowModeTests {
+    @Test func aQuoteNeverClosedMakesAScanSayItsRowsDependOnWhatFollows() throws {
+        func scan(_ text: String) -> RowScan {
+            Data(text.utf8).withUnsafeBytes { scanner.scanRows(in: $0, from: 0, until: $0.count) }
+        }
+        #expect(!scan("a\n\"b\"\nc\n").readsPastEnds)
+        #expect(scan("a\n\"b\nc\n").readsPastEnds)
+        let pastTheLimit = "\"" + String(repeating: "\n", count: CSVParser.quotedLineLimit + 1) + "\"\n"
+        #expect(scan(pastTheLimit).readsPastEnds)
+        for chunk in [1, 3, LineFile.chunkSize] {
+            #expect(try list("a\n\"b\nc\nd\n", chunk: chunk).readsPastEnds)
+            #expect(try !list("a\n\"b\nc\"\nd\n", chunk: chunk).readsPastEnds)
+        }
+        let scanned = try list("\"b\nc\n")
+        let made = LineList(file: scanned.file, starts: scanned.starts, endings: scanned.endings, spans: scanned.spans,
+                            scanner: scanner, readsPastEnds: scanned.readsPastEnds)
+        #expect(made.readsPastEnds)
+    }
+
+    /// `"abc` is never closed, so its row ends at its line; a quote saved after it closes it, and a scan of the saved
+    /// file finds one row where the list had three.
+    @Test func savingAfterAQuoteNeverClosedSaysToScanAgain() throws {
+        let list = try list("\"abc\ndef\n")
+        #expect(list.count == 2)
+        var edits = LineEdits()
+        edits.insert(["1,\"q\""], at: 2)
+        let url = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let output = try LineFileWriter.write(list, edits: edits, to: url)
+        #expect(output.needsRescan)
+        #expect(output.starts != (try rescan(url)).starts)
+    }
+
+    @Test func savingARowThatIsNotOneClosedRowSaysToScanAgain() throws {
+        let list = try list("a\nb\n")
+        for (row, needsRescan) in [("\"x", true), ("p\nq", true), ("p\rq", true), ("\"p\nq\"", false), ("x\"y", false),
+                                   ("", false)] {
+            var edits = LineEdits()
+            edits.insert([row], at: 1, mayHoldLineBreaks: true)
+            let url = temporaryURL()
+            defer { try? FileManager.default.removeItem(at: url) }
+            let output = try LineFileWriter.write(list, edits: edits, to: url)
+            #expect(output.needsRescan == needsRescan, "\(row.debugDescription)")
+            if !needsRescan {
+                let again = try rescan(url)
+                #expect(output.starts == again.starts, "\(row.debugDescription)")
+                #expect(output.spans == again.spans, "\(row.debugDescription)")
+            }
+        }
+    }
+
+    @Test func transformingToARowThatIsNotOneClosedRowSaysToScanAgain() throws {
+        let list = try list("a\n\"b\nc\"\nd\n")
+        let url = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        #expect(try !LineTransform.write(LineDocument(lines: list), to: url) { $0 }.needsRescan)
+        #expect(try LineTransform.write(LineDocument(lines: list), to: url) { $0 == "d" ? "\"d" : $0 }.needsRescan)
+        #expect(try LineTransform.write(LineDocument(lines: list), to: url) { $0 == "a" ? "a\nz" : $0 }.needsRescan)
+        // Rows of a list whose ends depend on what follows them, written as they are.
+        #expect(try LineTransform.write(LineDocument(lines: try self.list("a\n\"b\nc\n")), to: url) { $0 }.needsRescan)
+    }
+
+    /// Rows that may hold quotes never closed: whenever a save or transform doesn't say to scan again, what it says it
+    /// wrote is what a scan finds.
+    @Test func unlessItSaysToScanAgainWhatWasWrittenIsWhatAScanFinds() throws {
+        var random = SeededGenerator(seed: 0x0FE2_2026)
+        func row(_ random: inout SeededGenerator) -> String {
+            if Int.random(in: 0..<4, using: &random) > 0 { return closedRow(&random) }
+            return (0..<Int.random(in: 1...4, using: &random))
+                .map { _ in ["\"", "a", ",", "\"x\ny\"", "\"\"", "\"p\rq"].randomElement(using: &random)! }.joined()
+        }
+        var rescans = [0, 0], transformRescans = [0, 0]
+        for round in 0..<1_500 {
+            let (bytes, list, edits) = try randomDocument(&random, row: row)
+            let document = LineDocument(lines: list, edits: edits)
+            let context = Comment(rawValue: "round \(round): \(bytes.debugDescription)")
+            let url = temporaryURL()
+            defer { try? FileManager.default.removeItem(at: url) }
+            for transform in [false, true] {
+                let output = transform
+                    ? try LineTransform.write(document, to: url, isBlank: { _ in false }) { $0 }
+                    : try LineFileWriter.write(list, edits: edits, to: url)
+                if transform { transformRescans[output.needsRescan ? 1 : 0] += 1 } else { rescans[output.needsRescan ? 1 : 0] += 1 }
+                guard !output.needsRescan else { continue }
+                let again = try rescan(url)
+                #expect(output.starts == again.starts, context)
+                #expect(output.spans == again.spans, context)
+                #expect(output.endings == again.endings, context)
+                #expect(!again.readsPastEnds, context)
+            }
+        }
+        // Both kinds of save came up.
+        #expect(rescans.allSatisfy { $0 > 100 } && transformRescans.allSatisfy { $0 > 100 },
+                "\(rescans) \(transformRescans)")
+    }
+}

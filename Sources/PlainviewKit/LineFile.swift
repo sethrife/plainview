@@ -140,6 +140,10 @@ public struct LineList: Sendable {
     /// Rows that hold line breaks, sorted by row, in row mode, 8 bytes each. For the spans of some rows only, without
     /// going through them all, `spans(inRows:)`.
     public private(set) var spans: RowSpans = []
+    /// In row mode, whether where some row ends depends on bytes after it (`RowScan.readsPastEnds`), such as a CSV
+    /// quote never closed: those rows, copied elsewhere, may read otherwise, so a save then scans again
+    /// (`LineFileWriter.Output.needsRescan`).
+    public private(set) var readsPastEnds = false
 
     public init(file: LineFile) {
         self.init(file: file, scanner: nil)
@@ -155,9 +159,10 @@ public struct LineList: Sendable {
     }
 
     /// A complete list from line starts already known, such as those `LineFileWriter` returns, with the kinds of line
-    /// break, if known, and in row mode the rows that span several file lines.
+    /// break, if known, and in row mode the rows that span several file lines, and whether some row's end depends
+    /// on bytes after it (none in a file written without `LineFileWriter.Output.needsRescan`).
     public init(file: LineFile, starts: ContiguousArray<UInt32>, endings: LineEndings? = nil, spans: RowSpans = [],
-                scanner: (any RowScanner)? = nil) {
+                scanner: (any RowScanner)? = nil, readsPastEnds: Bool = false) {
         precondition(starts.first.map { Int($0) == file.bodyStart } ?? false, "Line starts must begin at the body.")
         precondition(Int(starts[starts.count - 1]) <= file.data.count, "Line starts must be within the file.")
         self.file = file
@@ -166,6 +171,7 @@ public struct LineList: Sendable {
         scanned = file.data.count
         self.endings = endings
         self.spans = spans
+        self.readsPastEnds = readsPastEnds
     }
 
     /// Whether the whole file has been scanned, so `count` includes a last line without a break.
@@ -198,6 +204,7 @@ public struct LineList: Sendable {
         precondition(scan.starts.last.map { Int($0) <= scan.end } ?? true,
                      "Line breaks must be no later than the end of the scan.")
         self.endings?.formUnion(scan.endings)
+        readsPastEnds = readsPastEnds || scan.readsPastEnds
         let first = starts.count - 1   // the row the scan started at
         for span in scan.spans { spans.append(RowSpan(row: span.row + first, extraLines: span.extraLines)) }
         starts.append(contentsOf: scan.starts)

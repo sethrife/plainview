@@ -3,6 +3,10 @@ import Foundation
 /// Finds where rows end in a file's bytes, for formats whose rows can hold line breaks, such as CSV with quoted
 /// fields. Rows are restarting points: scanning always starts at a row's start, so a scanner keeps no state.
 /// Scanners are equal when they find the same rows, such as CSV scanners with the same separator.
+///
+/// Saving trusts a scanner to read rows alike wherever they are: a row that reads on its own as one row, without
+/// `RowScan.readsPastEnds`, reads as that row followed by a line break anywhere a row starts, and so does a row of a
+/// scan without it. Where that may not hold, saves say to scan the new file again (`LineFileWriter.Output.needsRescan`).
 public protocol RowScanner: Sendable, Equatable {
     /// Scans rows starting at `start`, which is a row's start, while rows start before `stop`, reading as far into
     /// `bytes` (the whole file) as each row needs, past `stop` if a row goes on. The result's `start` is `start`, and
@@ -29,11 +33,25 @@ public struct RowScan: Sendable, Equatable {
     public var spans: [RowSpan] = []
     /// Where the scan stopped: the last start found, or the file's size when the last row ran to the end of the file.
     public var end: Int
+    /// Whether where some row found ends depends on bytes after it, such as a row with a CSV quote never closed,
+    /// which a quote written after it could close: rows copied from such a file elsewhere may not read the same.
+    public var readsPastEnds = false
 
     /// An empty scan from `start`, which has got no further.
     public init(start: Int) {
         self.start = start
         end = start
+    }
+}
+
+extension RowScanner {
+    /// The line breaks inside `bytes` read on their own as a row, or nil when they don't read as exactly one row
+    /// whose end depends on nothing after it: more than one row, a line break that ends the row, or a quote never
+    /// closed. Written with an ending of its own wherever a row starts, such a row reads the same.
+    func lineBreaks(inOneRow bytes: UnsafeRawBufferPointer) -> Int? {
+        let scan = scanRows(in: bytes, from: 0, until: bytes.count)
+        guard scan.starts.isEmpty, !scan.readsPastEnds else { return nil }
+        return scan.spans.first?.extraLines ?? 0
     }
 }
 

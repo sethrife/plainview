@@ -37,7 +37,10 @@ public enum LineTransform {
     /// included; added rows, and a row without one that has a row after it, get the file's. An LF that would follow
     /// a CR written just before, such as an empty row's after a row ending in a lone CR, is written as CRLF, so the
     /// two don't read as one ending. The output carries the new file's spans (`LineFileWriter.Output.spans`), and a
-    /// problem's "Line N" names the file line where its row starts.
+    /// problem's "Line N" names the file line where its row starts. When a row written doesn't read on its own as
+    /// exactly one row whose end depends on nothing after it, the output says to scan the new file again
+    /// (`LineFileWriter.Output.needsRescan`); rows written as they were read from a list without such rows aren't
+    /// read again.
     public static func write(_ document: LineDocument, to url: URL, every: Int = 20_000,
                              progress: ((Double) -> Void)? = nil, isCancelled: () -> Bool = { false },
                              isBlank: @escaping @Sendable (String) -> Bool = LineChecker.isBlank,
@@ -101,9 +104,11 @@ public enum LineTransform {
         var isClosed = false
         /// In row mode: the ending the last row written gets once a row follows it, or the file ends with one, and the
         /// spans of the rows written so far.
+        let scanner: (any RowScanner)?
         let isRowMode: Bool
         var lastEnding: Data
         var spans = RowSpans()
+        var needsRescan = false
 
         init(url: URL, lines: LineList, lineCount: Int) throws {
             guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
@@ -117,7 +122,8 @@ public enum LineTransform {
             }
             ending = lines.defaultEnding
             lastEnding = ending
-            isRowMode = lines.scanner != nil
+            scanner = lines.scanner
+            isRowMode = scanner != nil
             starts = [UInt32(lines.file.bodyStart)]
             starts.reserveCapacity(lineCount + 1)   // at most, as blank lines go
             buffer.reserveCapacity(LineFileWriter.bufferSize)
@@ -164,7 +170,7 @@ public enum LineTransform {
             for line in range {
                 if line > range.lowerBound, ContinuousClock.now >= deadline { return line }
                 // Changing a line whose bytes aren't valid UTF-8 would replace them with U+FFFD.
-                guard let text = document.validText(ofLine: line) else {
+                guard var text = document.validText(ofLine: line) else {
                     throw Failure(line: line, diagnostic: Diagnostic(
                         range: NSRange(location: 0, length: document.text(ofLine: line).utf16.count),
                         message: "Line \(number(line)): Not valid UTF-8."))
@@ -183,11 +189,22 @@ public enum LineTransform {
                         message: "Line \(line + 1): The change made more than one line of it."))
                 }
                 if hasLine { try endLine() }
-                if isRowMode { lastEnding = ownEnding(ofLine: line, in: document) ?? ending }
+                // In row mode, a row read from a list and written as it was is the row the list found there.
+                let place = isRowMode ? document.edits.place(ofLine: line, in: document.lines) : nil
+                let kept = place.map { !$0.list.readsPastEnds && Self.sameBytes(&new, &text) } ?? false
+                if isRowMode { lastEnding = ownEnding(ofLine: line, at: place, in: document) ?? ending }
                 try new.withUTF8 { bytes in
                     let bytes = UnsafeRawBufferPointer(bytes)
-                    if isRowMode {
-                        let extra = LineBreakCount.in(bytes)
+                    if let scanner {
+                        let extra: Int
+                        if kept, let place {
+                            extra = place.list.extraLines(inRows: place.line..<place.line + 1)
+                        } else if let inOne = scanner.lineBreaks(inOneRow: bytes) {
+                            extra = inOne
+                        } else {
+                            needsRescan = true
+                            extra = LineBreakCount.in(bytes)
+                        }
                         if extra > 0 { spans.append(RowSpan(row: starts.count - 1, extraLines: extra)) }
                     }
                     try put(bytes)
@@ -198,10 +215,16 @@ public enum LineTransform {
             return range.upperBound
         }
 
-        /// The ending of the file row a row reads or replaced, or nil when it is new or that row has none: read in
-        /// place, without copying it out of the file.
-        func ownEnding(ofLine line: Int, in document: LineDocument) -> Data? {
-            let place = document.edits.place(ofLine: line, in: document.lines)
+        static func sameBytes(_ a: inout String, _ b: inout String) -> Bool {
+            a.withUTF8 { a in
+                b.withUTF8 { b in a.count == b.count && (a.isEmpty || memcmp(a.baseAddress!, b.baseAddress!, a.count) == 0) }
+            }
+        }
+
+        /// The ending of the file row a row reads (at `place`, if known) or replaced, or nil when it is new or that row
+        /// has none: read in place, without copying it out of the file.
+        func ownEnding(ofLine line: Int, at place: (list: LineList, line: Int)?, in document: LineDocument) -> Data? {
+            let place = place ?? document.edits.place(ofLine: line, in: document.lines)
                 ?? document.edits.origin(ofLine: line)?.place(in: document.lines)
             guard let place else { return nil }
             switch place.list.endingKind(ofLine: place.line) {
@@ -218,7 +241,7 @@ public enum LineTransform {
             isClosed = true
             try handle.close()
             return LineFileWriter.Output(starts: starts, size: written, endings: endings, digest: digest,
-                                         spans: isRowMode ? spans : nil)
+                                         spans: isRowMode ? spans : nil, needsRescan: needsRescan)
         }
 
         func close() {
