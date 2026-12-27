@@ -1202,6 +1202,75 @@ extension AppTests {
             #expect(window.isAvailable(expand) && !window.isAvailable(collapse))
         }
 
+        /// Ends the event as the app does: what the change queued on the main queue runs, then the event's undo group
+        /// closes and AppKit counts the undo step (or Undo or Redo), then tells the window its count, which the title
+        /// bar shows. AppKit only tells the window in a running app, so the test does it. Checks the window and the
+        /// document's own count, well before the save a second after a change, which would also clear the flag.
+        /// Returns what shows an edit: empty when nothing does.
+        func editedAfterEvent(_ document: Document, _ window: DocumentWindowController,
+                              _ change: NSDocument.ChangeType = .changeDone) async throws -> [String] {
+            endEvent()
+            try await Task.sleep(for: .milliseconds(20))
+            document.updateChangeCount(change)
+            window.setDocumentEdited(document.appKitCountsAnEdit)
+            return [
+                window.window?.isDocumentEdited != false ? "window" : nil,
+                document.isDocumentEdited ? "document" : nil,
+                document.hasUnautosavedChanges ? "unsaved" : nil,
+            ].compactMap(\.self)
+        }
+
+        func expectUneditedAfterEvent(_ document: Document, _ window: DocumentWindowController,
+                                      _ change: NSDocument.ChangeType = .changeDone, _ comment: Comment,
+                                      sourceLocation: SourceLocation = #_sourceLocation) async throws {
+            let edited = try await editedAfterEvent(document, window, change)
+            #expect(edited == [], comment, sourceLocation: sourceLocation)
+        }
+
+        @Test(arguments: [
+            ("id,name\n1,Ada\n2,Grace\n", "people.csv"), ("a;b\n1;2\n", "semicolon.csv"),
+            ("a\tb\n1\t2\n", "small.tsv"), ("{\"a\":1}\n{\"b\": 2}\n", "small.jsonl"),
+        ])
+        func expandingAndCollapsingLeaveTheTitleBarUnedited(contents: String, name: String) async throws {
+            let (document, window) = try open(contents, name: name)
+            endEvent()
+            window.recordEditor?.toggle(line: 1)
+            #expect(window.recordEditor?.records.records.count == 1)
+            try await expectUneditedAfterEvent(document, window, .changeDone, "expanded")
+            window.recordEditor?.toggle(line: 1)
+            try await expectUneditedAfterEvent(document, window, .changeDone, "collapsed")
+            document.undoManager?.undo()
+            #expect(window.recordEditor?.records.records.count == 1)
+            try await expectUneditedAfterEvent(document, window, .changeUndone, "undone")
+            document.undoManager?.redo()
+            try await expectUneditedAfterEvent(document, window, .changeRedone, "redone")
+            #expect(window.surface.textView.string == contents)
+            // A real change still shows.
+            window.surface.textView.insertText("x", replacementRange: NSRange(location: 0, length: 0))
+            let edited = try await editedAfterEvent(document, window)
+            #expect(edited == ["window", "document", "unsaved"])
+        }
+
+        /// The settings are saved with the file at once, so with the text as on disk there is nothing to save.
+        @Test func changingTheSettingsLeavesTheTitleBarUnedited() async throws {
+            let (document, window) = try open("a,b\n1,2\n", name: "settings.csv")
+            endEvent()
+            window.toggleFirstRowIsHeader(nil)
+            #expect(Document.readSeparatorSettings(from: try #require(document.fileURL))?.firstRowIsHeader == false)
+            try await expectUneditedAfterEvent(document, window, .changeDone, "header")
+            document.undoManager?.undo()
+            try await expectUneditedAfterEvent(document, window, .changeUndone, "header undone")
+            window.recordEditor?.toggle(line: 1)
+            try await expectUneditedAfterEvent(document, window, .changeDone, "expanded")
+            // Collapses the row, then reads with the new separator, as one step.
+            window.setSeparator(";")
+            #expect(window.recordEditor?.records.isEmpty == true)
+            try await expectUneditedAfterEvent(document, window, .changeDone, "separator")
+            document.undoManager?.undo()
+            try await expectUneditedAfterEvent(document, window, .changeUndone, "separator undone")
+            #expect(window.surface.textView.string == "a,b\na: 1\nb: 2\n")
+        }
+
         @Test func expandingAndCollapsingLeaveTheFileUnedited() async throws {
             let (document, window) = try open("{\"a\":1}\n{\"b\": 2}\n", name: "a.jsonl")
             // Each check comes well before the save a second after a change, which would also clear the flag.

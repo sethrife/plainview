@@ -93,20 +93,23 @@ public final class Document: NSDocument {
         }
     }
 
-    /// AppKit counts an edit for every undo step, which writes "Edited" under the title. In line mode expanding and
-    /// collapsing a record are undo steps that change nothing, so AppKit's count is cleared whenever there is
-    /// nothing to save. (In text mode every undo step is a change to the text.)
+    /// AppKit counts an edit for every undo step, which writes "Edited" under the title. Some undo steps leave nothing
+    /// to save: expanding and collapsing a record, in the editor as in line mode, and changing a CSV file's separator or
+    /// header row, which is saved with the file at once. So AppKit's count is cleared whenever there is nothing to save.
+    /// AppKit counts the step when the event's undo group closes, after the window has compared the text with the disk
+    /// (`textMayMatchDisk()`), so the comparison alone can't clear it.
     public override func updateChangeCount(_ change: NSDocument.ChangeType) {
         super.updateChangeCount(change)
         guard change != .changeCleared, change != .changeAutosaved else { return }
         clearAppKitEdits()
     }
 
-    /// In line mode, AppKit's count of edits follows the document's own (`hasUnautosavedChanges`): when there is
-    /// nothing to save, AppKit counts nothing either. Its count also goes up for each change typed in an expanded
-    /// record, and a save that starts between them leaves it behind.
+    /// AppKit's count of edits follows the document's own (`hasUnautosavedChanges`): when there is nothing to save,
+    /// AppKit counts nothing either. Every change to the text or the lines is counted here before AppKit hears of it.
+    /// In line mode AppKit's count also goes up for each change typed in an expanded record, and a save that starts
+    /// between them leaves it behind.
     private func clearAppKitEdits() {
-        guard isLineMode, !hasUnautosavedChanges, super.isDocumentEdited else { return }
+        guard !hasUnautosavedChanges, super.isDocumentEdited else { return }
         super.updateChangeCount(.changeCleared)
     }
 
