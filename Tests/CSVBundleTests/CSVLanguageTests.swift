@@ -124,14 +124,26 @@ private struct Generator {
         #expect(try choice.converting("a\n\"\"\n", to: ";") == "a\n\"\"\n")
     }
 
-    @Test func theFinalLineBreakIsFoundAfterCRLFAndOnlyKeptAfterARow() throws {
-        #expect(try format("a,b\r\n") == "a,b\n")
-        #expect(try format("a,b\r") == "a,b\n")
+    @Test func theFinalLineBreakKeepsItsKindAndIsOnlyKeptAfterARow() throws {
+        #expect(try format("a,b\r\n") == "a,b\r\n")
+        #expect(try format("a,b\r") == "a,b\r")
+        #expect(try format("a,b\n") == "a,b\n")
         #expect(try format("\n\n") == "")
         #expect(try format("") == "")
         let choice = try #require(CSVLanguage.csv.separatorChoice)
-        #expect(try choice.converting("a,b\r\n", to: ";") == "a;b\n")
+        #expect(try choice.converting("a,b\r\n", to: ";") == "a;b\r\n")
         #expect(try choice.converting("\n\n", to: ";") == "\n\n")
+    }
+
+    /// Excel style, as in a file whose line endings are Mixed: CRLF between rows, LF inside quoted values.
+    @Test func formatAndConvertKeepEachRowsLineEnding() throws {
+        let excel = "a,b\r\n\"x\ny\",2\r\n"
+        #expect(try format(excel) == excel)
+        let choice = try #require(CSVLanguage.csv.separatorChoice)
+        #expect(try choice.converting(excel, to: ";") == "a;b\r\n\"x\ny\";2\r\n")
+        // Blank rows that Format drops take their line endings with them; Convert keeps both.
+        #expect(try format("\"a\"\r\n\r\nb\n\nc\r") == "a\r\nb\nc\r")
+        #expect(try choice.converting("a\r\n\r\nb\n\nc", to: ";") == "a\r\n\r\nb\n\nc")
     }
 
     @Test func valuesTooLongForOneFieldStopFormatAndConvert() throws {

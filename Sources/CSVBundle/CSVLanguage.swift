@@ -110,32 +110,36 @@ struct CSVFormatter: TextFormatter {
 }
 
 enum CSVRewriter {
-    /// Every row of `text` read with `reading` and written with `writing`, quoting only what needs it. A final line
-    /// break stays when there is a row to end. Throws the first unclosed quote, or the first value whose written form
-    /// would read back as an unclosed quote, naming its line.
+    /// Every row of `text` read with `reading` and written with `writing`, quoting only what needs it. Each row keeps
+    /// its own line ending, such as CRLF between rows of a file whose quoted values hold LF, so a last row without one
+    /// gets none; a blank row left out takes its ending with it. Throws the first unclosed quote, or the first value
+    /// whose written form would read back as an unclosed quote, naming its line.
     static func rewrite(_ text: String, reading: CSVParser, writing: CSVParser, keepsBlankRows: Bool) throws -> String {
         let rows = reading.rows(in: text)
+        let string = text as NSString
         let lineIndex = LineIndex(text)
         func problem(at range: NSRange, _ message: String) -> Diagnostic {
             Diagnostic(range: range, message: "Line \(lineIndex.line(at: range.location) + 1): \(message)")
         }
-        var output: [String] = []
+        func ending(of row: CSVParser.Row) -> String {
+            let end = NSMaxRange(row.range)
+            return string.substring(with: NSRange(location: end, length: row.next - end))
+        }
+        var output = ""
         for row in rows {
             if let error = row.problems.first(where: { $0.severity == .error }) {
                 throw problem(at: error.range, error.message)
             }
             if row.isBlank {
-                if keepsBlankRows { output.append("") }
+                if keepsBlankRows { output += ending(of: row) }
                 continue
             }
             let fields = row.fields.map { writing.written($0.value) }
             if let index = fields.firstIndex(where: { !writing.fitsInOneField($0) }) {
                 throw problem(at: row.fields[index].range, CSVParser.tooLongForOneField)
             }
-            output.append(CSVParser.joined(fields, separator: writing.separator))
+            output += CSVParser.joined(fields, separator: writing.separator) + ending(of: row)
         }
-        let last = text.utf16.last
-        let ending = !output.isEmpty && (last == CSVParser.lf || last == CSVParser.cr) ? "\n" : ""
-        return output.joined(separator: "\n") + ending
+        return output
     }
 }

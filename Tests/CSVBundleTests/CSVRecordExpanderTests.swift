@@ -189,6 +189,17 @@ private func roundTrip(_ row: String, header: String) throws -> String {
         }
     }
 
+    /// The editor breaks lines at a lone `\r` too, so collapsing does: a continuation line after one keeps its indent.
+    @Test func aLoneCREndsALineAsALineFeedDoes() throws {
+        let ctx = context("h,v", "1,a")
+        #expect(try expander.collapse("h: 1\nv: a\r   b", context: ctx) == "1,\"a\nb\"")
+        #expect(try expander.collapse("h: 1\rv: a\r   b", context: ctx) == "1,\"a\nb\"")
+        #expect(expander.continuationIndent(context: ctx, record: "h: 1\rv: a") == 3)
+        #expect(throws: Diagnostic(range: NSRange(location: 10, length: 2), message: "This row has only 2 fields.")) {
+            try expander.collapse("h: 1\rv: a\rzz", context: ctx)
+        }
+    }
+
     @Test func shortBlankLinesMustBeFollowedByAContinuationLine() throws {
         let ctx = context("a,b", "1,2")
         #expect(throws: Diagnostic(range: NSRange(location: 5, length: 0), message: "This line should start with \"b:\".")) {

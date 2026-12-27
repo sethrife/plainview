@@ -192,20 +192,36 @@ public final class Document: NSDocument {
     /// The bundle for this document, or nil for plain text. A type with a separator reads with this file's settings.
     public var bundle: (any LanguageBundle)? { bundle(choosing: chosenType) }
 
-    /// The bundle the type `id` gives this document, or the file extension's when nil; nil for plain text.
-    private func bundle(choosing id: String?) -> (any LanguageBundle)? {
+    /// The bundle the type `id` gives this document, or the file extension's when nil; nil for plain text. A type
+    /// with a separator reads with `settings`, or this file's.
+    private func bundle(choosing id: String?, settings: SeparatorSettings? = nil) -> (any LanguageBundle)? {
         let registry = BundleRegistry.builtIn
         let found = if let id { registry.bundle(id: id) } else { registry.bundle(forExtension: fileURL?.pathExtension ?? "") }
-        return found.flatMap { AppSettings.shared.disabledBundles.contains($0.info.id) ? nil : configured($0) }
+        let settings = settings ?? separatorSettingsValue
+        return found.flatMap { AppSettings.shared.disabledBundles.contains($0.info.id) ? nil : configured($0, settings: settings) }
     }
 
-    /// Chooses a bundle by id, unless `mayChooseType` refuses it. Drafts remember the choice.
+    /// Chooses a bundle by id, unless `mayChooseType` refuses it. Drafts remember the choice. A separator chosen for
+    /// one type isn't another's: choosing a different type goes back to its guess or default, keeping the header
+    /// setting. The window's undo of a change of type puts back the settings with the type.
     public func chooseType(_ id: String) {
-        if let mayChooseType, !mayChooseType(bundle(choosing: id)) { return }
+        var settings = separatorSettingsValue
+        if bundle(choosing: id)?.info.id != bundle?.info.id { settings.separator = nil }
+        if let mayChooseType, !mayChooseType(bundle(choosing: id, settings: settings)) { return }
         chosenType = id
+        if settings != separatorSettingsValue {
+            separatorSettings.withLock { $0 = settings }
+            if let fileURL { Self.writeSeparatorSettings(settings, to: fileURL) }
+        }
         if isPlainviewDraft, let fileURL { try? drafts.setType(id, of: fileURL) }
+        isChoosingType = true
+        defer { isChoosingType = false }
         onTypeChange?()
     }
+
+    /// Whether the type is changing because the user chose one with `chooseType`, rather than, say, undo putting one
+    /// back or the file's extension changing.
+    private(set) var isChoosingType = false
 
     /// The type chosen, or nil when it follows the file extension.
     var chosenTypeID: String? { chosenType }
@@ -289,9 +305,8 @@ public final class Document: NSDocument {
     }
 
     /// The bundle's separator for this file: chosen, guessed from the text as read, or the type's default.
-    private func configured(_ bundle: any LanguageBundle) -> any LanguageBundle {
+    private func configured(_ bundle: any LanguageBundle, settings: SeparatorSettings) -> any LanguageBundle {
         guard let choice = bundle.separatorChoice else { return bundle }
-        let settings = separatorSettingsValue
         let guessed: Character?
         if let cached = guessedSeparator, cached.typeID == bundle.info.id {
             guessed = cached.value

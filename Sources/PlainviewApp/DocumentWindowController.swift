@@ -498,6 +498,14 @@ public final class DocumentWindowController: NSWindowController {
         if let recordEditor, !recordEditor.records.isEmpty, !isRestoringRecordsType,
            current?.recordExpander == nil || applied.key != previous?.key {
             collapseRecords(recordEditor, changingFrom: previous, to: applied, undoable: !isTurnedOff)
+        } else if source.isChoosingType, !isTurnedOff, let previous, previous.choice.settings != applied.choice.settings {
+            // Choosing another type dropped the separator chosen for the one before: undo puts both back.
+            let undo = surface.textView.undoManager
+            surface.textView.breakUndoCoalescing()
+            undo?.beginUndoGrouping()
+            registerTypeUndo(restoring: previous, redoing: applied)
+            undo?.setActionName("Change File Type")
+            undo?.endUndoGrouping()
         }
         appliedType = applied
         recordEditor?.tag = applied

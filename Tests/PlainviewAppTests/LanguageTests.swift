@@ -113,10 +113,10 @@ extension AppTests {
 
         @Test func formattingTextThatChangedMeanwhileIsDiscarded() async throws {
             let (_, window) = try open("[1]")
-            async let formatting: Void = window.format()
+            let formatting = Task { await window.format() }
             await Task.yield()
             window.surface.textView.insertText("2", replacementRange: NSRange(location: 2, length: 0))
-            await formatting
+            await formatting.value
             let text = window.surface.textView.string
             // Either the edit came first and was formatted, or the older result was dropped. Never a mix.
             #expect(text == "[12]" || text == "[\n    12\n]")
@@ -739,6 +739,12 @@ extension AppTests {
             endEvent()
             document.chooseType("jsonl")
             endEvent()
+            // Choosing JSONL dropped the separator chosen, so undo first puts back CSV with it.
+            undo.undo()
+            endEvent()
+            #expect(textView.string == "a,b\n1,2\n")
+            #expect(window.status.typeID == "csv")
+            #expect(window.status.separator == ";")
             undo.undo()
             endEvent()
             #expect(textView.string == "a,b\na: 1\nb: 2\n")
@@ -868,12 +874,131 @@ extension AppTests {
 
         @Test func aConversionIsDroppedWhenTheSeparatorChangedMeanwhile() async throws {
             let (_, window) = try open("a,b\n1,2\n", name: "stale.csv")
-            async let converting: Void = window.convertSeparator(to: ";")
+            let converting = Task { await window.convertSeparator(to: ";") }
             await Task.yield()
             window.setSeparator("|")
-            await converting
+            await converting.value
             #expect(window.surface.textView.string == "a,b\n1,2\n")
             #expect(window.status.separator == "|")
+        }
+
+        /// Excel style: CRLF between rows, LF inside quoted values, so the file is Mixed and the editor keeps both.
+        @Test func formatAndConvertInAMixedFileKeepRowEndings() async throws {
+            let (document, window) = try open("a,\"b\"\r\n\"x\ny\",2\r\n", name: "mixed.csv")
+            #expect(document.format.lineEnding == .mixed)
+            await window.format()
+            #expect(document.textSource?() == "a,b\r\n\"x\ny\",2\r\n")
+            window.surface.textView.undoManager?.undo()
+            #expect(document.textSource?() == "a,\"b\"\r\n\"x\ny\",2\r\n")
+            await window.convertSeparator(to: ";")
+            #expect(document.textSource?() == "a;b\r\n\"x\ny\";2\r\n")
+        }
+
+        @Test func formatAndConvertInCRLFAndLFFilesKeepTheirEndings() async throws {
+            for (name, ending) in [("crlf.csv", "\r\n"), ("lf.csv", "\n")] {
+                let (document, window) = try open(["a,\"b\"", "", "1,2", ""].joined(separator: ending), name: name)
+                await window.format()
+                #expect(String(decoding: try document.data(ofType: "public.data"), as: UTF8.self)
+                        == ["a,b", "1,2", ""].joined(separator: ending), "\(name)")
+                await window.convertSeparator(to: ";")
+                #expect(String(decoding: try document.data(ofType: "public.data"), as: UTF8.self)
+                        == ["a;b", "1;2", ""].joined(separator: ending), "\(name)")
+            }
+        }
+
+        /// A separator chosen for one type isn't another type's: choosing a type goes back to its default or guess,
+        /// keeping the header setting. Choosing the type in use keeps the separator.
+        @Test func choosingTSVAfterChoosingASeparatorReadsTabs() throws {
+            let (document, window) = try open("a,b\n1,2\n", name: "types.csv")
+            let url = try #require(document.fileURL)
+            window.setSeparator(";")
+            window.toggleFirstRowIsHeader(nil)
+            document.chooseType("csv")
+            #expect(window.separatorChoice?.separator == ";")
+            document.chooseType("tsv")
+            #expect(window.separatorChoice?.separator == "\t")
+            #expect(window.status.separator == "\t")
+            #expect(window.separatorChoice?.firstRowIsHeader == false)
+            #expect(Document.readSeparatorSettings(from: url) == Document.SeparatorSettings(separator: nil, firstRowIsHeader: false))
+            document.chooseType("csv")
+            #expect(window.separatorChoice?.separator == ",")
+        }
+
+        @Test func undoingATypeChangePutsBackTheSeparatorChosen() throws {
+            let (document, window) = try open("a,b\n1,2\n", name: "types-undo.csv")
+            let textView = window.surface.textView
+            window.setSeparator(";")
+            endEvent()
+            window.recordEditor?.toggle(line: 1)
+            endEvent()
+            let expanded = textView.string
+            document.chooseType("tsv")
+            endEvent()
+            #expect(window.separatorChoice?.separator == "\t")
+            textView.undoManager?.undo()
+            endEvent()
+            #expect(textView.string == expanded)
+            #expect(window.status.typeID == "csv")
+            #expect(window.separatorChoice?.separator == ";")
+            #expect(Document.readSeparatorSettings(from: try #require(document.fileURL))?.separator == ";")
+        }
+
+        /// Even with no row expanded, so choosing a type by mistake doesn't lose the separator chosen.
+        @Test func aTypeChangeThatDropsAChosenSeparatorIsAnUndoStep() throws {
+            let (document, window) = try open("a,b\n1,2\n", name: "types-step.csv")
+            let undo = try #require(window.surface.textView.undoManager)
+            window.setSeparator(";")
+            endEvent()
+            document.chooseType("tsv")
+            endEvent()
+            #expect(undo.undoActionName == "Change File Type")
+            undo.undo()
+            endEvent()
+            #expect(window.status.typeID == "csv")
+            #expect(document.chosenTypeID == nil)
+            #expect(window.separatorChoice?.separator == ";")
+            undo.redo()
+            endEvent()
+            #expect(window.status.typeID == "tsv")
+            #expect(window.separatorChoice?.separator == "\t")
+            #expect(document.separatorSettingsValue.separator == nil)
+            undo.undo()
+            undo.undo()
+            endEvent()
+            #expect(window.separatorChoice?.separator == ",")
+            #expect(!undo.canUndo)
+            // Without a separator to drop, a change of type is still no undo step.
+            document.chooseType("tsv")
+            endEvent()
+            #expect(!undo.canUndo)
+        }
+
+        /// The editor breaks lines at a lone CR too, so a value continued after one collapses as after a line feed.
+        @Test func aLoneCRInAValueKeepsTheIndent() throws {
+            var saved: [String] = []
+            for (index, lineBreak) in ["\n", "\r"].enumerated() {
+                let (document, window) = try open("h,v\n1,a\n", name: "cr\(index).csv")
+                window.recordEditor?.toggle(line: 1)
+                let textView = window.surface.textView
+                let at = (textView.string as NSString).range(of: "a\n").location + 1
+                textView.insertText(lineBreak + "   b", replacementRange: NSRange(location: at, length: 0))
+                saved.append(document.textSource?() ?? "")
+            }
+            #expect(saved == ["h,v\n1,\"a\nb\"\n", "h,v\n1,\"a\nb\"\n"])
+        }
+
+        /// A quote typed above an expanded row makes the file read on into the row: its problem is shown, up to the row.
+        @Test func aQuoteTypedAboveAnExpandedRowShowsAProblem() async throws {
+            let (document, window) = try open("h1,h2\nx,1\na,\"b\"\nc,d\n", name: "quote.csv")
+            window.recordEditor?.toggle(line: 2)
+            window.surface.textView.insertText("\"", replacementRange: NSRange(location: 6, length: 0))
+            #expect(document.textSource?() == "h1,h2\n\"x,1\na,\"b\"\nc,d\n")
+            let shown = await waitUntil { window.status.diagnostics?.isEmpty == false }
+            #expect(shown)
+            #expect(window.status.diagnostics == [
+                Diagnostic(range: NSRange(location: 6, length: 5), severity: .warning,
+                           message: "Line 2: Row has 1 field; the header has 2."),
+            ])
         }
 
         @Test func theSeparatorMenusMarkTheCurrentSeparator() {

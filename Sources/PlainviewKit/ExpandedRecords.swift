@@ -319,15 +319,19 @@ public struct FileText: Sendable, Equatable {
         return offset + shift
     }
 
-    /// Moves problems found in the file text to the editor text. Problems inside or running into a record
-    /// are left out, because they are found again by checking the record's own text.
+    /// Moves problems found in the file text to the editor text. Problems starting inside a record are left out,
+    /// because they are found again by checking the record's own text. One starting before a record and running into
+    /// it, such as a quote above it that the file reads as running on into it, is kept up to the record's start: the
+    /// record's own check can't find it.
     public func editorDiagnostics(_ problems: [Diagnostic]) -> [Diagnostic] {
         problems.compactMap { problem in
-            if pieces.contains(where: { piece in
-                NSLocationInRange(problem.range.location, piece.file)
-                    || (problem.range.location < piece.file.location && NSMaxRange(problem.range) > piece.file.location)
-            }) { return nil }
-            let range = NSRange(location: editorOffset(ofFileOffset: problem.range.location), length: problem.range.length)
+            let start = problem.range.location
+            if pieces.contains(where: { NSLocationInRange(start, $0.file) }) { return nil }
+            var length = problem.range.length
+            if let next = pieces.first(where: { start < $0.file.location }), start + length > next.file.location {
+                length = next.file.location - start
+            }
+            let range = NSRange(location: editorOffset(ofFileOffset: start), length: length)
             return Diagnostic(range: range, severity: problem.severity, message: problem.message)
         }
     }

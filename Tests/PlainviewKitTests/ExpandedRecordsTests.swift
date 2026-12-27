@@ -257,11 +257,19 @@ private func twoRecords() -> (String, ExpandedRecords) {
     #expect(mapped.pieces.isEmpty)
 }
 
-@Test func problemsRunningIntoARecordAreLeftOut() {
+/// A problem starting before a record, such as a quote above it that the file reads as running into it, is kept up to
+/// the record's start: the record's own check, which reads only the record, can't find it.
+@Test func problemsRunningIntoARecordAreCutAtItsStart() {
     let mapped = expanded().fileText(of: editor, collapse: collapse)
     let problems = [Diagnostic(range: NSRange(location: 2, length: 4), message: "Runs into the record."),
-                    Diagnostic(range: NSRange(location: 1, length: 2), message: "Before it.")]
-    #expect(mapped.editorDiagnostics(problems) == [Diagnostic(range: NSRange(location: 1, length: 2), message: "Before it.")])
+                    Diagnostic(range: NSRange(location: 1, length: 2), message: "Before it."),
+                    Diagnostic(range: NSRange(location: 0, length: 12), severity: .warning, message: "Past it."),
+                    Diagnostic(range: NSRange(location: 4, length: 5), message: "In it.")]
+    #expect(mapped.editorDiagnostics(problems) == [
+        Diagnostic(range: NSRange(location: 2, length: 2), message: "Runs into the record."),
+        Diagnostic(range: NSRange(location: 1, length: 2), message: "Before it."),
+        Diagnostic(range: NSRange(location: 0, length: 4), severity: .warning, message: "Past it."),
+    ])
 }
 
 @Test func aBareCarriageReturnBeforeARecordKeepsItsLineBreak() {

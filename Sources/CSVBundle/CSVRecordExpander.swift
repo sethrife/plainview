@@ -109,11 +109,24 @@ struct CSVRecordExpander: RecordExpander {
     /// hide it, and how many UTF-16 units its line break takes.
     typealias Line = (scalars: String.UnicodeScalarView, breakLength: Int)
 
-    /// The lines of an expanded row.
+    /// The lines of an expanded row, split at `\r\n`, `\r` and `\n`, as the editor breaks them.
     static func lines(ofExpanded text: String) -> [Line] {
-        text.unicodeScalars.split(separator: "\n", omittingEmptySubsequences: false).map { piece in
-            piece.last == "\r" ? (String.UnicodeScalarView(piece.dropLast()), 2) : (String.UnicodeScalarView(piece), 1)
+        let scalars = Array(text.unicodeScalars)
+        var lines: [Line] = []
+        var start = 0, index = 0
+        while index < scalars.count {
+            let scalar = scalars[index]
+            guard scalar == "\n" || scalar == "\r" else {
+                index += 1
+                continue
+            }
+            let length = scalar == "\r" && index + 1 < scalars.count && scalars[index + 1] == "\n" ? 2 : 1
+            lines.append((String.UnicodeScalarView(scalars[start..<index]), length))
+            index += length
+            start = index
         }
+        lines.append((String.UnicodeScalarView(scalars[start...]), 1))
+        return lines
     }
 
     /// The labels of an expanded row: one per field of its original, or of its context's labels, or else one per
