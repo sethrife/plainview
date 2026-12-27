@@ -19,13 +19,37 @@ final class WindowStatus {
     var onlyListTypes = false
     /// The types in the type menu, after Plain Text.
     var typeChoices: [BundleInfo] {
-        BundleRegistry.builtIn.bundles.filter { !onlyListTypes || $0.recordExpander != nil }.map(\.info)
+        BundleRegistry.builtIn.bundles.filter { !onlyListTypes || $0.canUseRecordList }.map(\.info)
     }
     var encoding = ""
     var lineEnding = ""
     var problem: Document.Problem?
     var canConvertToUTF8 = false
     var typeID = Document.plainTextID
+    /// How fields are separated, for a type with a separator. Nil hides the separator menu.
+    var separator: Character?
+
+    /// The separators offered in menus, before Other.
+    static let separatorChoices: [Character] = [",", ";", "\t", "|"]
+
+    /// Whether `choice` is the separator in use, for its checkmark in menus. Nil stands for Other, chosen when the
+    /// separator isn't one of `separatorChoices`.
+    func isChosen(_ choice: Character?) -> Bool {
+        guard let separator else { return false }
+        guard let choice else { return !Self.separatorChoices.contains(separator) }
+        return choice == separator
+    }
+
+    /// A separator's name, such as Comma, or the character in quotes.
+    static func name(of separator: Character) -> String {
+        switch separator {
+        case ",": "Comma"
+        case ";": "Semicolon"
+        case "\t": "Tab"
+        case "|": "Pipe"
+        default: "“\(separator)”"
+        }
+    }
     /// Nil when the type has no validator or the text has not been checked yet.
     var diagnostics: [Diagnostic]?
     /// Whether the record list is still checking its lines. `diagnostics` then holds the problems found so far.
@@ -60,6 +84,7 @@ struct StatusBar: View {
     let chooseType: (String) -> Void
     let showFirstProblem: () -> Void
     let stopWork: () -> Void
+    let chooseSeparator: (Character?) -> Void
 
     var body: some View {
         HStack(spacing: 14) {
@@ -119,6 +144,22 @@ struct StatusBar: View {
                 .buttonStyle(.borderless)
                 .controlSize(.small)
                 .fixedSize()
+            }
+            if let separator = status.separator {
+                Menu(WindowStatus.name(of: separator)) {
+                    // Toggles, for the checkmark on the separator in use. Choosing it again changes nothing.
+                    ForEach(WindowStatus.separatorChoices, id: \.self) { choice in
+                        Toggle(WindowStatus.name(of: choice), isOn: Binding(
+                            get: { status.isChosen(choice) }, set: { _ in chooseSeparator(choice) }))
+                    }
+                    Divider()
+                    Toggle("Other…", isOn: Binding(get: { status.isChosen(nil) }, set: { _ in chooseSeparator(nil) }))
+                }
+                .menuStyle(.borderlessButton)
+                .controlSize(.small)
+                .fixedSize()
+                .help("How fields are separated")
+                .accessibilityLabel("Separator")
             }
             Text(status.encoding)
             Text(status.lineEnding)

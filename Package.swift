@@ -25,13 +25,15 @@ let package = Package(
             "TreeSitterYAML",
             .product(name: "Yams", package: "Yams"),
         ]),
+        .target(name: "CSVBundle", dependencies: ["PlainviewKit"]),
         .target(name: "PlainviewEditor", dependencies: ["PlainviewKit"]),
-        .target(name: "PlainviewApp", dependencies: ["PlainviewEditor", "PlainviewKit", "JSONBundle", "YAMLBundle"]),
+        .target(name: "PlainviewApp", dependencies: ["PlainviewEditor", "PlainviewKit", "JSONBundle", "YAMLBundle", "CSVBundle"]),
         .executableTarget(name: "Plainview", dependencies: ["PlainviewApp"]),
         .testTarget(name: "PlainviewKitTests", dependencies: ["PlainviewKit"]),
         .testTarget(name: "JSONBundleTests", dependencies: ["JSONBundle", "PlainviewKit"]),
         .testTarget(name: "YAMLBundleTests", dependencies: ["YAMLBundle", "JSONBundle", "PlainviewKit"]),
-        .testTarget(name: "PlainviewEditorTests", dependencies: ["PlainviewEditor", "PlainviewKit", "JSONBundle"]),
+        .testTarget(name: "CSVBundleTests", dependencies: ["CSVBundle", "PlainviewKit"]),
+        .testTarget(name: "PlainviewEditorTests", dependencies: ["PlainviewEditor", "PlainviewKit", "JSONBundle", "CSVBundle"]),
         .testTarget(name: "PlainviewAppTests", dependencies: ["PlainviewApp", "PlainviewEditor", "PlainviewKit"]),
     ]
 )

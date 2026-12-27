@@ -481,4 +481,73 @@ private final class Fixture {
         let after = try #require(gutter.accessibilityChildren() as? [NSAccessibilityElement])
         #expect(after.contains { $0.accessibilityLabel() == "Collapse record on line 2" })
     }
+
+    /// Backspace at the start of an expanded record leaves it starting mid-line, as edits at a JSONL record's edges
+    /// stay outside it. Its line then shows ▾, which collapses it, and nothing expands over it.
+    @Test func undoingADeletionFromInsideARecordAcrossItsEndBringsItBack() {
+        let fixture = Fixture("{\"a\":1}\n{\"b\":2}\n")
+        fixture.records.toggle(line: 0)
+        fixture.endEvent()
+        let expanded = fixture.textView.string
+        let before = fixture.records.records.records.map(\.range)
+        fixture.textView.insertText("", replacementRange: NSRange(location: NSMaxRange(before[0]) - 1, length: 3))
+        fixture.endEvent()
+        let changed = (fixture.textView.string, fixture.records.records.records.map(\.range), fixture.records.savedText)
+        fixture.undo.undo()
+        fixture.endEvent()
+        #expect(fixture.textView.string == expanded)
+        #expect(fixture.records.records.records.map(\.range) == before)
+        #expect(fixture.records.savedText == "{\"a\":1}\n{\"b\":2}\n")
+        fixture.undo.redo()
+        fixture.endEvent()
+        #expect((fixture.textView.string, fixture.records.records.records.map(\.range), fixture.records.savedText) == changed)
+    }
+
+    @Test func typingInsideAndAroundARecordIsOneUndoStep() {
+        for place in ["inside", "at the end", "after the line break"] {
+            let fixture = Fixture()
+            fixture.records.toggle(line: 1)
+            fixture.endEvent()
+            fixture.undo.removeAllActions()
+            let record = fixture.records.records.records[0].range
+            let caret = switch place {
+            case "inside": record.location + 1
+            case "at the end": NSMaxRange(record)
+            default: NSMaxRange(record) + 1
+            }
+            fixture.textView.setSelectedRange(NSRange(location: caret, length: 0))
+            for character in ["a", "b", "c"] {
+                fixture.textView.insertText(character, replacementRange: fixture.textView.selectedRange())
+                fixture.endEvent()
+            }
+            fixture.textView.deleteBackward(nil)
+            fixture.endEvent()
+            var steps = 0
+            while fixture.undo.canUndo, steps < 10 {
+                fixture.undo.undo()
+                fixture.endEvent()
+                steps += 1
+            }
+            #expect(steps == 1, "\(place)")
+            #expect(fixture.textView.string == expandedSample, "\(place)")
+            #expect(fixture.records.records.records.map(\.range) == [record], "\(place)")
+        }
+    }
+
+    @Test func backspaceAtTheStartOfAnExpandedRecordThenToggle() {
+        let fixture = Fixture("3\n5\n")
+        fixture.records.toggle(line: 1)
+        #expect(fixture.records.records.records.map(\.range) == [NSRange(location: 2, length: 1)])
+        fixture.textView.insertText("", replacementRange: NSRange(location: 1, length: 1))
+        #expect(fixture.textView.string == "35\n")
+        #expect(fixture.records.records.records.map(\.range) == [NSRange(location: 1, length: 1)])
+        #expect(fixture.records.mark(onLine: 0) == .expanded)
+        fixture.records.expand(line: 0)
+        #expect(fixture.textView.string == "35\n")
+        #expect(fixture.records.records.records.count == 1)
+        fixture.records.toggle(line: 0)
+        #expect(fixture.textView.string == "35\n")
+        #expect(fixture.records.records.isEmpty)
+        #expect(fixture.records.savedText == "35\n")
+    }
 }

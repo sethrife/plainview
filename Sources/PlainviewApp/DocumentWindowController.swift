@@ -10,6 +10,8 @@ import Synchronization
 final class StatusActions {
     var showFirstProblem: (() -> Void)?
     var stopWork: (() -> Void)?
+    /// A separator from the status bar's menu, or nil for Other….
+    var chooseSeparator: ((Character?) -> Void)?
 }
 
 /// Shows one document: problem banner, editing area and status bar.
@@ -28,6 +30,12 @@ public final class DocumentWindowController: NSWindowController {
     private var toolbar: WindowToolbar?
     /// Expanded records in the editor. Nil for the record list and the simplified view.
     private(set) var recordEditor: RecordEditor?
+    /// The type and separator settings the editor's expanded records were made with, to know when they no longer fit.
+    private var appliedType: AppliedType?
+    /// True while the type the records being brought back by undo were made with is put back (see `RecordEditor.onRestore`).
+    private var isRestoringRecordsType = false
+    /// The types turned off in Settings when the window last looked, to tell which a change turns off.
+    private var observedDisabledBundles: Set<String> = []
     /// The record list's problems, in line order.
     var lineProblems: [LineProblem] = []
     /// The file, as it was, that couldn't be mapped for the record list, so the list isn't tried again until it changes.
@@ -89,7 +97,7 @@ public final class DocumentWindowController: NSWindowController {
         let actions = StatusActions()
         statusBar = NSHostingView(rootView: StatusBar(
             status: status, chooseType: { document.chooseType($0) }, showFirstProblem: { actions.showFirstProblem?() },
-            stopWork: { actions.stopWork?() }))
+            stopWork: { actions.stopWork?() }, chooseSeparator: { actions.chooseSeparator?($0) }))
         statusActions = actions
 
         let window = NSWindow(
@@ -125,10 +133,16 @@ public final class DocumentWindowController: NSWindowController {
 
         actions.showFirstProblem = { [weak self] in self?.showFirstProblem() }
         actions.stopWork = { [weak self] in self?.stopLineWork(nil) }
+        actions.chooseSeparator = { [weak self] separator in
+            guard let self else { return }
+            if let separator { setSeparator(separator) } else { chooseOtherSeparator(nil) }
+        }
         document.onTypeChange = { [weak self] in self?.applyType() }
+        document.mayChooseType = { [weak self] in self?.mayChooseType(giving: $0) ?? true }
         document.onStateChange = { [weak self] in self?.stateChanged() }
         document.onReload = { [weak self] in self?.reload() }
         connectSurface()
+        observedDisabledBundles = settings.disabledBundles
         observeSettings()
         applyType()
         refreshStatus()
@@ -192,7 +206,7 @@ public final class DocumentWindowController: NSWindowController {
     /// change no longer turns a simplified view whose text has shrunk below the large file limit into the editor:
     /// it stays the simplified view until the file is opened again.
     private static func wantsList(_ document: Document, unmappable: FileVersion?, ignoringEdits: Bool = false) -> Bool {
-        guard !document.isLineMode, document.bundle?.recordExpander != nil, canUseList(document),
+        guard !document.isLineMode, document.bundle?.canUseRecordList == true, canUseList(document),
               unmappable != FileVersion(document) else { return false }
         return ignoringEdits || (!document.hasUnautosavedChanges && document.problem != .changedOnDisk)
     }
@@ -205,7 +219,7 @@ public final class DocumentWindowController: NSWindowController {
     /// Whether the record list should give way to the simplified view: the type has no records any more, and the file
     /// hasn't already failed to decode.
     private var wantsToLeaveList: Bool {
-        currentKind == .list && source.bundle?.recordExpander == nil && source.lines?.file.id != undecodableFile
+        currentKind == .list && source.bundle?.canUseRecordList != true && source.lines?.file.id != undecodableFile
     }
 
     /// Whether the file can be read as a record list: saved, in UTF-8 or ASCII, with LF or CRLF line endings.
@@ -304,7 +318,10 @@ public final class DocumentWindowController: NSWindowController {
                 go(to: problem)
             }
             records.onNotice = { [weak self] in self?.show(notice: $0) }
+            records.onRestore = { [weak self] in self?.restoreType(ofRecords: $0) }
             recordEditor = records
+            // Read while the text storage processes an edit, after the records have moved with it.
+            editor.controller.expandedRanges = { [weak records] in records?.records.records.map(\.range) ?? [] }
         } else {
             recordEditor = nil
         }
@@ -461,17 +478,42 @@ public final class DocumentWindowController: NSWindowController {
         status.typeID = typeBundle?.info.id ?? Document.plainTextID
         status.canChooseType = !(surface is LargeTextView) || Self.canUseList(source)
         status.onlyListTypes = currentKind != .editor
+        status.separator = bundle?.separatorChoice?.separator
         window?.toolbar?.validateVisibleItems()
         guard let editor = surface as? EditorView else {
             NotificationCenter.default.post(name: Self.typeDidChange, object: self)
             return
         }
-        // A type without records would save the expanded text as it is, so collapse it first.
-        if let recordEditor, !recordEditor.records.isEmpty, bundle?.recordExpander == nil {
-            recordEditor.replaceAll(with: recordEditor.fileText.text, actionName: "Change File Type")
+        // A type without records would save the expanded text as it is, and another type or separator would read it
+        // with the wrong rules, so collapse it first.
+        let current = bundle
+        let applied = AppliedType(choice: source.typeChoice, bundleID: current?.info.id, key: Self.recordKey(current))
+        let previous = appliedType
+        // A type turned off in Settings can't come back with undo, so neither can the records made with it.
+        let isTurnedOff = previous?.bundleID.map {
+            $0 != applied.bundleID && settings.disabledBundles.contains($0)
+                && BundleRegistry.builtIn.bundle(id: $0)?.recordExpander != nil
+        } ?? false
+        if isTurnedOff { surface.textView.undoManager?.removeAllActions() }
+        if let recordEditor, !recordEditor.records.isEmpty, !isRestoringRecordsType,
+           current?.recordExpander == nil || applied.key != previous?.key {
+            collapseRecords(recordEditor, changingFrom: previous, to: applied, undoable: !isTurnedOff)
+        } else if source.isChoosingType, !isTurnedOff, let previous, previous.choice.settings != applied.choice.settings {
+            // Choosing another type dropped the separator chosen for the one before: undo puts both back.
+            let undo = surface.textView.undoManager
+            surface.textView.breakUndoCoalescing()
+            undo?.beginUndoGrouping()
+            registerTypeUndo(restoring: previous, redoing: applied)
+            undo?.setActionName("Change File Type")
+            undo?.endUndoGrouping()
         }
-        recordEditor?.expander = bundle?.recordExpander
-        editor.controller.grammar = bundle?.grammar
+        appliedType = applied
+        recordEditor?.tag = applied
+        recordEditor?.expander = current?.recordExpander
+        recordEditor?.finder = current?.recordFinder
+        // The tokenizer first: with it already set, losing a grammar recolors everything with it.
+        editor.controller.tokenizer = current?.tokenizer
+        editor.controller.grammar = current?.grammar
         editor.controller.indentWidth = bundle?.info.indentWidth
         editor.controller.diagnostics = []
         status.diagnostics = nil
@@ -481,9 +523,83 @@ public final class DocumentWindowController: NSWindowController {
 
     static let typeDidChange = Notification.Name("PlainviewTypeDidChange")
 
+    /// Whether the user may choose a type giving `bundle`. Not when that would collapse expanded records and one is
+    /// invalid: its problem is shown and selected, and nothing changes, as for a change of separator.
+    private func mayChooseType(giving bundle: (any LanguageBundle)?) -> Bool {
+        guard let recordEditor, !recordEditor.records.isEmpty,
+              bundle?.recordExpander == nil || Self.recordKey(bundle) != appliedType?.key,
+              let problem = recordEditor.firstProblem else { return true }
+        NSSound.beep()
+        show([problem])
+        go(to: problem)
+        return false
+    }
+
+    /// What expanded records are made with: the type chosen and its settings, the bundle they gave, and its `recordKey`.
+    struct AppliedType: Hashable {
+        let choice: Document.TypeChoice
+        let bundleID: String?
+        let key: String?
+    }
+
+    /// Collapses every expanded record because the type or its settings changed from `previous` to `applied`, as one
+    /// "Change File Type" undo step that also puts `previous` back, before the records: undo never brings records back
+    /// under a type they weren't made with. Redo collapses them again, then puts back `applied`.
+    private func collapseRecords(_ recordEditor: RecordEditor, changingFrom previous: AppliedType?,
+                                 to applied: AppliedType, undoable: Bool) {
+        let undo = surface.textView.undoManager
+        guard undoable else {
+            undo?.disableUndoRegistration()
+            recordEditor.replaceAll(with: recordEditor.fileText.text)
+            undo?.enableUndoRegistration()
+            return
+        }
+        undo?.beginUndoGrouping()
+        recordEditor.replaceAll(with: recordEditor.fileText.text)
+        // Registered after the collapse, so undo puts the type back first, while no record is expanded.
+        if recordEditor.records.isEmpty, let previous { registerTypeUndo(restoring: previous, redoing: applied) }
+        undo?.setActionName("Change File Type")
+        undo?.endUndoGrouping()
+    }
+
+    /// Registers undo that puts back the type and settings of `previous`, and redo that puts back `next`.
+    private func registerTypeUndo(restoring previous: AppliedType, redoing next: AppliedType) {
+        surface.textView.undoManager?.registerUndo(withTarget: self) { controller in
+            MainActor.assumeIsolated {
+                controller.source.restoreTypeChoice(previous.choice, bundleID: previous.bundleID)
+                controller.registerTypeUndo(restoring: next, redoing: previous)
+            }
+        }
+    }
+
+    /// Before undo or redo brings back records made with `tag`: puts back their type and settings if they changed
+    /// since without collapsing them, such as after an undo step that collapsed them, then a change of type with no
+    /// record expanded, which isn't an undo step. A type turned off in Settings isn't put back; turning it off took
+    /// its records out of the undo history (see `observeSettings()`).
+    ///
+    /// This registers no undo of its own, so redo after it doesn't put back the type chosen later: redo takes the
+    /// records out again and the type stays theirs. Nothing saves wrongly that way, while registering a type change
+    /// from here, with undo or redo under way, crashes AppKit's redo of the text.
+    private func restoreType(ofRecords tag: AnyHashable?) {
+        guard let tag = tag as? AppliedType, tag.key != appliedType?.key,
+              tag.bundleID.map(settings.disabledBundles.contains) != true else { return }
+        isRestoringRecordsType = true
+        defer { isRestoringRecordsType = false }
+        source.restoreTypeChoice(tag.choice, bundleID: tag.bundleID)
+        // Applying the type checked the text before the records came back: check it again once they have.
+        scheduleValidation()
+    }
+
+    /// What decides how expanded records read: the type, and its separator and header setting if it has them.
+    static func recordKey(_ bundle: (any LanguageBundle)?) -> String? {
+        guard let bundle else { return nil }
+        guard let choice = bundle.separatorChoice else { return bundle.info.id }
+        return "\(bundle.info.id) \(choice.separator) \(choice.firstRowIsHeader)"
+    }
+
     /// Whether the record list's type has no records but its file was found not to decode, so the list stays.
     private var isStuckInList: Bool {
-        currentKind == .list && source.bundle?.recordExpander == nil && source.lines?.file.id == undecodableFile
+        currentKind == .list && source.bundle?.canUseRecordList != true && source.lines?.file.id == undecodableFile
     }
 
     /// Takes the document out of line mode for a type without records, decoding the file into the simplified view.
@@ -785,6 +901,9 @@ public final class DocumentWindowController: NSWindowController {
         case #selector(goToLine(_:)): return !(surface is LargeTextView) && window?.attachedSheet == nil
         // A text view in the responder chain takes Delete first.
         case #selector(delete(_:)), #selector(addRecordBelow(_:)): return false
+        case #selector(chooseSeparator(_:)), #selector(chooseOtherSeparator(_:)), #selector(toggleFirstRowIsHeader(_:)),
+             #selector(convertSeparator(_:)):
+            return separatorChoice != nil && window?.attachedSheet == nil
         default: return true
         }
     }
@@ -812,6 +931,9 @@ public final class DocumentWindowController: NSWindowController {
             return canChangeLines(in: list) && list.expander != nil && window?.attachedSheet == nil
                 && (window?.firstResponder as? NSTextView)?.isFieldEditor != true
         case #selector(goToLine(_:)): return window?.attachedSheet == nil
+        case #selector(chooseSeparator(_:)), #selector(chooseOtherSeparator(_:)), #selector(toggleFirstRowIsHeader(_:)),
+             #selector(convertSeparator(_:)):
+            return false
         default: return true
         }
     }
@@ -890,6 +1012,13 @@ public final class DocumentWindowController: NSWindowController {
         } onChange: { [weak self] in
             DispatchQueue.main.async {
                 guard let self else { return }
+                let turnedOff = self.settings.disabledBundles.subtracting(self.observedDisabledBundles)
+                self.observedDisabledBundles = self.settings.disabledBundles
+                // Records of a type turned off can't come back with undo or redo, whichever type shows now.
+                if self.recordEditor != nil,
+                   turnedOff.contains(where: { BundleRegistry.builtIn.bundle(id: $0)?.recordExpander != nil }) {
+                    self.surface.textView.undoManager?.removeAllActions()
+                }
                 self.applySettings()
                 // Turning a type on or off can also switch a large file between the list and the simplified view.
                 if self.status.typeID != (self.typeBundle?.info.id ?? Document.plainTextID)
@@ -912,6 +1041,13 @@ extension DocumentWindowController: NSToolbarItemValidation, NSMenuItemValidatio
 
     public func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(stopLineWork(_:)) { item.title = status.stopTitle }
+        if item.action == #selector(chooseSeparator(_:)) {
+            item.state = (item.representedObject as? String)?.first.map(status.isChosen) == true ? .on : .off
+        }
+        if item.action == #selector(chooseOtherSeparator(_:)) { item.state = status.isChosen(nil) ? .on : .off }
+        if item.action == #selector(toggleFirstRowIsHeader(_:)) {
+            item.state = separatorChoice?.firstRowIsHeader == true ? .on : .off
+        }
         return isAvailable(item.action)
     }
 }

@@ -9,10 +9,24 @@ public protocol LanguageBundle: Sendable {
     var commands: [BundleCommand] { get }
     /// Expands one record of a line-based format, such as JSONL. Nil for most file types.
     var recordExpander: (any RecordExpander)? { get }
+    /// Finds where records start when a record can span lines, such as a CSV row with a line break in a quoted field.
+    /// Nil: every line is a record.
+    var recordFinder: (any RecordFinder)? { get }
+    /// Colors text for a type without a grammar, such as CSV, whose separator can change. Nil for none.
+    var tokenizer: (any Tokenizer)? { get }
+    /// Lets the user choose how fields are separated, such as CSV's comma. Nil for most file types.
+    var separatorChoice: (any SeparatorChoice)? { get }
 }
 
 extension LanguageBundle {
     public var recordExpander: (any RecordExpander)? { nil }
+    public var recordFinder: (any RecordFinder)? { nil }
+    public var tokenizer: (any Tokenizer)? { nil }
+    public var separatorChoice: (any SeparatorChoice)? { nil }
+
+    /// Whether large files of this type open as a record list. Records that can span lines, such as CSV rows, need a
+    /// scan that follows quotes, which the list doesn't have yet.
+    public var canUseRecordList: Bool { recordExpander != nil && recordFinder == nil }
 }
 
 public struct BundleInfo: Sendable, Hashable, Identifiable {
@@ -69,10 +83,106 @@ public protocol RecordExpander: Sendable {
     func validate(_ text: String) -> [Diagnostic]
     /// The warning for a blank line between records, or nil when blank lines are fine.
     var blankLineWarning: String? { get }
+    /// What records after the first need from it, such as CSV's header labels. `header` is the first record as saved.
+    func context(forHeader header: String) -> RecordContext
+    /// As `expand(_:options:)`, with what the record needs from the rest of the file.
+    func expand(_ record: String, context: RecordContext, options: FormatOptions) throws -> String
+    /// As `collapse(_:)`, with the context the record was expanded with.
+    func collapse(_ text: String, context: RecordContext) throws -> String
+    /// As `validate(_:)` for an expanded record, with the context it was expanded with.
+    func validate(_ text: String, context: RecordContext) -> [Diagnostic]
+    /// Whether an edit touching an expanded record's first or last character, such as typing right after it, changes
+    /// the record. False for JSONL, where typing after the closing brace is outside the record; true for CSV, whose
+    /// first and last lines are a label and a value.
+    var editsAtEdgesJoin: Bool { get }
+    /// How many spaces at the start of a line right after an expanded record mark it as continuing the record, such as
+    /// CSV's value column. `record` is the expanded text. Nil: no line continues a record.
+    func continuationIndent(context: RecordContext, record: String) -> Int?
 }
 
 extension RecordExpander {
     public var blankLineWarning: String? { nil }
+    public func context(forHeader header: String) -> RecordContext { .none }
+    public func expand(_ record: String, context: RecordContext, options: FormatOptions) throws -> String {
+        try expand(record, options: options)
+    }
+    public func collapse(_ text: String, context: RecordContext) throws -> String { try collapse(text) }
+    public func validate(_ text: String, context: RecordContext) -> [Diagnostic] { validate(text) }
+    public var editsAtEdgesJoin: Bool { false }
+    public func continuationIndent(context: RecordContext, record: String) -> Int? { nil }
+}
+
+/// What a record needs from the rest of the file, kept with it while it is expanded.
+public struct RecordContext: Sendable, Equatable {
+    /// Labels for the record's fields, in order, such as a CSV header's names. Nil: fields are labeled by number.
+    public var labels: [String]?
+    /// The record as it was before expanding, so parts left unchanged can be kept as written.
+    public var original: String?
+
+    public init(labels: [String]? = nil, original: String? = nil) {
+        self.labels = labels
+        self.original = original
+    }
+
+    public static let none = RecordContext()
+}
+
+/// Finds where records start, for a format whose records can span lines, such as CSV.
+public protocol RecordFinder: Sendable {
+    /// UTF-16 offsets where records start within `range` of `text`, sorted, at most `limit` of them; none when `limit`
+    /// is zero or less. `range` starts where a record starts, which is always the first offset; an empty range gives
+    /// just its start. `range` must end where a record ends or at the end of the text: a record still open at its end,
+    /// such as a quote not yet closed, is read as if the text ended there (a CSV quote is taken as never closed). A
+    /// line break at the very end of `range` doesn't start another record.
+    func recordStarts(in text: NSString, range: NSRange, limit: Int) -> [Int]
+    /// As `recordStarts(in:range:limit:)`, and whether where some record ends depends on text after it, such as a CSV
+    /// quote that's never closed, which an edit further on could close. Without that, an edit can't move a start
+    /// before it, so starts can be found again from the last one before an edit.
+    func scanRecordStarts(in text: NSString, range: NSRange, limit: Int) -> RecordScan
+}
+
+extension RecordFinder {
+    /// Not knowing, says that records can depend on text after them.
+    public func scanRecordStarts(in text: NSString, range: NSRange, limit: Int) -> RecordScan {
+        RecordScan(starts: recordStarts(in: text, range: range, limit: limit), readsPastEnds: true)
+    }
+}
+
+/// Where records start, from `RecordFinder.scanRecordStarts(in:range:limit:)`.
+public struct RecordScan: Sendable, Equatable {
+    public var starts: [Int]
+    /// Whether where some record ends depends on text after it, such as a CSV quote that's never closed.
+    public var readsPastEnds: Bool
+
+    public init(starts: [Int], readsPastEnds: Bool) {
+        self.starts = starts
+        self.readsPastEnds = readsPastEnds
+    }
+}
+
+/// Colors text for a bundle without a Tree-sitter grammar.
+public protocol Tokenizer: Sendable {
+    /// Tokens for the whole of `text`, sorted by location and never overlapping. `expanded` are the ranges of
+    /// expanded records, sorted, colored as expanded records.
+    func tokens(in text: String, expanded: [NSRange]) -> [Token]
+}
+
+/// A file type whose fields are split by a separator the user can choose, such as CSV.
+public protocol SeparatorChoice: Sendable {
+    /// The separator this bundle reads fields with: one UTF-16 unit that isn't a quote or a line break.
+    var separator: Character { get }
+    /// Whether the first row gives the labels of the fields.
+    var firstRowIsHeader: Bool { get }
+    /// The separator for files of this type when nothing else says.
+    var defaultSeparator: Character { get }
+    /// The separator `text` suggests when the user hasn't chosen one, or nil for the default.
+    func guessedSeparator(in text: String) -> Character?
+    /// The same type reading fields split by `separator`, with or without a header row. A separator that isn't one
+    /// UTF-16 unit, or is a quote or a line break, can't split fields: the default separator is used instead.
+    func configured(separator: Character, firstRowIsHeader: Bool) -> any LanguageBundle
+    /// `text` with every row written with `separator` instead, quoting only what needs it.
+    /// Throws a `Diagnostic` for the first quote that's never closed, or for a separator that can't split fields.
+    func converting(_ text: String, to separator: Character) throws -> String
 }
 
 /// An action such as Minify. `run` throws a `Diagnostic` when the text is invalid.

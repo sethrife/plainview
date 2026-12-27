@@ -66,7 +66,7 @@ Collapsing turns the row back into one CSV line, quoting only what needs it. Und
 ## 4. Rows that span lines, and large files
 
 - **Where a row ends:** at a line break (`\n`, `\r\n` or a lone `\r`) outside quotes. A quote opens a quoted field only at the start of a field, so a stray quote inside a field (section 3) doesn't affect where rows end.
-- **Limit on a quoted field:** a quoted field that runs past 1,000 line breaks or 1 MB is treated as unclosed. Its opening quote is marked as an error, and a new row starts at the first line break after that quote. This keeps a large file with one bad quote usable. Small files use the same rule, so both kinds of file split rows the same way.
+- **Limit on a quoted field:** a quoted field that runs past 1,000 line breaks or a million characters is treated as unclosed. Its opening quote is marked as an error, and a new row starts at the first line break after that quote. This keeps a large file with one bad quote usable. Small files use the same rule, so both kinds of file split rows the same way.
 - **Small files (the text editor):**
   - a row that spans lines shows as those lines, since they are the text;
   - ▸ sits on the row's first line, and expanding replaces all of the row's lines;
@@ -98,7 +98,7 @@ Collapsing turns the row back into one CSV line, quoting only what needs it. Und
 ## 6. Testing
 
 - **Parser and expander:** quotes, doubled quotes, line breaks in fields, empty fields, spaces at the edges, CRLF and lone CR, every separator, guessing, expanding then collapsing gives the original text, changed rows quote only what needs it, unchanged fields keep their quotes, edited labels are refused, values with line breaks, the 24-character label rule.
-- **Large files:** the quote-aware scan, including rows that cross the scan's chunks; the 1,000-line and 1 MB limit; line numbers and Go to Line with rows that span lines; scanning a generated 500 MB file in a few seconds.
+- **Large files:** the quote-aware scan, including rows that cross the scan's chunks; the 1,000-line and million-character limit; line numbers and Go to Line with rows that span lines; scanning a generated 500 MB file in a few seconds.
 - **App:** `.csv`, `.tsv` and `.tab` open with the right separator; a semicolon file is guessed; the separator and header settings survive closing and reopening; expanding, editing and saving in small and large files; Format and Convert Separator with undo; Add Record Below.
 - **By hand:** colors in light and dark mode, multi-line rows in the editor and the list, and a real exported semicolon CSV.
 

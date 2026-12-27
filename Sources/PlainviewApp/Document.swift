@@ -1,4 +1,5 @@
 import AppKit
+import CSVBundle
 import PlainviewEditor
 import PlainviewKit
 import Synchronization
@@ -19,7 +20,10 @@ public final class Document: NSDocument {
         get { textSource?() ?? loadedText }
         set { loadedText = newValue }
     }
-    private var loadedText = ""
+    private var loadedText = "" {
+        // The separator guessed from it may change.
+        didSet { guessedSeparator = nil }
+    }
     var textSource: (() -> String)?
     /// The start of `text`, up to a length in UTF-16 units, without working out the rest.
     var textPrefixSource: ((Int) -> String)?
@@ -89,20 +93,23 @@ public final class Document: NSDocument {
         }
     }
 
-    /// AppKit counts an edit for every undo step, which writes "Edited" under the title. In line mode expanding and
-    /// collapsing a record are undo steps that change nothing, so AppKit's count is cleared whenever there is
-    /// nothing to save. (In text mode every undo step is a change to the text.)
+    /// AppKit counts an edit for every undo step, which writes "Edited" under the title. Some undo steps leave nothing
+    /// to save: expanding and collapsing a record, in the editor as in line mode, and changing a CSV file's separator or
+    /// header row, which is saved with the file at once. So AppKit's count is cleared whenever there is nothing to save.
+    /// AppKit counts the step when the event's undo group closes, after the window has compared the text with the disk
+    /// (`textMayMatchDisk()`), so the comparison alone can't clear it.
     public override func updateChangeCount(_ change: NSDocument.ChangeType) {
         super.updateChangeCount(change)
         guard change != .changeCleared, change != .changeAutosaved else { return }
         clearAppKitEdits()
     }
 
-    /// In line mode, AppKit's count of edits follows the document's own (`hasUnautosavedChanges`): when there is
-    /// nothing to save, AppKit counts nothing either. Its count also goes up for each change typed in an expanded
-    /// record, and a save that starts between them leaves it behind.
+    /// AppKit's count of edits follows the document's own (`hasUnautosavedChanges`): when there is nothing to save,
+    /// AppKit counts nothing either. Every change to the text or the lines is counted here before AppKit hears of it.
+    /// In line mode AppKit's count also goes up for each change typed in an expanded record, and a save that starts
+    /// between them leaves it behind.
     private func clearAppKitEdits() {
-        guard isLineMode, !hasUnautosavedChanges, super.isDocumentEdited else { return }
+        guard !hasUnautosavedChanges, super.isDocumentEdited else { return }
         super.updateChangeCount(.changeCleared)
     }
 
@@ -182,25 +189,157 @@ public final class Document: NSDocument {
     /// The type chosen in the status bar. Nil follows the file extension.
     private var chosenType: String?
     var onTypeChange: (() -> Void)?
+    /// Asked before the user's choice of type, with the bundle it would give, or nil for plain text. False refuses it.
+    var mayChooseType: (((any LanguageBundle)?) -> Bool)?
 
-    /// The bundle for this document, or nil for plain text.
-    public var bundle: (any LanguageBundle)? {
+    /// The bundle for this document, or nil for plain text. A type with a separator reads with this file's settings.
+    public var bundle: (any LanguageBundle)? { bundle(choosing: chosenType) }
+
+    /// The bundle the type `id` gives this document, or the file extension's when nil; nil for plain text. A type
+    /// with a separator reads with `settings`, or this file's.
+    private func bundle(choosing id: String?, settings: SeparatorSettings? = nil) -> (any LanguageBundle)? {
         let registry = BundleRegistry.builtIn
-        let found = if let chosenType { registry.bundle(id: chosenType) } else {
-            registry.bundle(forExtension: fileURL?.pathExtension ?? "")
-        }
-        return found.flatMap { AppSettings.shared.disabledBundles.contains($0.info.id) ? nil : $0 }
+        let found = if let id { registry.bundle(id: id) } else { registry.bundle(forExtension: fileURL?.pathExtension ?? "") }
+        let settings = settings ?? separatorSettingsValue
+        return found.flatMap { AppSettings.shared.disabledBundles.contains($0.info.id) ? nil : configured($0, settings: settings) }
     }
 
-    /// Chooses a bundle by id. Drafts remember the choice.
+    /// Chooses a bundle by id, unless `mayChooseType` refuses it. Drafts remember the choice. A separator chosen for
+    /// one type isn't another's: choosing a different type goes back to its guess or default, keeping the header
+    /// setting. The window's undo of a change of type puts back the settings with the type.
     public func chooseType(_ id: String) {
+        var settings = separatorSettingsValue
+        if bundle(choosing: id)?.info.id != bundle?.info.id { settings.separator = nil }
+        if let mayChooseType, !mayChooseType(bundle(choosing: id, settings: settings)) { return }
         chosenType = id
+        if settings != separatorSettingsValue {
+            separatorSettings.withLock { $0 = settings }
+            if let fileURL { Self.writeSeparatorSettings(settings, to: fileURL) }
+        }
         if isPlainviewDraft, let fileURL { try? drafts.setType(id, of: fileURL) }
+        isChoosingType = true
+        defer { isChoosingType = false }
         onTypeChange?()
     }
 
+    /// Whether the type is changing because the user chose one with `chooseType`, rather than, say, undo putting one
+    /// back or the file's extension changing.
+    private(set) var isChoosingType = false
+
     /// The type chosen, or nil when it follows the file extension.
     var chosenTypeID: String? { chosenType }
+
+    // MARK: Separator
+
+    /// How a file of a type with a separator, such as CSV, is read. `separator` nil means the guess or the default.
+    struct SeparatorSettings: Codable, Hashable, Sendable {
+        var separator: String?
+        var firstRowIsHeader = true
+
+        init(separator: String? = nil, firstRowIsHeader: Bool = true) {
+            self.separator = separator
+            self.firstRowIsHeader = firstRowIsHeader
+        }
+
+        /// Reads what it can: a missing key keeps its default, and a separator that can't split fields
+        /// (`CSVParser.isUsableSeparator`) is dropped for the guess or the default.
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            let separator = try? container.decodeIfPresent(String.self, forKey: .separator)
+            if let separator, separator.count == 1, let character = separator.first,
+               CSVParser.isUsableSeparator(character) {
+                self.separator = separator
+            }
+            firstRowIsHeader = (try? container.decodeIfPresent(Bool.self, forKey: .firstRowIsHeader)) ?? true
+        }
+    }
+
+    /// The type chosen and the separator settings, which undoing a change of type puts back together.
+    struct TypeChoice: Hashable, Sendable {
+        var type: String?
+        var settings: SeparatorSettings
+    }
+
+    var typeChoice: TypeChoice { TypeChoice(type: chosenType, settings: separatorSettingsValue) }
+
+    /// Puts back an earlier type choice and settings, such as for undo, and applies them once. When the type then
+    /// isn't `bundleID`, such as after the file's extension changed, `bundleID` is chosen instead. A type turned off
+    /// in Settings is never chosen: plain text is, unless the choice follows the extension. Drafts remember it.
+    func restoreTypeChoice(_ choice: TypeChoice, bundleID: String?) {
+        let disabled = AppSettings.shared.disabledBundles
+        let target = bundleID.flatMap { disabled.contains($0) ? nil : $0 }
+        chosenType = choice.type
+        separatorSettings.withLock { $0 = choice.settings }
+        if bundle?.info.id != target || chosenType.map(disabled.contains) == true {
+            chosenType = target ?? Self.plainTextID
+        }
+        if isPlainviewDraft, let fileURL { try? drafts.setType(chosenType, of: fileURL) }
+        if let fileURL { Self.writeSeparatorSettings(choice.settings, to: fileURL) }
+        onTypeChange?()
+    }
+
+    /// The extended attribute that keeps the settings with the file, so they follow it when it moves.
+    nonisolated static let separatorAttribute = "app.plainview.csv"
+
+    /// Behind a lock: saves, which write the settings to the file, may run away from the main thread.
+    private nonisolated let separatorSettings = Mutex(SeparatorSettings())
+    /// The separator the file's text suggests, for one type, worked out once each time the file is read (see
+    /// `loadedText`), so it doesn't change while the user types.
+    private var guessedSeparator: (typeID: String, value: Character?)?
+
+    var separatorSettingsValue: SeparatorSettings { separatorSettings.withLock { $0 } }
+
+    /// Chooses how fields are separated. Remembered with the file.
+    func setSeparator(_ separator: Character) { changeSeparatorSettings { $0.separator = String(separator) } }
+
+    /// Chooses whether the first row names the fields. Remembered with the file.
+    func setFirstRowIsHeader(_ isHeader: Bool) { changeSeparatorSettings { $0.firstRowIsHeader = isHeader } }
+
+    /// Puts back earlier settings, such as for undo.
+    func restoreSeparatorSettings(_ settings: SeparatorSettings) { changeSeparatorSettings { $0 = settings } }
+
+    private func changeSeparatorSettings(_ change: (inout SeparatorSettings) -> Void) {
+        let settings = separatorSettings.withLock { settings in
+            change(&settings)
+            return settings
+        }
+        if let fileURL { Self.writeSeparatorSettings(settings, to: fileURL) }
+        onTypeChange?()
+    }
+
+    /// The bundle's separator for this file: chosen, guessed from the text as read, or the type's default.
+    private func configured(_ bundle: any LanguageBundle, settings: SeparatorSettings) -> any LanguageBundle {
+        guard let choice = bundle.separatorChoice else { return bundle }
+        let guessed: Character?
+        if let cached = guessedSeparator, cached.typeID == bundle.info.id {
+            guessed = cached.value
+        } else {
+            guessed = choice.guessedSeparator(in: String(loadedText.prefix(65_536)))
+            guessedSeparator = (bundle.info.id, guessed)
+        }
+        return choice.configured(separator: settings.separator?.first ?? guessed ?? choice.defaultSeparator,
+                                 firstRowIsHeader: settings.firstRowIsHeader)
+    }
+
+    nonisolated static func readSeparatorSettings(from url: URL) -> SeparatorSettings? {
+        let size = getxattr(url.path, separatorAttribute, nil, 0, 0, 0)
+        guard size > 0 else { return nil }
+        var data = Data(count: size)
+        let read = data.withUnsafeMutableBytes { getxattr(url.path, separatorAttribute, $0.baseAddress, size, 0, 0) }
+        guard read == size else { return nil }
+        return try? JSONDecoder().decode(SeparatorSettings.self, from: data)
+    }
+
+    /// Writes the settings to the file, or removes them when they are the defaults. A file that can't keep them, such
+    /// as on some network disks, keeps them only while it is open.
+    nonisolated static func writeSeparatorSettings(_ settings: SeparatorSettings, to url: URL) {
+        guard settings != SeparatorSettings() else {
+            removexattr(url.path, separatorAttribute, 0)
+            return
+        }
+        guard let data = try? JSONEncoder().encode(settings) else { return }
+        _ = data.withUnsafeBytes { setxattr(url.path, separatorAttribute, $0.baseAddress, data.count, 0, 0) }
+    }
 
     /// Puts back an earlier choice of type without applying it, such as the record list's own type after the window
     /// couldn't leave the list. Drafts remember it.
@@ -235,6 +374,11 @@ public final class Document: NSDocument {
     /// Reads large JSONL in line mode, mapping it; any other file is decoded by `read(from:ofType:)` for data.
     /// AppKit reads on the main thread, as `canConcurrentlyReadDocuments` is false: for opening, reverting and versions.
     public override nonisolated func read(from url: URL, ofType typeName: String) throws {
+        // Reading the same file again, such as reverting after another program changed it, keeps the settings in use
+        // when the file has none: programs that replace the file drop its extended attributes.
+        let saved = Self.readSeparatorSettings(from: url)
+        let isSameFile = fileURL.map { $0.standardizedFileURL == url.standardizedFileURL } ?? false
+        if saved != nil || !isSameFile { separatorSettings.withLock { $0 = saved ?? SeparatorSettings() } }
         // Most files are small, or of a type without records: they are read without cloning or mapping them first.
         let size = Self.fileSize(of: url)
         let file = MainActor.assumeIsolated { mayUseLineMode(at: url, size: size) } ? try? LineFile(cloneOf: url) : nil
@@ -277,7 +421,7 @@ public final class Document: NSDocument {
         let registry = BundleRegistry.builtIn
         let found = if let chosenType { registry.bundle(id: chosenType) } else { registry.bundle(forExtension: url.pathExtension) }
         let bundle = found.flatMap { AppSettings.shared.disabledBundles.contains($0.info.id) ? nil : $0 }
-        return bundle?.recordExpander != nil && size > DocumentWindowController.largeFileLimit
+        return bundle?.canUseRecordList == true && size > DocumentWindowController.largeFileLimit
     }
 
     /// A file's size as it is now, or `Int.max` when it can't be read, leaving the file itself to say. A symbolic
@@ -509,6 +653,9 @@ public final class Document: NSDocument {
                 try super.writeSafely(to: url, ofType: typeName, for: saveOperation)
             }
         }
+        // A save replaces the file, and with it the settings kept on it.
+        let settings = separatorSettings.withLock { $0 }
+        if settings != SeparatorSettings() { Self.writeSeparatorSettings(settings, to: url) }
     }
 
     /// In line mode, writes the snapshot taken when the save started, copying unchanged bytes. May run away from the

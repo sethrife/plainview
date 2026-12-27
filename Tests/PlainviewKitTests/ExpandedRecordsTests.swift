@@ -257,11 +257,19 @@ private func twoRecords() -> (String, ExpandedRecords) {
     #expect(mapped.pieces.isEmpty)
 }
 
-@Test func problemsRunningIntoARecordAreLeftOut() {
+/// A problem starting before a record, such as a quote above it that the file reads as running into it, is kept up to
+/// the record's start: the record's own check, which reads only the record, can't find it.
+@Test func problemsRunningIntoARecordAreCutAtItsStart() {
     let mapped = expanded().fileText(of: editor, collapse: collapse)
     let problems = [Diagnostic(range: NSRange(location: 2, length: 4), message: "Runs into the record."),
-                    Diagnostic(range: NSRange(location: 1, length: 2), message: "Before it.")]
-    #expect(mapped.editorDiagnostics(problems) == [Diagnostic(range: NSRange(location: 1, length: 2), message: "Before it.")])
+                    Diagnostic(range: NSRange(location: 1, length: 2), message: "Before it."),
+                    Diagnostic(range: NSRange(location: 0, length: 12), severity: .warning, message: "Past it."),
+                    Diagnostic(range: NSRange(location: 4, length: 5), message: "In it.")]
+    #expect(mapped.editorDiagnostics(problems) == [
+        Diagnostic(range: NSRange(location: 2, length: 2), message: "Runs into the record."),
+        Diagnostic(range: NSRange(location: 1, length: 2), message: "Before it."),
+        Diagnostic(range: NSRange(location: 0, length: 4), severity: .warning, message: "Past it."),
+    ])
 }
 
 @Test func aBareCarriageReturnBeforeARecordKeepsItsLineBreak() {
@@ -297,4 +305,106 @@ private func twoRecords() -> (String, ExpandedRecords) {
     #expect(mapped.text == "é😀\n{b}\né\n")
     #expect(mapped.pieces.map(\.editor) == [NSRange(location: 4, length: 6)])
     #expect(mapped.pieces.map(\.file) == [NSRange(location: 4, length: 3)])
+}
+
+@Test func aRecordSavedOnTwoLinesCountsBothFileLines() {
+    var records = ExpandedRecords()
+    let text = "a\nx: 1\ny: 2\n   z\nb\n"
+    records.add(range: NSRange(location: 2, length: ("x: 1\ny: 2\n   z" as NSString).length), original: "1,\"2\nz\"")
+    let lines = LineIndex(text)
+    let mapped = (0..<5).map { records.fileLine(ofEditorLine: $0, lines: lines, savedLineBreaks: { _ in 1 }) }
+    #expect(mapped.map(\.line) == [0, 1, 1, 1, 3])
+    #expect(mapped.map(\.isFirst) == [true, true, false, false, true])
+}
+
+@Test func recordsKeepTheContextTheyWereExpandedWith() {
+    var records = ExpandedRecords()
+    let context = RecordContext(labels: ["x"], original: "1")
+    records.add(range: NSRange(location: 0, length: 4), original: "1", context: context)
+    #expect(records.records.first?.context == context)
+    // An edit inside the record changes it, so saving collapses it, with its context.
+    records.applyEdit(editedRange: NSRange(location: 3, length: 1), delta: 0, in: "x: 2\n" as NSString)
+    var seen: [RecordContext] = []
+    let file = records.fileText(of: "x: 2\n") { text, context in
+        seen.append(context)
+        return "2"
+    }
+    #expect(seen == [context])
+    #expect(file.text == "2\n")
+}
+
+/// "a\nx: 1\ny: 2\nb\n" with "x: 1\ny: 2" at {2, 9} expanded, where edits at the edges join the record, as for CSV.
+private func joining() -> (String, ExpandedRecords) {
+    var records = ExpandedRecords()
+    records.joinsEditsAtEdges = true
+    records.add(range: NSRange(location: 2, length: 9), original: "1,2")
+    return ("a\nx: 1\ny: 2\nb\n", records)
+}
+
+@Test func editsAtTheEdgesJoinTheRecordWhenAsked() {
+    var (text, records) = joining()
+    edit(&text, &records, NSRange(location: 11, length: 0), "3")
+    #expect(records.records.map(\.range) == [NSRange(location: 2, length: 10)])
+    #expect(records.records.first?.isChanged == true)
+    edit(&text, &records, NSRange(location: 2, length: 0), "z")
+    #expect(text == "a\nzx: 1\ny: 23\nb\n")
+    #expect(records.records.map(\.range) == [NSRange(location: 2, length: 11)])
+}
+
+@Test func lineBreaksTypedAtTheEdgesStayOutsideAJoiningRecord() {
+    var (text, records) = joining()
+    edit(&text, &records, NSRange(location: 11, length: 0), "\nw")
+    #expect(records.records.map(\.range) == [NSRange(location: 2, length: 9)])
+    #expect(records.records.first?.isChanged == true)
+    (text, records) = joining()
+    edit(&text, &records, NSRange(location: 2, length: 0), "w\n")
+    #expect(records.records.map(\.range) == [NSRange(location: 4, length: 9)])
+    (text, records) = joining()
+    edit(&text, &records, NSRange(location: 11, length: 0), "\r")
+    #expect(text == "a\nx: 1\ny: 2\r\nb\n")
+    #expect(records.records.map(\.range) == [NSRange(location: 2, length: 9)])
+}
+
+@Test func deletingALineBreakNextToAJoiningRecordTakesInTheLine() {
+    var (text, records) = joining()
+    edit(&text, &records, NSRange(location: 11, length: 1), "")
+    #expect(text == "a\nx: 1\ny: 2b\n")
+    #expect(records.records.map(\.range) == [NSRange(location: 2, length: 10)])
+    (text, records) = joining()
+    edit(&text, &records, NSRange(location: 1, length: 1), "")
+    #expect(text == "ax: 1\ny: 2\nb\n")
+    #expect(records.records.map(\.range) == [NSRange(location: 0, length: 10)])
+    #expect(records.records.first?.isChanged == true)
+}
+
+@Test func editsNotTouchingAJoiningRecordMoveItOrLeaveIt() {
+    var (text, records) = joining()
+    edit(&text, &records, NSRange(location: 0, length: 1), "zz")
+    #expect(records.records.map(\.range) == [NSRange(location: 3, length: 9)])
+    edit(&text, &records, NSRange(location: 13, length: 0), "q")
+    #expect(records.records.map(\.range) == [NSRange(location: 3, length: 9)])
+    #expect(records.records.first?.isChanged == false)
+}
+
+@Test func deletingTheLineBreakBetweenTwoJoiningRecordsMergesThem() {
+    var text = "x: 1\nx: 2\n"
+    var records = ExpandedRecords()
+    records.joinsEditsAtEdges = true
+    records.add(range: NSRange(location: 0, length: 4), original: "1")
+    records.add(range: NSRange(location: 5, length: 4), original: "2")
+    edit(&text, &records, NSRange(location: 4, length: 1), "")
+    #expect(records.records.map(\.range) == [NSRange(location: 0, length: 8)])
+    #expect(records.records.first?.expanded == nil)
+}
+
+@Test func aRecordTypedBackToCanonicallyEquivalentTextIsStillChanged() {
+    var text = "\u{E9}e\u{301}\n"
+    var records = ExpandedRecords()
+    records.add(range: NSRange(location: 0, length: 3), original: "o", expanded: "\u{E9}e\u{301}")
+    edit(&text, &records, NSRange(location: 0, length: 1), "e\u{301}")
+    edit(&text, &records, NSRange(location: 2, length: 2), "\u{E9}")
+    // As long as the expanded text in UTF-16, and equal to it as a String, but not the same text.
+    #expect(Array(text.utf16) == Array("e\u{301}\u{E9}\n".utf16))
+    #expect(records.records.map(\.range) == [NSRange(location: 0, length: 3)])
+    #expect(records.isChanged(records.records[0], in: text as NSString))
 }
