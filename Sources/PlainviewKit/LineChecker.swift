@@ -65,6 +65,8 @@ public struct LineChecker: Sendable {
     /// `RecordExpander.isBlankRow(_:)` calls so. Expects a complete list: blank lines at the end of it are treated as the
     /// end of the file, so they don't warn. Each message names the file line its problem is on, which in row mode
     /// (`LineList.scanner`) counts the line breaks inside rows; without a scanner, the line itself.
+    /// Rows are checked as `problems(inLine:of:header:index:recordFollows:)` checks one, and in row mode file lines are
+    /// looked up in one `FileLineIndex`, made before checking.
     /// `progress` gets the result so far every `every` lines;
     /// `isCancelled` is asked every 1,000 lines. Both are called on the calling thread, so `Task.isCancelled` works,
     /// while the lines between are checked on a large stack.
@@ -94,25 +96,70 @@ public struct LineChecker: Sendable {
         check(LineDocument(lines: lines), header: header, every: every, isCancelled: isCancelled, progress: progress)
     }
 
+    /// Whether a row of the document is blank, as the bundle says (`RecordExpander.isBlankRow(_:)`): blank rows hold no
+    /// record, and before a record they get the blank row warning, if the bundle has one.
+    public func isBlank(line: Int, of document: LineDocument) -> Bool {
+        expander.isBlankRow(document.text(ofLine: line))
+    }
+
+    /// The problems that checking the whole document (`check(_:header:every:isCancelled:progress:)`) finds in one row,
+    /// for checking a row again once it changes: `header` is the context of every row after the first, the one
+    /// `check` asks for, and `index`, when given, a `FileLineIndex` of this document, to look up the file line its
+    /// messages name; without one, the document walks its changes for it. A blank row gets the blank row warning when
+    /// `recordFollows` says a row that isn't blank (`isBlank(line:of:)`) comes after it, and the bundle has the
+    /// warning. Whatever the row, the problems aren't capped at `maxEach`, as only a whole check counts them.
+    public func problems(inLine line: Int, of document: LineDocument, header: RecordContext, index: FileLineIndex?,
+                         recordFollows: () -> Bool) -> [LineProblem] {
+        let text = document.text(ofLine: line)
+        guard let problems = rowProblems(text, inLine: line, header: header) else {
+            guard let warning = expander.blankLineWarning, recordFollows() else { return [] }
+            return [Self.problem(Self.blankLineProblem(text, warning: warning), inLine: line, text: nil,
+                                 of: document, index: index)]
+        }
+        return problems.map { Self.problem($0, inLine: line, text: text, of: document, index: index) }
+    }
+
+    /// The problems the bundle finds in a row's text, or nil when it is blank: the first row is checked with no
+    /// context, the rest with `header`.
+    func rowProblems(_ text: String, inLine line: Int, header: RecordContext) -> [Diagnostic]? {
+        guard !expander.isBlankRow(text) else { return nil }
+        return expander.checkRow(text, context: line == 0 ? .none : header)
+    }
+
+    /// A problem in row `line`, whose text is `text` when the problem may be past a line break in it, its message
+    /// starting "Line N: " with the file line it is on: in row mode (`LineList.scanner`), counting the line breaks in
+    /// the rows before and in its own row before it; without a scanner, the row.
+    static func problem(_ problem: Diagnostic, inLine line: Int, text: String?, of document: LineDocument,
+                        index: FileLineIndex?) -> LineProblem {
+        var fileLine = line
+        if document.lines.scanner != nil {
+            fileLine = index?.fileLine(ofLine: line) ?? document.fileLine(ofLine: line)
+            if let text { fileLine += LineBreakCount.before(problem.range.location, in: text) }
+        }
+        return LineProblem(line: line, diagnostic: Diagnostic(range: problem.range, severity: problem.severity,
+                                                              message: "Line \(fileLine + 1): \(problem.message)"))
+    }
+
     /// The result so far, and what checking the next line needs to know. Safe to share because `withLargeStack`
     /// waits for the work it runs, so only one thread uses it at a time.
     private final class State: @unchecked Sendable {
         let document: LineDocument
-        let expander: any RecordExpander
+        let checker: LineChecker
         let blankLineWarning: String?
         /// The context of every line after the first.
         let header: RecordContext
-        /// Whether rows can hold line breaks, which then move a problem's file line down.
-        let rowMode: Bool
+        /// In row mode, where rows can hold line breaks, which then move a problem's file line down: the file lines of
+        /// the document's rows.
+        let index: FileLineIndex?
         var result = Result()
         /// The start of the blank lines since the last record. They are only a problem once a record follows them.
         var blankStart: Int?
 
         init(document: LineDocument, expander: any RecordExpander, header: RecordContext) {
             self.document = document
-            self.expander = expander
+            checker = LineChecker(expander: expander)
             self.header = header
-            rowMode = document.lines.scanner != nil
+            index = document.lines.scanner != nil ? FileLineIndex(document) : nil
             blankLineWarning = expander.blankLineWarning
         }
 
@@ -121,18 +168,14 @@ public struct LineChecker: Sendable {
             if problem.severity == .error { result.errors += 1 } else { result.warnings += 1 }
             let kept = problem.severity == .error ? result.errors : result.warnings
             guard kept <= LineChecker.maxEach else { return }
-            var fileLine = line
-            if rowMode {
-                fileLine = document.fileLine(ofLine: line)
-                if let text { fileLine += LineBreakCount.before(problem.range.location, in: text) }
-            }
-            result.problems.append(LineProblem(line: line, diagnostic: Diagnostic(
-                range: problem.range, severity: problem.severity, message: "Line \(fileLine + 1): \(problem.message)")))
+            result.problems.append(LineChecker.problem(problem, inLine: line, text: text, of: document, index: index))
         }
 
+        /// Checks a row as `LineChecker.problems(inLine:of:header:index:recordFollows:)` does, counting problems past
+        /// the cap without writing their messages, and warning about blank rows once a record follows them.
         func check(_ line: Int) {
             let text = document.text(ofLine: line)
-            if expander.isBlankRow(text) {
+            guard let problems = checker.rowProblems(text, inLine: line, header: header) else {
                 if blankStart == nil, blankLineWarning != nil { blankStart = line }
                 return
             }
@@ -142,9 +185,7 @@ public struct LineChecker: Sendable {
                 result.warnings += line - kept.upperBound
                 blankStart = nil
             }
-            for problem in expander.checkRow(text, context: line == 0 ? .none : header) {
-                add(problem, line: line, text: text)
-            }
+            for problem in problems { add(problem, line: line, text: text) }
         }
     }
 }

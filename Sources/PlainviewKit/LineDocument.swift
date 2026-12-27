@@ -52,8 +52,12 @@ public struct LineDocument: Sendable {
 
     /// The file line, from 0, where a row starts in the document as it would be saved: the rows before it, and the line
     /// breaks inside them, from the spans of the lists they read (`LineList.extraLines(inRows:)`) or counted in new text
-    /// (`LineBreakCount`). Past the last row, where it would start. Without a scanner, the row itself. O(changes).
+    /// (`LineBreakCount`). Past the last row, where it would start. Without a scanner, the row itself.
+    ///
+    /// Walks every change, and the text of those before the row: for one lookup. For many, such as every problem of
+    /// a check, the gutter or Go to Line, make a `FileLineIndex` once per version of the document and ask it.
     public func fileLine(ofLine line: Int) -> Int {
+        guard lines.scanner != nil else { return line }   // a lone CR in a JSONL line doesn't end it
         var rows = 0
         var extra = 0
         for segment in edits.segments(in: lines) {
@@ -74,8 +78,10 @@ public struct LineDocument: Sendable {
     }
 
     /// The row holding a file line, from 0, in the document as it would be saved; past the end, the row it would be.
-    /// Without a scanner, the line itself. O(changes).
+    /// Without a scanner, the line itself. Walks every change, as `fileLine(ofLine:)` does: for many lookups, use a
+    /// `FileLineIndex`.
     public func line(containingFileLine fileLine: Int) -> Int {
+        guard lines.scanner != nil else { return fileLine }
         var rows = 0
         var lineAtRows = 0   // the file line where row `rows` starts
         for segment in edits.segments(in: lines) {

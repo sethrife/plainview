@@ -290,6 +290,8 @@ private func roundTrip(_ row: String, header: String) throws -> String {
 }
 
 extension CSVRecordExpanderTests {
+    func crlfContext(original: String) -> RecordContext { RecordContext(labels: ["a", "b"], original: original, lineBreak: "\r\n") }
+
     @Test func changedFieldsGetTheFilesLineBreak() throws {
         let expander = CSVLanguage.csv.recordExpander!
         let context = RecordContext(labels: ["a", "b"], original: "1,2", lineBreak: "\r\n")
@@ -297,6 +299,10 @@ extension CSVRecordExpanderTests {
         #expect(try expander.collapse("a: x\n   y\nb: 2", context: context) == "\"x\r\ny\",2")
         let kept = RecordContext(labels: ["a", "b"], original: "\"p\nq\",2", lineBreak: "\r\n")
         #expect(try expander.collapse("a: p\n   q\nb: 3", context: kept) == "\"p\nq\",3")   // unchanged field keeps LF
+        // A line break before a combining mark is still a line break, and gets the file's too.
+        let mark = try expander.expand("\"x\n\u{301}y\",2", context: context, options: options)
+        #expect(try expander.collapse(mark, context: context) == "\"x\r\n\u{301}y\",2")
+        #expect(try expander.collapse(mark, context: crlfContext(original: "\"x\n\u{301}y\",2")) == "\"x\n\u{301}y\",2")
         // The default stays a line feed, as small files have always written.
         let plain = RecordContext(labels: ["a", "b"], original: "1,2")
         #expect(plain.lineBreak == "\n")

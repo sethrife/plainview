@@ -551,3 +551,61 @@ extension RowModeTests {
         #expect(try LineFileWriter.write(rows, edits: edits, to: url).needsRescan)
     }
 }
+
+// MARK: File lines, looked up many times
+
+extension RowModeTests {
+    @Test func aFileLineIndexAnswersAsTheDocumentDoes() throws {
+        var random = SplitMix(state: 0x1D3E_2026_1227)
+        func pick<T>(_ items: [T]) -> T { items.randomElement(using: &random)! }
+        func rowText() -> String {
+            var text = pick(["a", "bc", "", "x y"])
+            for _ in 0..<Int.random(in: 0...2, using: &random) { text += pick(["\\\n", "\\\r\n", "\\\r"]) + pick(["a", "q"]) }
+            return text
+        }
+        for round in 0..<300 {
+            let rows = Int.random(in: 0..<12, using: &random)
+            let bytes = (0..<rows).map { _ in rowText() + pick(["\n", "\r\n", "\r"]) }.joined()
+            let list = try list(bytes, chunk: Int.random(in: 1...16, using: &random))
+            var edits = LineEdits()
+            if Bool.random(using: &random) {
+                // Rows of another list, as after a save that undo goes back over.
+                let other = try self.list((0..<Int.random(in: 1..<6, using: &random)).map { _ in rowText() + "\n" }.joined())
+                edits = LineEdits.lines(of: other, replacing: list)
+            }
+            for _ in 0..<Int.random(in: 0...8, using: &random) {
+                let count = edits.count(in: list)
+                switch Int.random(in: 0..<3, using: &random) {
+                case 0 where count > 0:
+                    edits.set(line: Int.random(in: 0..<count, using: &random), to: rowText(), mayHoldLineBreaks: true)
+                case 1: edits.insert([rowText()], at: Int.random(in: 0...count, using: &random), mayHoldLineBreaks: true)
+                case 2 where count > 0:
+                    let start = Int.random(in: 0..<count, using: &random)
+                    edits.delete(start..<Int.random(in: start + 1...min(count, start + 3), using: &random))
+                default: break
+                }
+            }
+            let document = LineDocument(lines: list, edits: edits)
+            let index = FileLineIndex(document)
+            let lines = document.fileLine(ofLine: document.count) + 3
+            let context = Comment(rawValue: "round \(round): \(bytes.debugDescription)")
+            #expect((0...document.count + 3).map(index.fileLine(ofLine:))
+                    == (0...document.count + 3).map(document.fileLine(ofLine:)), context)
+            #expect((0...lines).map(index.line(containingFileLine:)) == (0...lines).map(document.line(containingFileLine:)),
+                    context)
+        }
+    }
+
+    @Test func withoutAScannerAFileLineIndexGivesRows() throws {
+        var plain = LineList(file: try LineFile(data: Data("a\nb\\\nc\n".utf8)))
+        plain.scanAll()
+        var edits = LineEdits()
+        edits.insert(["x\ry"], at: 1)   // a carriage return inside a JSONL line doesn't end it
+        let document = LineDocument(lines: plain, edits: edits)
+        let index = FileLineIndex(document)
+        #expect((0..<7).map(index.fileLine(ofLine:)) == Array(0..<7))
+        #expect((0..<7).map(index.line(containingFileLine:)) == Array(0..<7))
+        #expect((0..<7).map(document.fileLine(ofLine:)) == Array(0..<7))
+        #expect((0..<7).map(document.line(containingFileLine:)) == Array(0..<7))
+    }
+}

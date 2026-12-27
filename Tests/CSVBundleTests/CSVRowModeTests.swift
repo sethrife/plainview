@@ -79,6 +79,9 @@ import Testing
                 == first + [total + 1, total + 2], context)
         let rows = (0..<total + 3).map { line in line >= total ? texts.count + line - total : first.lastIndex { $0 <= line }! }
         #expect((0..<total + 3).map { document.line(containingFileLine: $0) } == rows, context)
+        let index = FileLineIndex(document)
+        #expect((0...texts.count + 2).map { index.fileLine(ofLine: $0) } == first + [total + 1, total + 2], context)
+        #expect((0..<total + 3).map { index.line(containingFileLine: $0) } == rows, context)
     }
 
     @Test func savingFindsTheRowsAFreshScanFinds() throws {
@@ -247,5 +250,66 @@ extension CSVRowModeTests {
         // Both kinds of save came up.
         #expect(rescans.allSatisfy { $0 > 100 } && transformRescans.allSatisfy { $0 > 100 },
                 "\(rescans) \(transformRescans)")
+    }
+}
+
+// MARK: Checking rows
+
+extension CSVRowModeTests {
+    /// Checking one row, as the app does for rows that change, finds what checking the whole document finds there.
+    @Test func checkingOneRowFindsWhatTheWholeCheckFinds() throws {
+        var random = SeededGenerator(seed: 0xC4EC_2026)
+        func row(_ random: inout SeededGenerator) -> String {
+            switch Int.random(in: 0..<5, using: &random) {
+            case 0: return ""
+            case 1: return ["a,\"b", "1", "\"x\"y,2", "a,b,c,d"].randomElement(using: &random)!
+            default: return closedRow(&random)
+            }
+        }
+        let expander = try #require(CSVLanguage.csv.recordExpander)
+        let checker = LineChecker(expander: expander)
+        for round in 0..<500 {
+            let (bytes, list, edits) = try randomDocument(&random, row: row)
+            let document = LineDocument(lines: list, edits: edits)
+            let header = document.count > 0 ? expander.context(forHeader: document.text(ofLine: 0)) : .none
+            let whole = checker.check(document, header: { _ in header })
+            let index = FileLineIndex(document)
+            let context = Comment(rawValue: "round \(round): \(bytes.debugDescription)")
+            var found: [LineProblem] = []
+            for line in 0..<document.count {
+                let recordFollows = { (line + 1..<document.count).contains { !checker.isBlank(line: $0, of: document) } }
+                let one = checker.problems(inLine: line, of: document, header: header, index: index,
+                                           recordFollows: recordFollows)
+                #expect(one == checker.problems(inLine: line, of: document, header: header, index: nil,
+                                                recordFollows: recordFollows), context)
+                found += one
+            }
+            #expect(found == whole.problems, context)
+        }
+    }
+
+    /// Problems in changed rows name their file lines without walking the changes for each: checking many changed
+    /// rows that each have a problem takes about as long as checking them without.
+    @Test func checkingManyChangedRowsWithProblemsIsAboutAsFastAsWithout() throws {
+        let bundle = CSVLanguage.csv
+        let list = try list("a,b,c\r\n1,2,3\r\n")
+        let expander = try #require(bundle.recordExpander)
+        let checker = LineChecker(expander: expander)
+        let row = "1,\"multi\r\nline value here\",xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        // A change of its own for every row.
+        func document(_ text: String) -> LineDocument {
+            var edits = LineEdits()
+            edits.insert(Array(repeating: text, count: 5_000), at: 1, mayHoldLineBreaks: true)
+            return LineDocument(lines: list, edits: edits)
+        }
+        let withProblems = document(row + ",extra"), without = document(row)
+        let header: (LineDocument) -> RecordContext = { expander.context(forHeader: $0.text(ofLine: 0)) }
+        let clock = ContinuousClock()
+        var result = LineChecker.Result()
+        let slow = clock.measure { result = checker.check(withProblems, header: header) }
+        let base = clock.measure { _ = checker.check(without, header: header) }
+        #expect(result.problems.count == LineChecker.maxEach)
+        #expect(result.problems.last?.diagnostic.message == "Line \(1 + 2 * 999 + 1): Row has 4 fields; the header has 3.")
+        #expect(slow / base < 3, "with problems \(slow), without \(base)")
     }
 }
