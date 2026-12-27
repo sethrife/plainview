@@ -450,10 +450,92 @@ extension AppTests {
             let (document, window) = try open(Self.contents([3: "3\t\"a\nb\""]), name: "type.csv")
             let list = try await checked(window)
             #expect(list.lineCount == Self.rowCount + 1)
+            window.expandRecord(line: 6)
+            endEvent()
+            // Row 6: with commas, row 3 is two rows.
+            try #require(list.expandedRecord(ofLine: 6)).text = "id:   5\nnote: changed"
+            window.collapseRecord(line: 6)
+            endEvent()
+            // Unsaved: saved first, then the type changes.
             document.chooseType("tsv")
-            #expect(window.status.separator == "\t")
+            #expect(await waitUntil { window.status.separator == "\t" })
             #expect(await waitUntil { list.lines.isComplete && list.lineCount == Self.rowCount })
             #expect(window.surface === list)
+            #expect(try fileText(document) == Self.contents([3: "3\t\"a\nb\"", 5: "5,changed"]))
+            #expect(document.undoManager?.undoActionName == "Change File Type")
+            #expect(text(list, 5) == "5,changed")
+            // Undo puts back CSV and the rows it found, and the steps before it work on their own rows.
+            document.undoManager?.undo()
+            endEvent()
+            #expect(window.status.typeID == "csv")
+            #expect(window.status.separator == ",")
+            #expect(await waitUntil { list.lines.isComplete && list.lineCount == Self.rowCount + 1 })
+            #expect(text(list, 6) == "5,changed")
+            #expect(document.undoManager?.undoActionName == "Collapse Record")
+            document.undoManager?.undo()
+            endEvent()
+            #expect(text(list, 6) == Self.row(5))
+            #expect(list.expandedRecord(ofLine: 6)?.text == "id:   5\nnote: changed")
+            document.undoManager?.redo()   // Collapse Record
+            endEvent()
+            document.undoManager?.redo()   // Change File Type
+            endEvent()
+            #expect(window.status.typeID == "tsv")
+            #expect(await waitUntil { list.lines.isComplete && list.lineCount == Self.rowCount })
+            #expect(text(list, 5) == "5,changed")
+            await saved(document)
+            #expect(try fileText(document) == Self.contents([3: "3\t\"a\nb\"", 5: "5,changed"]))
+        }
+
+        @Test func choosingCSVForALargeJSONLFileIsOneUndoStep() async throws {
+            func record(_ n: Int) -> String { "{ \"id\": \(n), \"pad\": \"" + Self.pad + "\" }" }
+            let count = DocumentWindowController.largeFileLimit / 100 + 100
+            // A quote at a field's start in CSV, closed on the next line: one CSV row of two lines.
+            var records = (0..<count).map(record)
+            records[3] = "\"a"
+            records[4] = "b\""
+            let (document, window) = try open(records.joined(separator: "\n") + "\n", name: "rows.jsonl")
+            let list = try await checked(window)
+            #expect(list.lineCount == count)
+            document.chooseType("csv")
+            #expect(await waitUntil { list.lines.isComplete && list.lineCount == count - 1 })
+            #expect(list.lines.scanner != nil)
+            #expect(document.undoManager?.undoActionName == "Change File Type")
+            document.undoManager?.undo()
+            endEvent()
+            #expect(window.status.typeID == "jsonl")
+            #expect(await waitUntil { list.lines.isComplete && list.lineCount == count })
+            #expect(list.lines.scanner == nil)
+            #expect(text(list, 3) == "\"a")
+        }
+
+        @Test func rowsFoundAgainForAnotherExtensionClearUndo() async throws {
+            let (document, window) = try open(Self.contents([3: "3\t\"a\nb\""]), name: "renamed.csv")
+            let list = try await checked(window)
+            // Row 6 is file row 5: with commas, row 3 is two rows.
+            window.lineChanged(6, to: "5,changed")
+            #expect(document.undoManager?.canUndo == false)   // a collapse's line change alone is no step
+            window.expandRecord(line: 7)
+            endEvent()
+            #expect(document.undoManager?.canUndo == true)
+            try #require(list.expandedRecord(ofLine: 7)).text = "id:   6\nnote: typed"
+            // Another program renames the file: rows are found as TSV finds them once the changes are saved, and
+            // until then the list keeps reading them as CSV.
+            let url = try #require(document.fileURL)
+            let renamed = url.deletingPathExtension().appendingPathExtension("tsv")
+            try FileManager.default.moveItem(at: url, to: renamed)
+            document.fileURL = renamed
+            #expect(window.status.typeID == "tsv")
+            #expect(document.lines.map { !$0.scansAlike(LineList(file: $0.file, scanner: document.rowScanner)) } == true)
+            #expect(list.lineCount == Self.rowCount + 1)
+            window.expandRecord(line: 8)
+            endEvent()
+            #expect(list.expandedRecord(ofLine: 8)?.text == "id:   7\nnote: " + Self.pad)
+            #expect(await waitUntil { list.lines.isComplete && list.lineCount == Self.rowCount })
+            #expect(try fileText(document) == Self.contents([3: "3\t\"a\nb\"", 5: "5,changed", 6: "6,typed"]))
+            #expect(document.undoManager?.canUndo == false)
+            #expect(document.problem == .notice("Undo isn't available because the file's rows were found again for its "
+                                                + "new type."))
         }
 
         @Test func turningOffTheHeaderRechecksAndRelabels() async throws {

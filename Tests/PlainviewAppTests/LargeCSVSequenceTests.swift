@@ -349,6 +349,30 @@ extension AppTests {
 }
 
 extension AppTests.LargeCSVSequenceTests {
+    /// A type change in the list rescans rows without clearing undo: an undo step from before then works on a row
+    /// that is now another row.
+    @Test func undoingACollapseAfterChoosingTSVOverwritesAnotherRow() async throws {
+        let original = Self.joined(Self.rows([1: "1\t\"a", 2: "b\""]))
+        let (document, window) = try open(original, name: "typechange.csv")
+        let list = try #require(window.surface as? RecordListView)
+        await settle(window, list)
+        #expect(list.lineCount == Self.rowCount)
+        editRow(window, list, 5, value: "Z")
+        #expect(text(list, 5) == "5," + Self.pad + "Z")
+        await saved(document)
+        document.chooseType("tsv")
+        await settle(window, list)
+        #expect(list.lineCount == Self.rowCount - 1)
+        // Row 5 of the file is now row 4; row 5 is the file's row 6.
+        #expect(text(list, 5) == "6," + Self.pad)
+        let undoName = document.undoManager?.undoActionName
+        document.undoManager?.undo()
+        await settle(window, list)
+        await saved(document)
+        let file = try String(contentsOf: try #require(document.fileURL), encoding: .utf8)
+        #expect(file.contains("\n6," + Self.pad + "\n"), "undo '\(undoName ?? "")' took out row 6")
+    }
+
     /// Change the separator, edit, start a save, and while it writes undo everything: the file must end as it was.
     @Test func undoingEverythingWhileASaveWrites() async throws {
         let original = Self.joined(Self.rows(Self.mixed))
@@ -409,6 +433,49 @@ extension AppTests.LargeCSVSequenceTests {
         _ = await waitUntil { !document.hasUnautosavedChanges }
         await settle(window, list)
         try check(document, window, list, "after separator during save")
+        // Typed during the save, so saved by another before the separator changed.
+        #expect(window.status.separator == ";")
+        #expect(document.undoManager?.undoActionName == "Change Separator")
+        let file = try String(contentsOf: try #require(document.fileURL), encoding: .utf8)
+        // Read with commas, row 4 was `b"`, the end of row 3 with semicolons, and row 6 the end of `5,"two`.
+        #expect(file.contains("\n\"b\"\"Z\"\n"))
+        #expect(file.contains("\nlinesY\"\n"))
+    }
+
+    /// A change of separator waits for saves while the user keeps typing during each, then gives up with a notice.
+    @Test func changingTheSeparatorWhileTypingDuringEverySaveGivesUp() async throws {
+        let original = Self.joined(Self.rows(Self.mixed))
+        let (document, window) = try open(original, name: "keeptyping.csv")
+        let list = try #require(window.surface as? RecordListView)
+        await settle(window, list)
+        window.lineChanged(20, to: "20,typed")
+        var release: DispatchSemaphore?
+        for attempt in 0..<DocumentWindowController.rescanAttempts {
+            let writing = DispatchSemaphore(value: 0)
+            let held = DispatchSemaphore(value: 0)
+            document.beforeNextLineWriteForTesting {
+                writing.signal()
+                _ = held.wait(timeout: .now() + 20)
+            }
+            release?.signal()
+            if attempt == 0 { window.setSeparator(";") }
+            #expect(await waitUntil { writing.wait(timeout: .now()) == .success })
+            window.lineChanged(21 + attempt, to: "\(21 + attempt),typed")
+            release = held
+        }
+        release?.signal()
+        #expect(await waitUntil { document.problem != nil })
+        await settle(window, list)
+        #expect(document.problem == .notice("The separator didn't change because the document changed while it was "
+                                            + "saved. Choose it again."))
+        #expect(window.status.separator == ",")
+        #expect(!window.isSavingToRescan)
+        _ = await waitUntil { !document.hasUnautosavedChanges }
+        await settle(window, list)
+        try check(document, window, list, "after giving up")
+        #expect(try String(contentsOf: try #require(document.fileURL), encoding: .utf8)
+                == Self.joined(Self.rows(Self.mixed.merging([19: "20,typed", 20: "21,typed", 21: "22,typed",
+                                                             22: "23,typed"]) { $1 })))
     }
 
     /// Convert, then undo it while the save of the converted file writes.

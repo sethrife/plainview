@@ -43,6 +43,14 @@ public final class DocumentWindowController: NSWindowController {
     var listHeader = RecordContext.none
     /// Whether the list's changes are being saved so its rows can be found again, as after a change of separator.
     var isSavingToRescan = false
+    /// While the user's change of separator or type finds the list's rows again, which registers its own undo step:
+    /// rows found again otherwise clear undo (`rescanList(_:)`).
+    var isChangingListRows = false
+    /// The list as it was before the user chose a type that finds its rows otherwise, for that change's undo step,
+    /// from when the choice is allowed until it is applied (`mayChooseListType`).
+    var listStateBeforeType: ListState?
+    /// The attempt a change of type that waited for saves is on (`waitsForSave`), while it is chosen again.
+    var rescanAttempt = 0
     /// The file, as it was, that couldn't be mapped for the record list, so the list isn't tried again until it changes.
     private var unmappableFile: FileVersion?
     /// Whether unsaved edits are being saved so the record list can show.
@@ -143,7 +151,7 @@ public final class DocumentWindowController: NSWindowController {
             if let separator { setSeparator(separator) } else { chooseOtherSeparator(nil) }
         }
         document.onTypeChange = { [weak self] in self?.applyType() }
-        document.mayChooseType = { [weak self] in self?.mayChooseType(giving: $0) ?? true }
+        document.mayChooseType = { [weak self] id, bundle in self?.mayChooseType(id, giving: bundle) ?? true }
         document.onStateChange = { [weak self] in self?.stateChanged() }
         document.onReload = { [weak self] in self?.reload() }
         connectSurface()
@@ -417,9 +425,10 @@ public final class DocumentWindowController: NSWindowController {
         listHeader = header(of: list)
     }
 
-    /// The context of the rows after the first, from the first row as the document has it now.
+    /// The context of the rows after the first, from the first row as the document has it now, read by the list's
+    /// expander, which keeps the type its rows were found with until they are found again (`applyType(to:)`).
     func header(of list: RecordListView) -> RecordContext {
-        guard let expander = typeBundle?.recordExpander, list.lineCount > 0 else { return .none }
+        guard typeBundle?.recordExpander != nil, let expander = list.expander, list.lineCount > 0 else { return .none }
         return expander.context(forHeader: list.edits.text(ofLine: 0, in: list.lines))
     }
 
@@ -527,6 +536,7 @@ public final class DocumentWindowController: NSWindowController {
         status.separator = separatorChoice?.separator
         // Not while the list waits to give way to a type without records, whose records it still saves.
         if let list = surface as? RecordListView, source.bundle?.canUseRecordList == true { applyType(to: list) }
+        listStateBeforeType = nil
         window?.toolbar?.validateVisibleItems()
         guard let editor = surface as? EditorView else {
             NotificationCenter.default.post(name: Self.typeDidChange, object: self)
@@ -573,7 +583,8 @@ public final class DocumentWindowController: NSWindowController {
 
     /// Whether the user may choose a type giving `bundle`. Not when that would collapse expanded records and one is
     /// invalid: its problem is shown and selected, and nothing changes, as for a change of separator.
-    private func mayChooseType(giving bundle: (any LanguageBundle)?) -> Bool {
+    private func mayChooseType(_ id: String, giving bundle: (any LanguageBundle)?) -> Bool {
+        if let list = surface as? RecordListView { return mayChooseListType(id, giving: bundle, in: list) }
         guard let recordEditor, !recordEditor.records.isEmpty,
               bundle?.recordExpander == nil || Self.recordKey(bundle) != appliedType?.key,
               let problem = recordEditor.firstProblem else { return true }
@@ -759,7 +770,8 @@ public final class DocumentWindowController: NSWindowController {
     /// Checks every line of the record list in the background, showing problems as they are found.
     func checkLines(_ lines: LineList) {
         validation?.cancel()
-        guard let expander = typeBundle?.recordExpander, let list = surface as? RecordListView else {
+        // With the list's expander, which keeps the type its rows were found with until they are found again.
+        guard typeBundle?.recordExpander != nil, let list = surface as? RecordListView, let expander = list.expander else {
             status.isChecking = false
             return
         }
@@ -769,7 +781,7 @@ public final class DocumentWindowController: NSWindowController {
         let edits = source.lineEdits
         let document = LineDocument(lines: lines, edits: edits)
         // Rows after the first are checked against the header's context, such as CSV's field count; JSONL has none.
-        let hasHeader = typeBundle?.recordFinder?.rowScanner != nil
+        let hasHeader = list.recordContext != nil
         let header: @Sendable (LineDocument) -> RecordContext = { document in
             guard hasHeader, document.count > 0 else { return RecordContext.none }
             return expander.context(forHeader: document.text(ofLine: 0))
@@ -836,7 +848,8 @@ public final class DocumentWindowController: NSWindowController {
     /// A blank line gets the blank line warning when a record follows it, as in the check of the file. Only the changed
     /// lines are checked: blank lines before one that became blank or stopped being so keep what the check found.
     func recheck(lines changed: [Int]) {
-        guard !changed.isEmpty, let expander = typeBundle?.recordExpander, let list = surface as? RecordListView,
+        guard !changed.isEmpty, typeBundle?.recordExpander != nil, let list = surface as? RecordListView,
+              let expander = list.expander,
               let lines = source.lines else { return }
         recheckedLines.formUnion(changed)
         // Until the check has counted, its result brings these in (`show(_:in:)`).

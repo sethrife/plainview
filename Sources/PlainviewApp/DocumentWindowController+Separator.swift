@@ -93,41 +93,125 @@ extension DocumentWindowController {
 
     // MARK: In the record list
 
-    /// The list as one undo step of a change of separator puts it back: the settings, and the document's lines with
-    /// their changes, as the separator then found its rows.
+    /// The list as one undo step of a change of separator or type puts it back: the type and settings, and the
+    /// document's lines with their changes, as that type then found its rows.
     struct ListState {
-        let settings: Document.SeparatorSettings
+        let choice: Document.TypeChoice
+        /// The type the choice gave.
+        let bundleID: String?
         let lines: LineList
         let edits: LineEdits
     }
 
-    /// The list's settings, lines and changes now, with what changed expanded records would be saved as.
+    /// The list's type, settings, lines and changes now, with what changed expanded records would be saved as.
     private func listState(in list: RecordListView) -> ListState? {
         guard let lines = source.lines else { return nil }
         var edits = source.lineEdits
         for (line, saved) in list.expandedSavedLines() where line < edits.count(in: lines) {
             edits.set(line: line, to: saved, mayHoldLineBreaks: lines.scanner != nil)
         }
-        return ListState(settings: source.separatorSettingsValue, lines: lines, edits: edits)
+        return ListState(choice: source.typeChoice, bundleID: source.bundle?.info.id, lines: lines, edits: edits)
     }
 
-    /// After the type or its settings changed with the list showing: the list reads them (`configureList(_:)`), every
-    /// row is checked again when the header's context changed, and when the rows the type's scanner finds aren't
-    /// those the document holds, such as after choosing TSV for a CSV file, the rows are found again
-    /// (`rescanList(_:)`).
+    /// After the type or its settings changed with the list showing: the list reads them (`configureList(_:)`), and
+    /// every row is checked again when the header's context changed. When the rows the type's scanner finds aren't
+    /// those the document holds, such as after choosing TSV for a CSV file, the rows are found again first
+    /// (`rescanList(_:)`), and until then the list keeps the type it found them with. The user's choice of such a
+    /// type is one undo step that puts back the old type with the rows it found (`mayChooseListType`).
     func applyType(to list: RecordListView) {
+        guard source.linesMatchScanner else {
+            guard let before = listStateBeforeType, source.isChoosingType else {
+                rescanList(list)
+                return
+            }
+            listStateBeforeType = nil
+            isChangingListRows = true
+            rescanList(list)
+            isChangingListRows = false
+            // Rows can't be found again while a save reads the old ones: those found later clear undo instead.
+            guard let after = listState(in: list), after.lines != before.lines else { return }
+            registerListUndo(restoring: before, expecting: LineDocument(lines: after.lines, edits: after.edits),
+                             actionName: "Change File Type")
+            return
+        }
         let header = listHeader
         configureList(list)
-        if !source.linesMatchScanner {
-            rescanList(list)
-        } else if listHeader != header, let lines = source.lines, lines.isComplete, list.lines.isComplete {
+        if listHeader != header, let lines = source.lines, lines.isComplete, list.lines.isComplete {
             checkLines(lines)
         }
+    }
+
+    /// Whether the user may choose a type giving `bundle` with the list showing. A type whose scanner finds rows
+    /// otherwise, such as TSV for a CSV file, or CSV for JSONL, finds them again, which needs every change saved: rows
+    /// of the old list can't go into the new one. Unsaved changes are saved first, then the type is chosen again;
+    /// nothing changes while an expanded record that was changed is invalid, whose problem shows, as for Format.
+    /// When it may, the list as it is now is kept for the change's undo step (`applyType(to:)`).
+    func mayChooseListType(_ id: String, giving bundle: (any LanguageBundle)?, in list: RecordListView) -> Bool {
+        // A type without records leaves the list (`leaveList()`); one that finds rows alike changes none.
+        guard bundle?.canUseRecordList == true, let lines = source.lines,
+              !lines.scansAlike(LineList(file: lines.file, scanner: bundle?.recordFinder?.rowScanner)) else { return true }
+        guard !isSavingToRescan else {
+            NSSound.beep()
+            return false
+        }
+        if let problem = firstRecordProblem(in: list) {
+            showRecordProblem(problem)
+            return false
+        }
+        let attempt = rescanAttempt
+        rescanAttempt = 0
+        let saving = waitsForSave(in: list, attempt: attempt, notice: "The file type didn't change because the document "
+                                  + "changed while it was saved. Choose the type again.") { [weak self] attempt in
+            guard let self else { return }
+            rescanAttempt = attempt
+            defer { rescanAttempt = 0 }
+            source.chooseType(id)
+        }
+        if saving { return false }
+        // Work on every row reads the old rows; its result would be dropped anyway.
+        endLineWork()
+        for line in list.expandedLines { list.removeRecord(ofLine: line) }
+        listStateBeforeType = listState(in: list)
+        return true
+    }
+
+    /// How many saves a change that finds rows again waits for while the user keeps typing during them, before it
+    /// gives up with a notice (`waitsForSave`).
+    static let rescanAttempts = 3
+
+    /// Before a change that finds the list's rows again: saves unsaved changes, or waits for a save under way, then
+    /// runs `retry` with the next attempt, unless the save didn't work, whose problem shows. True when it saves or
+    /// waits, so the change waits too. After `rescanAttempts` saves that each left changes typed meanwhile, `notice`
+    /// says the change didn't happen, rather than wait for ever.
+    private func waitsForSave(in list: RecordListView, attempt: Int, notice: String,
+                              then retry: @escaping (_ attempt: Int) -> Void) -> Bool {
+        let unsaved = source.hasUnautosavedChanges || !source.lineEdits.isEmpty
+        guard unsaved || source.isWritingLines else { return false }
+        guard attempt < Self.rescanAttempts else {
+            show(notice: notice)
+            return true
+        }
+        isSavingToRescan = true
+        let resume = { [weak self] in
+            guard let self, !isClosed else { return }
+            isSavingToRescan = false
+            // A save that didn't work shows its problem, and nothing changes.
+            guard surface === list, source.problem == nil || source.problem.map(Self.isNotice) == true else { return }
+            retry(attempt + 1)
+        }
+        if unsaved { source.saveNow(completion: resume) } else { source.afterLineSaves(resume) }
+        return true
+    }
+
+    private static func isNotice(_ problem: Document.Problem) -> Bool {
+        if case .notice = problem { true } else { false }
     }
 
     /// Finds the file's rows again with the scanner the type and settings give now, once its changes are saved: rows
     /// of the old list can't go into the new one. Expanded records go: they were saved, and laid out with the old
     /// settings. A save that doesn't work leaves the rows as they were until a later one works (`stateChanged()`).
+    /// Only the user's own changes of separator and type are undo steps (`isChangingListRows`); rows found again
+    /// otherwise, such as after the file's extension changed, clear undo, whose steps name rows of the old list.
     func rescanList(_ list: RecordListView) {
         guard source.bundle?.canUseRecordList == true, !source.linesMatchScanner, surface === list else { return }
         // Work on every row reads the old rows; its result would be dropped anyway.
@@ -142,9 +226,13 @@ extension DocumentWindowController {
             }
             return
         }
+        let isUsers = isChangingListRows
         for line in list.expandedLines { list.removeRecord(ofLine: line) }
         guard source.rescanLines() else { return }
         showDocumentLines(in: list)
+        if !isUsers {
+            clearListUndo(notice: "Undo isn't available because the file's rows were found again for its new type.")
+        }
     }
 
     /// Clears the list's undo, whose steps name rows that are now other rows, with a notice, unless there was none.
@@ -154,11 +242,12 @@ extension DocumentWindowController {
         show(notice: notice)
     }
 
-    /// Shows the document's lines in place of the list's, read another way, such as rows found with another separator:
-    /// the problems go, and every row is checked again once the list has them all.
+    /// Shows the document's lines in place of the list's, read another way, such as rows found with another separator,
+    /// with the type they were found with: the problems go, and every row is checked again once the list has them all.
     func showDocumentLines(in list: RecordListView) {
         guard let lines = source.lines else { return }
         for line in list.expandedLines { list.removeRecord(ofLine: line) }
+        configureList(list)
         list.replaceLines(lines, edits: source.lineEdits)
         checkEveryRow(in: list)
     }
@@ -182,8 +271,9 @@ extension DocumentWindowController {
     /// Changes the separator of a large file, whose rows depend on it: unsaved changes are saved first, then the rows
     /// are found again with the new separator, as one undo step that puts back the old separator with the rows and
     /// changes it found (`registerListUndo`). Nothing changes while an expanded record that was changed is invalid: its
-    /// problem shows, as for Format.
-    private func changeListSeparator(in list: RecordListView, actionName: String,
+    /// problem shows, as for Format. Changes typed while the save writes are saved too before it changes, a few times
+    /// at most (`waitsForSave`).
+    private func changeListSeparator(in list: RecordListView, actionName: String, attempt: Int = 0,
                                      _ change: @escaping (Document) -> Void) {
         guard canChangeLines(in: list), !isSavingToRescan else {
             NSSound.beep()
@@ -193,21 +283,16 @@ extension DocumentWindowController {
             showRecordProblem(problem)
             return
         }
-        if source.hasUnautosavedChanges || !source.lineEdits.isEmpty {
-            isSavingToRescan = true
-            source.saveNow { [weak self] in
-                guard let self, !isClosed else { return }
-                isSavingToRescan = false
-                // A save that didn't work shows its problem, and the separator stays.
-                guard surface === list, !source.hasUnautosavedChanges, source.lineEdits.isEmpty else { return }
-                changeListSeparator(in: list, actionName: actionName, change)
-            }
-            return
-        }
+        let notice = "The separator didn't change because the document changed while it was saved. Choose it again."
+        if waitsForSave(in: list, attempt: attempt, notice: notice, then: { [weak self] attempt in
+            self?.changeListSeparator(in: list, actionName: actionName, attempt: attempt, change)
+        }) { return }
         for line in list.expandedLines { list.removeRecord(ofLine: line) }
         guard let before = listState(in: list) else { return }
         // Applying the settings finds the rows again (`applyType(to:)`).
+        isChangingListRows = true
         change(source)
+        isChangingListRows = false
         guard let after = listState(in: list) else { return }
         registerListUndo(restoring: before, expecting: LineDocument(lines: after.lines, edits: after.edits),
                          actionName: actionName)
@@ -255,10 +340,10 @@ extension DocumentWindowController {
         }, change: { try choice.convertingRow($0, to: separator) })
     }
 
-    /// Registers undo that puts back `previous`: its settings, then its lines and changes, which the list shows, as
-    /// they are: rows found by one separator never mix with another's. Its redo puts back the list as it is then.
-    /// Undo when the document doesn't read as `expected`, the document right after the change, as after changes not
-    /// undone, such as typing collapsed into a line by undoing its expand, says it takes them out, as undoing Format
+    /// Registers undo that puts back `previous`: its lines and changes, which the list shows, as they are, then its
+    /// type and settings: rows found by one separator never mix with another's. Its redo puts back the list as it is
+    /// then. Undo when the document doesn't read as `expected`, the document right after the change, as after changes
+    /// not undone, such as typing collapsed into a line by undoing its expand, says it takes them out, as undoing Format
     /// does.
     private func registerListUndo(restoring previous: ListState, expecting expected: LineDocument, actionName: String) {
         source.undoManager?.registerUndo(withTarget: self) { controller in
@@ -270,7 +355,7 @@ extension DocumentWindowController {
                                                + "after it. Choose Redo to bring them back.")
                 for line in list.expandedLines { list.removeRecord(ofLine: line) }
                 controller.source.restoreLines(previous.lines, edits: previous.edits)
-                controller.source.restoreSeparatorSettings(previous.settings)
+                controller.source.restoreTypeChoice(previous.choice, bundleID: previous.bundleID)
                 controller.showDocumentLines(in: list)
                 controller.registerListUndo(restoring: now, expecting: LineDocument(lines: previous.lines, edits: previous.edits),
                                             actionName: actionName)

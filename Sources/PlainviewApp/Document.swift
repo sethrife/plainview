@@ -193,8 +193,9 @@ public final class Document: NSDocument {
     /// The type chosen in the status bar. Nil follows the file extension.
     private var chosenType: String?
     var onTypeChange: (() -> Void)?
-    /// Asked before the user's choice of type, with the bundle it would give, or nil for plain text. False refuses it.
-    var mayChooseType: (((any LanguageBundle)?) -> Bool)?
+    /// Asked before the user's choice of type, with its id and the bundle it would give, or nil for plain text. False
+    /// refuses it.
+    var mayChooseType: ((_ id: String, _ bundle: (any LanguageBundle)?) -> Bool)?
 
     /// The bundle for this document, or nil for plain text. A type with a separator reads with this file's settings.
     public var bundle: (any LanguageBundle)? { bundle(choosing: chosenType) }
@@ -214,7 +215,7 @@ public final class Document: NSDocument {
     public func chooseType(_ id: String) {
         var settings = separatorSettingsValue
         if bundle(choosing: id)?.info.id != bundle?.info.id { settings.separator = nil }
-        if let mayChooseType, !mayChooseType(bundle(choosing: id, settings: settings)) { return }
+        if let mayChooseType, !mayChooseType(id, bundle(choosing: id, settings: settings)) { return }
         chosenType = id
         if settings != separatorSettingsValue {
             separatorSettings.withLock { $0 = settings }
@@ -686,7 +687,16 @@ public final class Document: NSDocument {
     /// `writeSafely(to:ofType:for:)` on its own thread, which finds the save it writes here.
     private nonisolated let lineSaves = Mutex([LineSave]())
     /// Whether a save in line mode has started and not yet finished.
-    private nonisolated var isWritingLines: Bool { lineSaves.withLock { !$0.isEmpty } }
+    nonisolated var isWritingLines: Bool { lineSaves.withLock { !$0.isEmpty } }
+    /// Work waiting for the saves in line mode under way to end (`afterLineSaves(_:)`).
+    private var afterSaves: [() -> Void] = []
+
+    /// Runs `work` once no save in line mode is under way: now, or when the last one under way ends, whether it worked
+    /// or not, such as a change of separator, which can't find rows again while a save reads the old ones.
+    func afterLineSaves(_ work: @escaping () -> Void) {
+        guard isWritingLines else { return work() }
+        afterSaves.append(work)
+    }
     /// Completions of saves waiting for the window's scan to finish.
     private var savesAfterScan: [(() -> Void)?] = []
 
@@ -1009,6 +1019,11 @@ public final class Document: NSDocument {
             completionHandler(error)
             // After AppKit's own count for the save, which may still count changes made while it was written.
             if error == nil { self.showSavedState() }
+            if !self.isWritingLines, !self.afterSaves.isEmpty {
+                let waiting = self.afterSaves
+                self.afterSaves = []
+                for work in waiting { work() }
+            }
         }
     }
 
