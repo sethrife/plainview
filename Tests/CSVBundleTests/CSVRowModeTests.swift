@@ -306,10 +306,67 @@ extension CSVRowModeTests {
         let header: (LineDocument) -> RecordContext = { expander.context(forHeader: $0.text(ofLine: 0)) }
         let clock = ContinuousClock()
         var result = LineChecker.Result()
-        let slow = clock.measure { result = checker.check(withProblems, header: header) }
-        let base = clock.measure { _ = checker.check(without, header: header) }
+        func time(_ document: LineDocument) -> Duration {
+            (0..<3).map { _ in clock.measure { result = checker.check(document, header: header) } }.min()!
+        }
+        _ = time(without)   // warm up
+        let base = time(without)
+        let slow = time(withProblems)
         #expect(result.problems.count == LineChecker.maxEach)
         #expect(result.problems.last?.diagnostic.message == "Line \(1 + 2 * 999 + 1): Row has 4 fields; the header has 3.")
         #expect(slow / base < 3, "with problems \(slow), without \(base)")
+    }
+}
+
+// MARK: Rows of a list scanned with another scanner
+
+extension CSVRowModeTests {
+    /// Rows scanned with a semicolon where `x,"a` and `b"` are two rows read as one with a comma: copied into a comma
+    /// document, a save or a transform must say to scan again rather than trust the old rows.
+    @Test func rowsOfAListWithAnotherScannerSayToScanAgain() throws {
+        let semicolon = CSVParser(separator: ";").rowScanner!
+        var old = LineList(file: try LineFile(data: Data("x,\"a\nb\"\n".utf8)), scanner: semicolon)
+        old.scanAll()
+        #expect(old.count == 2 && !old.readsPastEnds)
+        let base = try list("h\n")
+        var edits = LineEdits()
+        edits.insert(LineEdits().taken(0..<2, in: old, maxTextLines: 0), at: 1, in: base)
+        let url = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let output = try LineFileWriter.write(base, edits: edits, to: url)
+        let again = try rescan(url)
+        #expect(again.count == 2)
+        #expect(output.needsRescan)
+
+        let transformed = try LineTransform.write(LineDocument(lines: base, edits: edits), to: url,
+                                                  isBlank: { _ in false }) { $0 }
+        let rescanned = try rescan(url)
+        #expect(transformed.needsRescan || (transformed.starts == rescanned.starts && transformed.spans == rescanned.spans))
+    }
+
+    /// A list without a scanner counts as another scanner too.
+    @Test func rowsOfAListWithoutAScannerSayToScanAgain() throws {
+        var old = LineList(file: try LineFile(data: Data("\"a\nb\"\n".utf8)))
+        old.scanAll()
+        let base = try list("h\n")
+        var edits = LineEdits()
+        edits.insert(LineEdits().taken(0..<2, in: old, maxTextLines: 0), at: 1, in: base)
+        let url = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        #expect(try LineFileWriter.write(base, edits: edits, to: url).needsRescan)
+    }
+
+    /// Rows of an equal scanner's list are trusted as before.
+    @Test func rowsOfAListWithAnEqualScannerAreTrusted() throws {
+        let old = try list("1,\"a\nb\"\n2\n")
+        let base = try list("h\n")
+        var edits = LineEdits()
+        edits.insert(LineEdits().taken(0..<2, in: old, maxTextLines: 0), at: 1, in: base)
+        let url = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let output = try LineFileWriter.write(base, edits: edits, to: url)
+        #expect(!output.needsRescan)
+        let again = try rescan(url)
+        #expect(output.starts == again.starts && output.spans == again.spans)
     }
 }

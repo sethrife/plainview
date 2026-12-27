@@ -1,4 +1,7 @@
 /// A document's lines as they are now: the file's lines read through its changes.
+///
+/// File lines read the spans of the lists rows come from, as those lists' scanners found them: keep rows of a list
+/// scanned with another scanner out of `edits`, such as after a separator change (see `LineEdits`).
 public struct LineDocument: Sendable {
     public let lines: LineList
     public let edits: LineEdits

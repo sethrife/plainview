@@ -305,7 +305,12 @@ extension LineList: Equatable {
     public static func == (a: LineList, b: LineList) -> Bool {
         guard a.file.id == b.file.id, a.starts.count == b.starts.count, a.scanned == b.scanned,
               a.starts[a.starts.count - 1] == b.starts[b.starts.count - 1] else { return false }
-        switch (a.scanner, b.scanner) {
+        return a.scansAlike(b)
+    }
+
+    /// Whether the two lists find rows alike: both with equal row scanners, or neither with one.
+    public func scansAlike(_ other: LineList) -> Bool {
+        switch (scanner, other.scanner) {
         case (nil, nil): return true
         case let (one?, other?): return one.isEqual(to: other)
         default: return false

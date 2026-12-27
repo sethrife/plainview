@@ -27,6 +27,11 @@ public enum LineOrigin: Sendable, Equatable {
 /// "Line" here is the document's line as it is now; "file line" or "base line" is a line of the list passed in.
 /// After the runs, the document goes on with the file's lines from `tail` to its end, so it grows while the file is
 /// still being scanned. Deleting and adding lines at the end should wait for the scan: lines found later would follow.
+///
+/// In row mode, runs of another list's rows are only rows here when that list was scanned alike
+/// (`LineList.scansAlike(_:)`). After a separator change, which rescans the file with another scanner, don't keep
+/// changes holding rows of the old list: saving them says to scan again, but file lines (`LineDocument`,
+/// `FileLineIndex`) still read the old rows' spans. Undo of such a change should restore the old list and its changes.
 public struct LineEdits: Sendable, Equatable {
     public enum Run: Sendable, Equatable {
         /// Lines of the document's file, read from whichever list of it is passed in.

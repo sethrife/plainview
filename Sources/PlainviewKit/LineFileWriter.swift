@@ -24,7 +24,8 @@ public enum LineFileWriter {
         /// In row mode, whether `starts`, `endings` and `spans` may differ from what a scan of the new file finds, so
         /// the new file must be scanned again with the list's scanner before its list is used: when a row written
         /// may end where the bytes after it decide, being copied from a list some of whose rows do
-        /// (`LineList.readsPastEnds`), such as a CSV quote never closed, which a quote written after it can close; or
+        /// (`LineList.readsPastEnds`), such as a CSV quote never closed, which a quote written after it can close;
+        /// when rows are copied from a list scanned by another scanner, or none (`LineList.scansAlike(_:)`); or
         /// when a row of new text doesn't read on its own as exactly one such row. False without a scanner.
         public let needsRescan: Bool
 
@@ -141,7 +142,8 @@ public enum LineFileWriter {
                 let delta = written - from
                 if isRowMode {
                     appendSpans(of: list, in: range, at: starts.count - 1)   // before the copied starts
-                    if list.readsPastEnds { needsRescan = true }
+                    // Rows another scanner found may not be rows to this one, such as after a separator change.
+                    if list.readsPastEnds || !list.scansAlike(lines) { needsRescan = true }
                 }
                 // The copied lines' endings: the byte before each line feed, which is the copied line's own, or the
                 // line feed before for an empty one, here as there; in row mode, a lone CR.

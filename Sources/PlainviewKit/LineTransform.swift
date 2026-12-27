@@ -191,7 +191,9 @@ public enum LineTransform {
                 if hasLine { try endLine() }
                 // In row mode, a row read from a list and written as it was is the row the list found there.
                 let place = isRowMode ? document.edits.place(ofLine: line, in: document.lines) : nil
-                let kept = place.map { !$0.list.readsPastEnds && Self.sameBytes(&new, &text) } ?? false
+                // Only where its list found rows as this document's scanner does: not after a separator change.
+                let kept = place.map { !$0.list.readsPastEnds && $0.list.scansAlike(document.lines)
+                    && Self.sameBytes(&new, &text) } ?? false
                 if isRowMode { lastEnding = ownEnding(ofLine: line, at: place, in: document) ?? ending }
                 try new.withUTF8 { bytes in
                     let bytes = UnsafeRawBufferPointer(bytes)
