@@ -74,6 +74,10 @@ private struct RecordBundle: LanguageBundle {
         #expect(expander.validate("", context: context).count == 1)
     }
 
+    @Test func aRowIsFormattedByCollapsingItUnlessTheBundleSaysOtherwise() throws {
+        #expect(try LineExpander().formatRow("[x]") == "x")
+    }
+
     @Test func tokensCanBeMadeOutsideTheKit() {
         let token = Token(range: NSRange(location: 1, length: 2), kind: .number)
         #expect(token.range.length == 2)

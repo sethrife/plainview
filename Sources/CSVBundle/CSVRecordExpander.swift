@@ -51,6 +51,11 @@ struct CSVRecordExpander: RecordExpander {
     /// Only an empty row is blank: one of spaces is a record of one field.
     func isBlankRow(_ text: String) -> Bool { text.isEmpty }
 
+    /// The row with quotes only where needed, as Format writes it in a small file.
+    func formatRow(_ row: String) throws -> String {
+        try CSVRewriter.rewrite(row, reading: parser, writing: parser, keepsBlankRows: true, namesLines: false)
+    }
+
     /// A row of empty fields, one per label, written so that one field doesn't make a blank row.
     func emptyRecord(context: RecordContext) -> String {
         guard let labels = context.labels, !labels.isEmpty else { return "" }

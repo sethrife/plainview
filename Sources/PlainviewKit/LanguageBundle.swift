@@ -105,6 +105,10 @@ public protocol RecordExpander: Sendable {
     func isBlankRow(_ text: String) -> Bool
     /// The text of a row added to type a record in, such as CSV's empty fields under each label.
     func emptyRecord(context: RecordContext) -> String
+    /// A row as the record list's Format writes it, such as CSV's with quotes only where needed. Throws a `Diagnostic`
+    /// with a range in `row`, its message naming no line. The default collapses the row (`collapse(_:)`), which for
+    /// JSONL writes it compactly.
+    func formatRow(_ row: String) throws -> String
 }
 
 extension RecordExpander {
@@ -120,6 +124,7 @@ extension RecordExpander {
     public func checkRow(_ row: String, context: RecordContext) -> [Diagnostic] { validate(row) }
     public func isBlankRow(_ text: String) -> Bool { LineChecker.isBlank(text) }
     public func emptyRecord(context: RecordContext) -> String { "" }
+    public func formatRow(_ row: String) throws -> String { try collapse(row) }
 }
 
 /// What a record needs from the rest of the file, kept with it while it is expanded.
@@ -208,6 +213,9 @@ public protocol SeparatorChoice: Sendable {
     /// `text` with every row written with `separator` instead, quoting only what needs it.
     /// Throws a `Diagnostic` for the first quote that's never closed, or for a separator that can't split fields.
     func converting(_ text: String, to separator: Character) throws -> String
+    /// One row, as the record list holds it, written with `separator` instead, as `converting(_:to:)` writes it: an
+    /// empty row stays empty. Throws a `Diagnostic` with a range in `row` whose message names no line.
+    func convertingRow(_ row: String, to separator: Character) throws -> String
 }
 
 /// An action such as Minify. `run` throws a `Diagnostic` when the text is invalid.

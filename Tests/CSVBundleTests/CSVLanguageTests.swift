@@ -349,3 +349,15 @@ extension CSVLanguageTests {
     let plain = try #require(CSVLanguage.csv.configured(separator: ",", firstRowIsHeader: false).tokenizer)
     #expect(plain.tokens(inRow: "1,2", isFirst: true).allSatisfy { $0.kind != .key })
 }
+
+@Test func oneRowIsFormattedAndConvertedForTheList() throws {
+    let expander = try #require(CSVLanguage.csv.recordExpander)
+    #expect(try expander.formatRow("\"1\",\"a\nb\",\" c\"") == "1,\"a\nb\",\" c\"")
+    #expect(try expander.formatRow("\"x\"\"\"") == "\"x\"\"\"")
+    #expect(throws: Diagnostic(range: NSRange(location: 2, length: 1), message: "This quote is never closed.")) {
+        try expander.formatRow("1,\"never")
+    }
+    #expect(try CSVLanguage.csv.convertingRow("a,\"b;c\",\"d\ne\"", to: ";") == "a;\"b;c\";\"d\ne\"")
+    #expect(try CSVLanguage.csv.convertingRow("", to: ";") == "")
+    #expect(throws: Diagnostic.self) { try CSVLanguage.csv.convertingRow("a,b", to: "\"") }
+}
