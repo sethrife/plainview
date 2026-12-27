@@ -270,7 +270,9 @@ public final class Document: NSDocument {
     /// Puts back an earlier type choice and settings, such as for undo, and applies them once. When the type then
     /// isn't `bundleID`, such as after the file's extension changed, `bundleID` is chosen instead. A type turned off
     /// in Settings is never chosen: plain text is, unless the choice follows the extension. Drafts remember it.
-    func restoreTypeChoice(_ choice: TypeChoice, bundleID: String?) {
+    /// `writingAttribute` false leaves the settings kept on the file for the next save to write, for a change that
+    /// puts back another file's text along with them, such as undoing Convert Separator in the record list.
+    func restoreTypeChoice(_ choice: TypeChoice, bundleID: String?, writingAttribute: Bool = true) {
         let disabled = AppSettings.shared.disabledBundles
         let target = bundleID.flatMap { disabled.contains($0) ? nil : $0 }
         chosenType = choice.type
@@ -279,7 +281,8 @@ public final class Document: NSDocument {
             chosenType = target ?? Self.plainTextID
         }
         if isPlainviewDraft, let fileURL { try? drafts.setType(chosenType, of: fileURL) }
-        if let fileURL { Self.writeSeparatorSettings(choice.settings, to: fileURL) }
+        if writingAttribute, let fileURL { Self.writeSeparatorSettings(choice.settings, to: fileURL) }
+        if !writingAttribute { settingsAwaitSave.withLock { $0 = true } }
         onTypeChange?()
     }
 
@@ -288,6 +291,9 @@ public final class Document: NSDocument {
 
     /// Behind a lock: saves, which write the settings to the file, may run away from the main thread.
     private nonisolated let separatorSettings = Mutex(SeparatorSettings())
+    /// Whether settings changed without being written to the file, for the next save to write, even the defaults,
+    /// which it then writes by removing any kept there.
+    private nonisolated let settingsAwaitSave = Mutex(false)
     /// The separator the file's text suggests, for one type, worked out once each time the file is read (see
     /// `loadedText`), so it doesn't change while the user types, nor in line mode when a save maps another file.
     private var guessedSeparator: (typeID: String, value: Character?)?
@@ -296,8 +302,12 @@ public final class Document: NSDocument {
 
     var separatorSettingsValue: SeparatorSettings { separatorSettings.withLock { $0 } }
 
-    /// Chooses how fields are separated. Remembered with the file.
-    func setSeparator(_ separator: Character) { changeSeparatorSettings { $0.separator = String(separator) } }
+    /// Chooses how fields are separated. Remembered with the file: at once, or with `writingAttribute` false, by the
+    /// next save, for a change saved with new text, such as Convert Separator's in the record list, so the file never
+    /// holds the old text with the new separator's settings.
+    func setSeparator(_ separator: Character, writingAttribute: Bool = true) {
+        changeSeparatorSettings(writingAttribute: writingAttribute) { $0.separator = String(separator) }
+    }
 
     /// Chooses whether the first row names the fields. Remembered with the file.
     func setFirstRowIsHeader(_ isHeader: Bool) { changeSeparatorSettings { $0.firstRowIsHeader = isHeader } }
@@ -305,12 +315,13 @@ public final class Document: NSDocument {
     /// Puts back earlier settings, such as for undo.
     func restoreSeparatorSettings(_ settings: SeparatorSettings) { changeSeparatorSettings { $0 = settings } }
 
-    private func changeSeparatorSettings(_ change: (inout SeparatorSettings) -> Void) {
+    private func changeSeparatorSettings(writingAttribute: Bool = true, _ change: (inout SeparatorSettings) -> Void) {
         let settings = separatorSettings.withLock { settings in
             change(&settings)
             return settings
         }
-        if let fileURL { Self.writeSeparatorSettings(settings, to: fileURL) }
+        if writingAttribute, let fileURL { Self.writeSeparatorSettings(settings, to: fileURL) }
+        if !writingAttribute { settingsAwaitSave.withLock { $0 = true } }
         onTypeChange?()
     }
 
@@ -754,9 +765,14 @@ public final class Document: NSDocument {
                 try super.writeSafely(to: url, ofType: typeName, for: saveOperation)
             }
         }
-        // A save replaces the file, and with it the settings kept on it.
+        // A save replaces the file, and with it the settings kept on it. Settings changed for the text it writes,
+        // such as by Convert Separator, are written now, defaults included.
         let settings = separatorSettings.withLock { $0 }
-        if settings != SeparatorSettings() { Self.writeSeparatorSettings(settings, to: url) }
+        let awaited = saveOperation != .saveToOperation && settingsAwaitSave.withLock { awaited in
+            defer { awaited = false }
+            return awaited
+        }
+        if settings != SeparatorSettings() || awaited { Self.writeSeparatorSettings(settings, to: url) }
     }
 
     /// In line mode, writes the snapshot taken when the save started, copying unchanged bytes. May run away from the

@@ -335,6 +335,8 @@ extension AppTests {
             #expect(text(list, 1) == "1;one")
             #expect(text(list, 2) == "3;\"a\nb\"")
             #expect(list.lineCount == Self.rowCount - 1)
+            // The new separator is kept on the file with the rows written with it, not before.
+            #expect(Document.readSeparatorSettings(from: try #require(document.fileURL))?.separator == nil)
             await saved(document)
             #expect(try fileText(document) == formatted.replacingOccurrences(of: ",", with: ";"))
             #expect(Document.readSeparatorSettings(from: try #require(document.fileURL))?.separator == ";")
@@ -343,12 +345,63 @@ extension AppTests {
             #expect(window.status.separator == ",")
             #expect(text(list, 1) == "1,one")
             #expect(list.lineCount == Self.rowCount - 1)
+            #expect(Document.readSeparatorSettings(from: try #require(document.fileURL))?.separator == ";")
             await saved(document)
             #expect(try fileText(document) == formatted)
+            #expect(Document.readSeparatorSettings(from: try #require(document.fileURL))?.separator == nil)
             document.undoManager?.redo()
             endEvent()
             #expect(window.status.separator == ";")
             #expect(text(list, 1) == "1;one")
+        }
+
+        @Test func formatKeepsEachRowsOwnLineEnding() async throws {
+            func joined(_ rows: [String]) -> String {
+                rows.enumerated().map { $0.element + ($0.offset == 2 || $0.offset == 4 ? "\n" : "\r\n") }.joined()
+            }
+            let original = joined(Self.rows([1: "\"1\",\"one\"", 4: "\"4\",\"a\r\nb\""]))
+            let (document, window) = try open(original, name: "endings.csv")
+            _ = try await checked(window)
+            await window.format()
+            endEvent()
+            await saved(document)
+            #expect(try fileText(document) == joined(Self.rows([1: "1,one", 4: "4,\"a\r\nb\""])))
+        }
+
+        @Test func convertStopsAtAnUnclosedQuote() async throws {
+            let (document, window) = try open(Self.contents([3: "3,\"a\nb\"", 7: "7,\"never"]), name: "convertstop.csv")
+            let list = try await checked(window)
+            await window.convertSeparator(to: ";")
+            endEvent()
+            #expect(window.status.separator == ",")
+            #expect(document.lineEdits.isEmpty)
+            #expect(list.selectedLine == 7)
+            #expect(document.problem == .notice("Line 9: This quote is never closed."))
+            #expect(Document.readSeparatorSettings(from: try #require(document.fileURL)) == nil)
+        }
+
+        @Test func convertKeepsUnsavedChangesAndExpandedRecords() async throws {
+            let (document, window) = try open(name: "convertchanges.csv")
+            let list = try await checked(window)
+            window.lineChanged(2, to: "2,changed")
+            window.expandRecord(line: 4)
+            endEvent()
+            try #require(list.expandedRecord(ofLine: 4)).text = "id:   4\nnote: typed"
+            await window.convertSeparator(to: ";")
+            endEvent()
+            #expect(window.status.separator == ";")
+            #expect(list.expandedLines.isEmpty)
+            #expect(text(list, 2) == "2;changed")
+            #expect(text(list, 4) == "4;typed")
+            await saved(document)
+            #expect(try fileText(document) == Self.contents([2: "2;changed", 4: "4;typed"], separator: ";"))
+            document.undoManager?.undo()
+            endEvent()
+            #expect(window.status.separator == ",")
+            #expect(text(list, 2) == "2,changed")
+            #expect(text(list, 4) == "4,typed")
+            await saved(document)
+            #expect(try fileText(document) == Self.contents([2: "2,changed", 4: "4,typed"]))
         }
 
         @Test func formatStopsAtAnUnclosedQuote() async throws {

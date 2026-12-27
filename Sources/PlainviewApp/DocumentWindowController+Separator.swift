@@ -322,7 +322,8 @@ extension DocumentWindowController {
 
     /// Rewrites every row of the list with `separator` in the background, as Format does, into a new file whose rows
     /// are found with the new separator; the document then reads that file, with the new separator, as one undo step
-    /// that puts back the old file, its changes and the old separator (`registerListUndo`).
+    /// that puts back the old file, its changes and the old separator (`registerListUndo`). The new separator is kept
+    /// on the file by the save that writes the new rows, not before.
     private func convertListSeparator(in list: RecordListView, from choice: any SeparatorChoice,
                                       to separator: Character) async {
         guard let scanner = choice.configured(separator: separator, firstRowIsHeader: choice.firstRowIsHeader)
@@ -334,7 +335,7 @@ extension DocumentWindowController {
             // What expanded records would be saved as is in the new file.
             for line in list.expandedLines { list.removeRecord(ofLine: line) }
             source.restoreLines(new, edits: LineEdits())
-            source.setSeparator(separator)
+            source.setSeparator(separator, writingAttribute: false)
             showDocumentLines(in: list)
             registerListUndo(restoring: before, expecting: LineDocument(lines: new), actionName: actionName)
         }, change: { try choice.convertingRow($0, to: separator) })
@@ -344,7 +345,8 @@ extension DocumentWindowController {
     /// type and settings: rows found by one separator never mix with another's. Its redo puts back the list as it is
     /// then. Undo when the document doesn't read as `expected`, the document right after the change, as after changes
     /// not undone, such as typing collapsed into a line by undoing its expand, says it takes them out, as undoing Format
-    /// does.
+    /// does. Settings that come back with the lines of another file, such as Convert Separator's, are kept on the file
+    /// by the save that writes those lines.
     private func registerListUndo(restoring previous: ListState, expecting expected: LineDocument, actionName: String) {
         source.undoManager?.registerUndo(withTarget: self) { controller in
             MainActor.assumeIsolated {
@@ -354,8 +356,9 @@ extension DocumentWindowController {
                 let notice = controller.notice(ifNotReading: expected, "Undoing \(actionName) also removed changes made "
                                                + "after it. Choose Redo to bring them back.")
                 for line in list.expandedLines { list.removeRecord(ofLine: line) }
+                let sameFile = previous.lines.file.id == controller.source.lines?.file.id
                 controller.source.restoreLines(previous.lines, edits: previous.edits)
-                controller.source.restoreTypeChoice(previous.choice, bundleID: previous.bundleID)
+                controller.source.restoreTypeChoice(previous.choice, bundleID: previous.bundleID, writingAttribute: sameFile)
                 controller.showDocumentLines(in: list)
                 controller.registerListUndo(restoring: now, expecting: LineDocument(lines: previous.lines, edits: previous.edits),
                                             actionName: actionName)
