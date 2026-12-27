@@ -14,9 +14,10 @@ public enum LineTransform {
     static let progressInterval = Duration.milliseconds(100)
     static let progressFloor = Duration.milliseconds(10)
 
-    /// Writes every line of `document` that isn't blank (`LineChecker.isBlank`) as `change` makes it, to `url`, and
-    /// returns the new file's line starts, size and the digest of its lines (`LineDigest`). Lines end with the file's
-    /// ending (`LineList.defaultEnding`); the last ends with one when the document would as Save writes it
+    /// Writes every line of `document` that isn't blank (`isBlank`: `LineChecker.isBlank`, or the bundle's for CSV) as
+    /// `change` makes it, to `url`, and returns the new file's line starts, size and the digest of its lines
+    /// (`LineDigest`). Lines end with the file's ending (`LineList.defaultEnding`); the last ends with one when the
+    /// document would as Save writes it
     /// (`LineDocument.endsWithBreak`). A line ending in a carriage return gets CRLF in place of an LF, which would join
     /// it, as `LineFileWriter` writes it. The byte order mark stays.
     ///
@@ -30,8 +31,15 @@ public enum LineTransform {
     /// a `Diagnostic` for or returns with a line feed,
     /// `CancellationError` once `isCancelled` says so, `LineFile.Failure.tooLarge` past 4 GB, and any other error
     /// `change` throws as it is. A write that fails or is cancelled deletes what it wrote to `url`.
+    ///
+    /// In row mode (`LineList.scanner`), rows may hold line breaks, before and after the change, which must keep each
+    /// row one row as the scanner reads it. A row keeps the ending of the row it reads or replaced, a lone CR
+    /// included; added rows, and a row without one that has a row after it, get the file's. The output carries the
+    /// new file's spans (`LineFileWriter.Output.spans`), and a problem's "Line N" names the file line where its row
+    /// starts.
     public static func write(_ document: LineDocument, to url: URL, every: Int = 20_000,
                              progress: ((Double) -> Void)? = nil, isCancelled: () -> Bool = { false },
+                             isBlank: @escaping @Sendable (String) -> Bool = LineChecker.isBlank,
                              change: @escaping @Sendable (String) throws -> String) throws -> LineFileWriter.Output {
         precondition(document.lines.isComplete, "Change a list once it has been scanned.")
         precondition(every > 0, "Report progress every one line or more.")
@@ -60,7 +68,9 @@ public enum LineTransform {
                 let first = line
                 let end = min(count, (line / every + 1) * every)
                 let deadline = clock.now + blockTime
-                line = try withLargeStack { try state.write(first..<end, until: deadline, of: document, change: change) }
+                line = try withLargeStack {
+                    try state.write(first..<end, until: deadline, of: document, isBlank: isBlank, change: change)
+                }
             }
             return try state.finish(endsWithBreak: document.endsWithBreak)
         } catch {
@@ -87,6 +97,11 @@ public enum LineTransform {
         var hasLine = false
         var lastEndsInCR = false
         var isClosed = false
+        /// In row mode: the ending the last row written gets once a row follows it, or the file ends with one, and the
+        /// spans of the rows written so far.
+        let isRowMode: Bool
+        var lastEnding: Data
+        var spans: [RowSpan] = []
 
         init(url: URL, lines: LineList, lineCount: Int) throws {
             guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
@@ -99,6 +114,8 @@ public enum LineTransform {
                 throw error
             }
             ending = lines.defaultEnding
+            lastEnding = ending
+            isRowMode = lines.scanner != nil
             starts = [UInt32(lines.file.bodyStart)]
             starts.reserveCapacity(lineCount + 1)   // at most, as blank lines go
             buffer.reserveCapacity(LineFileWriter.bufferSize)
@@ -128,9 +145,9 @@ public enum LineTransform {
             buffer.removeAll(keepingCapacity: true)
         }
 
-        /// Ends the last line written with the file's ending, or CRLF after a carriage return.
+        /// Ends the last line written with the file's ending, or in row mode its own, or CRLF after a carriage return.
         func endLine() throws {
-            let end = lastEndsInCR ? crlf : ending
+            let end = lastEndsInCR ? crlf : lastEnding
             try put(end)
             endings.insert(LineEndings(of: end))
             starts.append(UInt32(written))
@@ -138,29 +155,36 @@ public enum LineTransform {
 
         /// Writes the lines in `range`, at least one, until `deadline`, and returns the line to go on from.
         func write(_ range: Range<Int>, until deadline: ContinuousClock.Instant, of document: LineDocument,
-                   change: (String) throws -> String) throws -> Int {
+                   isBlank: (String) -> Bool, change: (String) throws -> String) throws -> Int {
+            /// The number a problem names: the row's, or in row mode the file line where it starts, from 1.
+            func number(_ line: Int) -> Int { (isRowMode ? document.fileLine(ofLine: line) : line) + 1 }
             for line in range {
                 if line > range.lowerBound, ContinuousClock.now >= deadline { return line }
                 // Changing a line whose bytes aren't valid UTF-8 would replace them with U+FFFD.
                 guard let text = document.validText(ofLine: line) else {
                     throw Failure(line: line, diagnostic: Diagnostic(
                         range: NSRange(location: 0, length: document.text(ofLine: line).utf16.count),
-                        message: "Line \(line + 1): Not valid UTF-8."))
+                        message: "Line \(number(line)): Not valid UTF-8."))
                 }
-                guard !LineChecker.isBlank(text) else { continue }
+                guard !isBlank(text) else { continue }
                 var new: String
                 do {
                     new = try change(text)
                 } catch let problem as Diagnostic {
                     throw Failure(line: line, diagnostic: Diagnostic(range: problem.range, severity: problem.severity,
-                                                                    message: "Line \(line + 1): \(problem.message)"))
+                                                                    message: "Line \(number(line)): \(problem.message)"))
                 }
-                guard !new.utf8.contains(0x0A) else {
+                guard isRowMode || !new.utf8.contains(0x0A) else {
                     throw Failure(line: line, diagnostic: Diagnostic(
                         range: NSRange(location: 0, length: text.utf16.count),
                         message: "Line \(line + 1): The change made more than one line of it."))
                 }
                 if hasLine { try endLine() }
+                if isRowMode {
+                    let extra = LineBreakCount.in(new)
+                    if extra > 0 { spans.append(RowSpan(row: starts.count - 1, extraLines: extra)) }
+                    lastEnding = ownEnding(ofLine: line, in: document) ?? ending
+                }
                 try new.withUTF8 { bytes in
                     try put(UnsafeRawBufferPointer(bytes))
                     digest.add(UnsafeRawBufferPointer(bytes))
@@ -171,12 +195,22 @@ public enum LineTransform {
             return range.upperBound
         }
 
+        /// The ending of the file row a row reads or replaced, or nil when it is new or that row has none.
+        func ownEnding(ofLine line: Int, in document: LineDocument) -> Data? {
+            let place = document.edits.place(ofLine: line, in: document.lines)
+                ?? document.edits.origin(ofLine: line)?.place(in: document.lines)
+            guard let place else { return nil }
+            let own = place.list.ending(ofLine: place.line)
+            return own.isEmpty ? nil : own
+        }
+
         func finish(endsWithBreak: Bool) throws -> LineFileWriter.Output {
             if hasLine, endsWithBreak { try endLine() }
             try flush()
             isClosed = true
             try handle.close()
-            return LineFileWriter.Output(starts: starts, size: written, endings: endings, digest: digest)
+            return LineFileWriter.Output(starts: starts, size: written, endings: endings, digest: digest,
+                                         spans: isRowMode ? spans : nil)
         }
 
         func close() {

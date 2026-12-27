@@ -50,6 +50,54 @@ public struct LineDocument: Sendable {
         return digest
     }
 
+    /// The file line, from 0, where a row starts in the document as it would be saved: the rows before it, and the line
+    /// breaks inside them, from the spans of the lists they read (`LineList.extraLines(inRows:)`) or counted in new text
+    /// (`LineBreakCount`). Past the last row, where it would start. Without a scanner, the row itself. O(changes).
+    public func fileLine(ofLine line: Int) -> Int {
+        var rows = 0
+        var extra = 0
+        for segment in edits.segments(in: lines) {
+            switch segment {
+            case .lines(let list, let range):
+                if line < rows + range.count {
+                    return line + extra + list.extraLines(inRows: range.lowerBound..<range.lowerBound + (line - rows))
+                }
+                extra += list.extraLines(inRows: range)
+                rows += range.count
+            case .text(let text, _):
+                if line == rows { return line + extra }
+                extra += LineBreakCount.in(text)
+                rows += 1
+            }
+        }
+        return line + extra
+    }
+
+    /// The row holding a file line, from 0, in the document as it would be saved; past the end, the row it would be.
+    /// Without a scanner, the line itself. O(changes).
+    public func line(containingFileLine fileLine: Int) -> Int {
+        var rows = 0
+        var lineAtRows = 0   // the file line where row `rows` starts
+        for segment in edits.segments(in: lines) {
+            switch segment {
+            case .lines(let list, let range):
+                let first = list.fileLine(ofRow: range.lowerBound)
+                let after = list.fileLine(ofRow: range.upperBound)   // where the next segment starts, in `list`
+                if fileLine < lineAtRows + (after - first) {
+                    return rows + list.row(containingFileLine: first + (fileLine - lineAtRows)) - range.lowerBound
+                }
+                lineAtRows += after - first
+                rows += range.count
+            case .text(let text, _):
+                let lines = LineBreakCount.in(text) + 1
+                if fileLine < lineAtRows + lines { return rows }
+                lineAtRows += lines
+                rows += 1
+            }
+        }
+        return rows + (fileLine - lineAtRows)
+    }
+
     /// Whether the document written out ends with a line break, as `LineFileWriter` writes it, for a complete list:
     /// when its last line is a file's line that has one, a line of new text that replaced one that has one, an added
     /// line, which gets the file's ending, even after a last line that had none, or an empty line, which gets it too.
