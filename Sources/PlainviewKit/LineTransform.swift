@@ -215,6 +215,7 @@ public enum LineTransform {
             return range.upperBound
         }
 
+        /// Whether two strings hold the same UTF-8 bytes, where `==` would also match canonically equivalent ones.
         static func sameBytes(_ a: inout String, _ b: inout String) -> Bool {
             a.withUTF8 { a in
                 b.withUTF8 { b in a.count == b.count && (a.isEmpty || memcmp(a.baseAddress!, b.baseAddress!, a.count) == 0) }
