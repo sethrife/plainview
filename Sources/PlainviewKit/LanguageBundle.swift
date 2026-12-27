@@ -98,6 +98,13 @@ public protocol RecordExpander: Sendable {
     /// How many spaces at the start of a line right after an expanded record mark it as continuing the record, such as
     /// CSV's value column. `record` is the expanded text. Nil: no line continues a record.
     func continuationIndent(context: RecordContext, record: String) -> Int?
+    /// Problems in one collapsed row, as the record list checks it, with the header's context (`.none` for the header
+    /// itself, or when there is no header). Ranges are in `row`.
+    func checkRow(_ row: String, context: RecordContext) -> [Diagnostic]
+    /// Whether a row holds no record: it isn't checked, has no ▸, and Format drops it.
+    func isBlankRow(_ text: String) -> Bool
+    /// The text of a row added to type a record in, such as CSV's empty fields under each label.
+    func emptyRecord(context: RecordContext) -> String
 }
 
 extension RecordExpander {
@@ -110,6 +117,9 @@ extension RecordExpander {
     public func validate(_ text: String, context: RecordContext) -> [Diagnostic] { validate(text) }
     public var editsAtEdgesJoin: Bool { false }
     public func continuationIndent(context: RecordContext, record: String) -> Int? { nil }
+    public func checkRow(_ row: String, context: RecordContext) -> [Diagnostic] { validate(row) }
+    public func isBlankRow(_ text: String) -> Bool { LineChecker.isBlank(text) }
+    public func emptyRecord(context: RecordContext) -> String { "" }
 }
 
 /// What a record needs from the rest of the file, kept with it while it is expanded.
@@ -118,10 +128,14 @@ public struct RecordContext: Sendable, Equatable {
     public var labels: [String]?
     /// The record as it was before expanding, so parts left unchanged can be kept as written.
     public var original: String?
+    /// The line break to write inside a changed value that holds one, such as the file's own CRLF in the record list.
+    /// Values left unchanged keep the breaks they had.
+    public var lineBreak: String
 
-    public init(labels: [String]? = nil, original: String? = nil) {
+    public init(labels: [String]? = nil, original: String? = nil, lineBreak: String = "\n") {
         self.labels = labels
         self.original = original
+        self.lineBreak = lineBreak
     }
 
     public static let none = RecordContext()

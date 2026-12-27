@@ -18,6 +18,23 @@ private struct FakeExpander: RecordExpander {
     }
 }
 
+/// Rows must hold an even number of "x"; only an empty row is blank.
+private struct EvenXExpander: RecordExpander {
+    func expand(_ line: String, options: FormatOptions) throws -> String { line }
+    func collapse(_ text: String) throws -> String { text }
+    func validate(_ text: String) -> [Diagnostic] { [] }
+    func checkRow(_ row: String, context: RecordContext) -> [Diagnostic] {
+        let count = row.filter { $0 == "x" }.count
+        guard count % 2 == 1, let at = row.utf16.lastIndex(of: 0x78) else { return [] }
+        let offset = row.utf16.distance(from: row.utf16.startIndex, to: at)
+        return [Diagnostic(range: NSRange(location: offset, length: 1), severity: .error,
+                           message: "Odd x (\(context.labels?.count ?? 0) labels).")]
+    }
+    func isBlankRow(_ text: String) -> Bool { text.isEmpty }
+    var blankLineWarning: String? { "Blank row." }
+    func context(forHeader header: String) -> RecordContext { RecordContext(labels: header.components(separatedBy: "|")) }
+}
+
 struct LineCheckerTests {
     func check(_ text: String, every: Int = 20_000, progress: ((LineChecker.Result) -> Void)? = nil) throws -> LineChecker.Result {
         var lines = LineList(file: try LineFile(data: Data(text.utf8)))
@@ -142,6 +159,36 @@ extension LineCheckerTests {
         lines.scanAll()
         let result = LineChecker(expander: BlankFriendlyExpander()).check(lines)
         #expect(result == LineChecker.Result())
+    }
+
+    @Test func problemsNameTheFileLineTheyAreOn() throws {
+        var list = LineList(file: try LineFile(data: Data("h|i\na\\\nbx\n\n  \nx\n".utf8)), scanner: BackslashScanner())
+        list.scanAll()
+        let result = LineChecker(expander: EvenXExpander()).check(list, header: { _ in RecordContext(labels: ["h", "i"]) })
+        #expect(result.problems.map(\.diagnostic.message) == [
+            "Line 3: Odd x (2 labels).",   // row 1 starts on line 2; its x is on line 3
+            "Line 4: Blank row.",          // the empty row; "  " is a record for this expander
+            "Line 6: Odd x (2 labels).",
+        ])
+        #expect(result.problems.map(\.line) == [1, 2, 4])
+    }
+
+    @Test func fileLinesCountTheLineBreaksInChangedRows() throws {
+        var list = LineList(file: try LineFile(data: Data("h\nx\nx\n".utf8)), scanner: BackslashScanner())
+        list.scanAll()
+        var edits = LineEdits()
+        edits.insert(["a\\\nb\\\nc"], at: 1, mayHoldLineBreaks: true)   // lines 2–4
+        edits.replace(line: 2, with: "p\\\nx", original: "x", mayHoldLineBreaks: true)   // lines 5–6, its x on line 6
+        let result = LineChecker(expander: EvenXExpander()).check(LineDocument(lines: list, edits: edits))
+        #expect(result.problems.map(\.diagnostic.message) == ["Line 6: Odd x (0 labels).", "Line 7: Odd x (0 labels)."])
+        #expect(result.problems.map(\.line) == [2, 3])
+    }
+
+    @Test func theHeaderRowIsCheckedWithoutContext() throws {
+        var list = LineList(file: try LineFile(data: Data("x\nx\n".utf8)), scanner: BackslashScanner())
+        list.scanAll()
+        let result = LineChecker(expander: EvenXExpander()).check(list, header: { _ in RecordContext(labels: ["h"]) })
+        #expect(result.problems.map(\.diagnostic.message) == ["Line 1: Odd x (0 labels).", "Line 2: Odd x (1 labels)."])
     }
 }
 

@@ -48,7 +48,8 @@ public struct LineChecker: Sendable {
 
     /// Whether a line is blank: JSON whitespace only (spaces, tabs and carriage returns, as a line holds no line feed),
     /// or nothing. A blank line holds no record: it isn't checked as one, and the record list expands it as an empty
-    /// record, with no ▸ button on its row. The checker, the record list and its menus all decide so here.
+    /// record, with no ▸ button on its row. This is the default of `RecordExpander.isBlankRow(_:)`, which the checker
+    /// asks; a bundle such as CSV can decide otherwise.
     public static func isBlank(_ text: String) -> Bool {
         text.utf8.allSatisfy { $0 == 0x20 || $0 == 0x09 || $0 == 0x0D }
     }
@@ -59,14 +60,19 @@ public struct LineChecker: Sendable {
         Diagnostic(range: NSRange(location: 0, length: max(1, text.utf16.count)), severity: .warning, message: warning)
     }
 
-    /// Checks the document's lines in order. Expects a complete list: blank lines at the end of it are treated as the
-    /// end of the file, so they don't warn. `progress` gets the result so far every `every` lines;
+    /// Checks the document's lines in order, each with `RecordExpander.checkRow(_:context:)`: the first with no
+    /// context, the rest with `header`'s, which is asked once, before checking. Blank lines are the ones
+    /// `RecordExpander.isBlankRow(_:)` calls so. Expects a complete list: blank lines at the end of it are treated as the
+    /// end of the file, so they don't warn. Each message names the file line its problem is on, which in row mode
+    /// (`LineList.scanner`) counts the line breaks inside rows; without a scanner, the line itself.
+    /// `progress` gets the result so far every `every` lines;
     /// `isCancelled` is asked every 1,000 lines. Both are called on the calling thread, so `Task.isCancelled` works,
     /// while the lines between are checked on a large stack.
-    public func check(_ document: LineDocument, every: Int = 20_000, isCancelled: () -> Bool = { false },
+    public func check(_ document: LineDocument, header: (LineDocument) -> RecordContext = { _ in .none },
+                      every: Int = 20_000, isCancelled: () -> Bool = { false },
                       progress: ((Result) -> Void)? = nil) -> Result {
         precondition(every > 0, "Report progress every one line or more.")
-        let state = State(document: document, expander: expander)
+        let state = State(document: document, expander: expander, header: header(document))
         var line = 0
         let count = document.count
         while line < count {
@@ -82,9 +88,10 @@ public struct LineChecker: Sendable {
     }
 
     /// Checks a file with no changes.
-    public func check(_ lines: LineList, every: Int = 20_000, isCancelled: () -> Bool = { false },
+    public func check(_ lines: LineList, header: (LineDocument) -> RecordContext = { _ in .none },
+                      every: Int = 20_000, isCancelled: () -> Bool = { false },
                       progress: ((Result) -> Void)? = nil) -> Result {
-        check(LineDocument(lines: lines), every: every, isCancelled: isCancelled, progress: progress)
+        check(LineDocument(lines: lines), header: header, every: every, isCancelled: isCancelled, progress: progress)
     }
 
     /// The result so far, and what checking the next line needs to know. Safe to share because `withLargeStack`
@@ -93,27 +100,39 @@ public struct LineChecker: Sendable {
         let document: LineDocument
         let expander: any RecordExpander
         let blankLineWarning: String?
+        /// The context of every line after the first.
+        let header: RecordContext
+        /// Whether rows can hold line breaks, which then move a problem's file line down.
+        let rowMode: Bool
         var result = Result()
         /// The start of the blank lines since the last record. They are only a problem once a record follows them.
         var blankStart: Int?
 
-        init(document: LineDocument, expander: any RecordExpander) {
+        init(document: LineDocument, expander: any RecordExpander, header: RecordContext) {
             self.document = document
             self.expander = expander
+            self.header = header
+            rowMode = document.lines.scanner != nil
             blankLineWarning = expander.blankLineWarning
         }
 
-        func add(_ problem: Diagnostic, line: Int) {
+        /// Adds a problem in line `line`, whose text is `text` when the problem may be past a line break in it.
+        func add(_ problem: Diagnostic, line: Int, text: String? = nil) {
             if problem.severity == .error { result.errors += 1 } else { result.warnings += 1 }
             let kept = problem.severity == .error ? result.errors : result.warnings
             guard kept <= LineChecker.maxEach else { return }
+            var fileLine = line
+            if rowMode {
+                fileLine = document.fileLine(ofLine: line)
+                if let text { fileLine += LineBreakCount.before(problem.range.location, in: text) }
+            }
             result.problems.append(LineProblem(line: line, diagnostic: Diagnostic(
-                range: problem.range, severity: problem.severity, message: "Line \(line + 1): \(problem.message)")))
+                range: problem.range, severity: problem.severity, message: "Line \(fileLine + 1): \(problem.message)")))
         }
 
         func check(_ line: Int) {
             let text = document.text(ofLine: line)
-            if LineChecker.isBlank(text) {
+            if expander.isBlankRow(text) {
                 if blankStart == nil, blankLineWarning != nil { blankStart = line }
                 return
             }
@@ -123,7 +142,9 @@ public struct LineChecker: Sendable {
                 result.warnings += line - kept.upperBound
                 blankStart = nil
             }
-            for problem in expander.validate(text) { add(problem, line: line) }
+            for problem in expander.checkRow(text, context: line == 0 ? .none : header) {
+                add(problem, line: line, text: text)
+            }
         }
     }
 }

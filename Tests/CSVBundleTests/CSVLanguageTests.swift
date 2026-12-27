@@ -298,3 +298,29 @@ private struct Generator {
         for text in ["", "-", "1.", ".5", "1e", "12a", "1,000"] { #expect(!CSVTokenizer.isNumber(text), "\(text)") }
     }
 }
+
+extension CSVLanguageTests {
+    /// The record list's checker, over rows the CSV scanner finds in the file's bytes, reports what the small-file
+    /// validator reports for the same text: the same messages, naming the same lines, with the same severities. (Texts
+    /// without U+2028, U+2029 or U+0085, which only small files count as line breaks.)
+    @Test func largeFilesReportWhatSmallFilesReport() throws {
+        var generator = SeededGenerator(seed: 2026)
+        let pieces = ["a", "1", ",", ";", "\t", "\"", "\"\"", "\n", "\n", "\r\n", "\r", " ", "é", "😀"]
+        let bundles = [CSVLanguage.csv, CSVLanguage.tsv,
+                       CSVLanguage.csv.configured(separator: ";", firstRowIsHeader: false) as! CSVLanguage]
+        for _ in 0..<1_500 {
+            let text = (0..<Int.random(in: 0...40, using: &generator))
+                .map { _ in pieces.randomElement(using: &generator)! }.joined()
+            for bundle in bundles {
+                let small = (bundle.validator?.validate(text) ?? []).map { "\($0.severity): \($0.message)" }
+                var list = LineList(file: try LineFile(data: Data(text.utf8)), scanner: bundle.parser.rowScanner)
+                list.scanAll()
+                let expander = try #require(bundle.recordExpander)
+                let large = LineChecker(expander: expander).check(list, header: { document in
+                    document.count > 0 ? expander.context(forHeader: document.text(ofLine: 0)) : .none
+                }).problems.map { "\($0.diagnostic.severity): \($0.diagnostic.message)" }
+                #expect(large == small, "\(text.debugDescription) in \(bundle.info.name), separator \(bundle.separator)")
+            }
+        }
+    }
+}

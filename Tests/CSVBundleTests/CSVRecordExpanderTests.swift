@@ -288,3 +288,39 @@ private func roundTrip(_ row: String, header: String) throws -> String {
         #expect(expander.blankLineWarning == "Blank row.")
     }
 }
+
+extension CSVRecordExpanderTests {
+    @Test func changedFieldsGetTheFilesLineBreak() throws {
+        let expander = CSVLanguage.csv.recordExpander!
+        let context = RecordContext(labels: ["a", "b"], original: "1,2", lineBreak: "\r\n")
+        #expect(try expander.expand("\"x\ny\",2", context: context, options: options) == "a: x\n   y\nb: 2")
+        #expect(try expander.collapse("a: x\n   y\nb: 2", context: context) == "\"x\r\ny\",2")
+        let kept = RecordContext(labels: ["a", "b"], original: "\"p\nq\",2", lineBreak: "\r\n")
+        #expect(try expander.collapse("a: p\n   q\nb: 3", context: kept) == "\"p\nq\",3")   // unchanged field keeps LF
+        // The default stays a line feed, as small files have always written.
+        let plain = RecordContext(labels: ["a", "b"], original: "1,2")
+        #expect(plain.lineBreak == "\n")
+        #expect(try expander.collapse("a: x\n   y\nb: 2", context: plain) == "\"x\ny\",2")
+    }
+
+    @Test func rowsAreCheckedAgainstTheHeader() {
+        let expander = CSVLanguage.csv.recordExpander!
+        let context = RecordContext(labels: ["a", "b", "c"])
+        #expect(expander.checkRow("1,2", context: context).map(\.message) == ["Row has 2 fields; the header has 3."])
+        #expect(expander.checkRow("1", context: context).map(\.message) == ["Row has 1 field; the header has 3."])
+        #expect(expander.checkRow("1,2", context: context).map(\.severity) == [.warning])
+        #expect(expander.checkRow("1,2", context: context).map(\.range) == [NSRange(location: 0, length: 3)])
+        #expect(expander.checkRow("1,2,3", context: context).isEmpty)
+        #expect(expander.checkRow("1,\"2", context: .none).map(\.message) == ["This quote is never closed."])
+        #expect(expander.isBlankRow(""))
+        #expect(!expander.isBlankRow("  "))
+    }
+
+    @Test func anEmptyRecordHasAFieldForEveryLabel() {
+        let expander = CSVLanguage.csv.recordExpander!
+        #expect(expander.emptyRecord(context: RecordContext(labels: ["a", "b", "c"])) == ",,")
+        #expect(expander.emptyRecord(context: RecordContext(labels: ["a"])) == "\"\"")   // not a blank row
+        #expect(expander.emptyRecord(context: .none) == "")
+        #expect(CSVLanguage.tsv.recordExpander!.emptyRecord(context: RecordContext(labels: ["a", "b"])) == "\t")
+    }
+}

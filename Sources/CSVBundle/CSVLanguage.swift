@@ -93,7 +93,7 @@ struct CSVValidator: TextValidator {
             if let headerCount, index > 0, row.fields.count != headerCount {
                 let count = row.fields.count
                 add(Diagnostic(range: row.range, severity: .warning,
-                               message: "Row has \(count) field\(count == 1 ? "" : "s"); the header has \(headerCount)."))
+                               message: CSVRecordExpander.fieldCountMessage(count, header: headerCount)))
             }
         }
         return found
