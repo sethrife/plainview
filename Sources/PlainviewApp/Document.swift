@@ -225,7 +225,7 @@ public final class Document: NSDocument {
         chosenType = id
         if settings != separatorSettingsValue {
             separatorSettings.withLock { $0 = settings }
-            if let fileURL { Self.writeSeparatorSettings(settings, to: fileURL) }
+            writeSettingsNow(settings)
         }
         if isPlainviewDraft, let fileURL { try? drafts.setType(id, of: fileURL) }
         isChoosingType = true
@@ -282,13 +282,15 @@ public final class Document: NSDocument {
         let disabled = AppSettings.shared.disabledBundles
         let target = bundleID.flatMap { disabled.contains($0) ? nil : $0 }
         chosenType = choice.type
-        separatorSettings.withLock { $0 = choice.settings }
+        let before = separatorSettings.withLock { settings in
+            defer { settings = choice.settings }
+            return settings
+        }
         if bundle?.info.id != target || chosenType.map(disabled.contains) == true {
             chosenType = target ?? Self.plainTextID
         }
         if isPlainviewDraft, let fileURL { try? drafts.setType(chosenType, of: fileURL) }
-        if writingAttribute, let fileURL { Self.writeSeparatorSettings(choice.settings, to: fileURL) }
-        if !writingAttribute { settingsAwaitSave.withLock { $0 = true } }
+        if writingAttribute { writeSettingsNow(choice.settings) } else { awaitSave(changingFrom: before) }
         onTypeChange?()
     }
 
@@ -297,9 +299,20 @@ public final class Document: NSDocument {
 
     /// Behind a lock: saves, which write the settings to the file, may run away from the main thread.
     private nonisolated let separatorSettings = Mutex(SeparatorSettings())
-    /// Whether settings changed without being written to the file, for the next save to write, even the defaults,
-    /// which it then writes by removing any kept there.
-    private nonisolated let settingsAwaitSave = Mutex(false)
+
+    /// Settings changed for text not saved yet, such as Convert Separator's in the record list, which the next save
+    /// writes to the file with that text, even the defaults, which it then writes by removing any kept there.
+    struct AwaitedSettings: Sendable {
+        /// Whether settings wait for a save.
+        var isAwaiting = false
+        /// Meanwhile, the separator of the text on disk, which settings written at once, such as the header's, keep.
+        var diskSeparator: String?
+        /// Counts changes that wait, so a save can tell whether one came after it started.
+        var version = 0
+    }
+    /// Behind a lock: saves read and clear it away from the main thread.
+    private nonisolated let awaitedSettings = Mutex(AwaitedSettings())
+
     /// The separator the file's text suggests for one type.
     struct SeparatorGuess: Hashable, Sendable {
         let typeID: String
@@ -338,13 +351,33 @@ public final class Document: NSDocument {
     func restoreSeparatorSettings(_ settings: SeparatorSettings) { changeSeparatorSettings { $0 = settings } }
 
     private func changeSeparatorSettings(writingAttribute: Bool = true, _ change: (inout SeparatorSettings) -> Void) {
-        let settings = separatorSettings.withLock { settings in
+        let (before, settings) = separatorSettings.withLock { settings in
+            let before = settings
             change(&settings)
-            return settings
+            return (before, settings)
         }
-        if writingAttribute, let fileURL { Self.writeSeparatorSettings(settings, to: fileURL) }
-        if !writingAttribute { settingsAwaitSave.withLock { $0 = true } }
+        if writingAttribute { writeSettingsNow(settings) } else { awaitSave(changingFrom: before) }
         onTypeChange?()
+    }
+
+    /// Writes `settings` to the file at once, but while settings wait for a save, with the separator of the text on
+    /// disk: the file never holds text with another text's separator.
+    private func writeSettingsNow(_ settings: SeparatorSettings) {
+        guard let fileURL else { return }
+        var written = settings
+        awaitedSettings.withLock { if $0.isAwaiting { written.separator = $0.diskSeparator } }
+        Self.writeSeparatorSettings(written, to: fileURL)
+    }
+
+    /// Leaves settings changed from `before` for the next save to write with its text.
+    private func awaitSave(changingFrom before: SeparatorSettings) {
+        awaitedSettings.withLock { awaited in
+            if !awaited.isAwaiting {
+                awaited.isAwaiting = true
+                awaited.diskSeparator = before.separator
+            }
+            awaited.version += 1
+        }
     }
 
     /// The bundle's separator for this file: chosen, guessed from the text as read, or the type's default.
@@ -679,6 +712,10 @@ public final class Document: NSDocument {
         let written: Int
         /// The count of changes that moved lines when the save started (`Document.lineMoves`).
         let lineMoves: Int
+        /// The settings the lines are read with, which the save keeps on the file with them.
+        let settings: SeparatorSettings
+        /// When settings waited for a save as it started, the count of those changes (`AwaitedSettings.version`).
+        let awaitedVersion: Int?
     }
     /// A save in line mode that has started and not yet finished.
     private struct LineSave: Sendable {
@@ -789,12 +826,33 @@ public final class Document: NSDocument {
         }
         // A save replaces the file, and with it the settings kept on it. Settings changed for the text it writes,
         // such as by Convert Separator, are written now, defaults included.
-        let settings = separatorSettings.withLock { $0 }
-        let awaited = saveOperation != .saveToOperation && settingsAwaitSave.withLock { awaited in
-            defer { awaited = false }
-            return awaited
+        guard let snapshot else {
+            let settings = separatorSettings.withLock { $0 }
+            let awaited = saveOperation != .saveToOperation && awaitedSettings.withLock { awaited in
+                defer { awaited.isAwaiting = false }
+                return awaited.isAwaiting
+            }
+            if settings != SeparatorSettings() || awaited { Self.writeSeparatorSettings(settings, to: url) }
+            return
         }
-        if settings != SeparatorSettings() || awaited { Self.writeSeparatorSettings(settings, to: url) }
+        // In line mode, the separator the snapshot's text was read with, whatever changed while it was written: a
+        // separator chosen since reads other text, which a later save writes. The header row reads any text: as it is
+        // now, which may have been written at once to the file this save replaced.
+        let header = separatorSettings.withLock { $0.firstRowIsHeader }
+        let written = SeparatorSettings(separator: snapshot.settings.separator, firstRowIsHeader: header)
+        if written != SeparatorSettings() || written != snapshot.settings || snapshot.awaitedVersion != nil {
+            Self.writeSeparatorSettings(written, to: url)
+        }
+        guard saveOperation != .saveToOperation else { return }
+        awaitedSettings.withLock { awaited in
+            guard awaited.isAwaiting else { return }
+            if awaited.version == snapshot.awaitedVersion {
+                awaited.isAwaiting = false
+            } else {
+                // Changed again while it wrote: the disk now holds the snapshot's text.
+                awaited.diskSeparator = snapshot.settings.separator
+            }
+        }
     }
 
     /// In line mode, writes the snapshot taken when the save started, copying unchanged bytes. May run away from the
@@ -1005,8 +1063,10 @@ public final class Document: NSDocument {
                 lineMoves = self.lineMoves
                 (edits, expanded) = (lineEdits, [:])
             }
+            let awaited = awaitedSettings.withLock { $0 }
             let taken = LineSnapshot(lines: lines, edits: edits, lineEdits: lineEdits, expanded: expanded, written: written,
-                                     lineMoves: lineMoves)
+                                     lineMoves: lineMoves, settings: separatorSettingsValue,
+                                     awaitedVersion: awaited.isAwaiting ? awaited.version : nil)
             lineSaves.withLock { $0.append(LineSave(snapshot: taken, url: url, operation: operation)) }
             snapshot = taken
         }

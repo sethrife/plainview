@@ -118,6 +118,63 @@ extension AppTests.LargeCSVSequenceTests {
         try check(document, window, list, "redone")
     }
 
+    /// Convert, its save writes, undo meanwhile: once that save is done the file holds the converted text, and the
+    /// separator kept on it is the one that text was written with.
+    @Test func theSeparatorIsWrittenWithTheTextItWasSavedWith() async throws {
+        let original = Self.joined(Self.rows(Self.mixed))
+        let (document, window) = try open(original, name: "attr.csv")
+        let list = try #require(window.surface as? RecordListView)
+        await settle(window, list)
+        let url = try #require(document.fileURL)
+        await window.convertSeparator(to: ";")
+        endEvent()
+        let (startedA, releaseA) = holdNextSave(document)
+        let saving = Task { await saved(document) }
+        #expect(await waitUntil { startedA.wait(timeout: .now()) == .success })
+        document.undoManager?.undo()
+        endEvent()
+        // Hold the save that follows, to look at the file between the two.
+        let (startedB, releaseB) = holdNextSave(document)
+        releaseA.signal()
+        await saving.value
+        #expect(await waitUntil { startedB.wait(timeout: .now()) == .success })
+        #expect(try fileText(document) != original, "the first save didn't write the converted text")
+        #expect(Document.readSeparatorSettings(from: url)?.separator == ";")
+        releaseB.signal()
+        _ = await waitUntil { !document.hasUnautosavedChanges && !document.isWritingLines }
+        await settle(window, list)
+        #expect(try fileText(document) == original)
+        #expect(Document.readSeparatorSettings(from: url)?.separator != ";")
+        try check(document, window, list, "saved")
+    }
+
+    /// Turning the header off after Convert, before its save, keeps the old separator on the file with the old text;
+    /// the save of the converted text then writes both.
+    @Test func aHeaderToggleAfterConvertWaitsToWriteTheNewSeparator() async throws {
+        let original = Self.joined(Self.rows(Self.mixed))
+        let (document, window) = try open(original, name: "hdr.csv")
+        let list = try #require(window.surface as? RecordListView)
+        await settle(window, list)
+        let url = try #require(document.fileURL)
+        await window.convertSeparator(to: ";")
+        endEvent()
+        window.toggleFirstRowIsHeader(nil)
+        endEvent()
+        #expect(try fileText(document) == original)
+        #expect(Document.readSeparatorSettings(from: url)?.separator != ";", "comma text on disk kept with ';'")
+        #expect(Document.readSeparatorSettings(from: url)?.firstRowIsHeader == false)
+        await saved(document)
+        await settle(window, list)
+        #expect(try fileText(document) != original)
+        #expect(Document.readSeparatorSettings(from: url) == Document.SeparatorSettings(separator: ";",
+                                                                                         firstRowIsHeader: false))
+        // Undo of the header turns it on again at once; the separator stays ';' with the converted text.
+        document.undoManager?.undo()
+        await settle(window, list)
+        #expect(Document.readSeparatorSettings(from: url) == Document.SeparatorSettings(separator: ";"))
+        try check(document, window, list, "header undone")
+    }
+
     // MARK: Randomized, with types and held saves
 
     /// One random edit, which may be made while a save writes.
