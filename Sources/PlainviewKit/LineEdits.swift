@@ -459,6 +459,12 @@ public struct LineEdits: Sendable, Equatable {
         return left
     }
 
+    /// Whether `other`, also over `lines`, has the same lines in the same places, whatever text replaced them: no line
+    /// was deleted, added or read from another file between them.
+    public func hasSameRows(as other: LineEdits, over lines: LineList) -> Bool {
+        pieces(over: lines) == other.pieces(over: lines)
+    }
+
     /// Whether every line is the file's line of the same number, or new text replacing it: lines only replaced, none
     /// deleted, added or read from another file. Only then is line N of the document line N of the file, and a list
     /// still being scanned can take them.
