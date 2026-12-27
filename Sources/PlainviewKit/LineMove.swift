@@ -74,4 +74,25 @@ public struct LineMove: Sendable, Equatable {
         }
         return (kept, errors, warnings)
     }
+
+    /// As `move(_:)`, for problems found in the document `before` indexes, moved into the document `after` indexes,
+    /// the document after the move: in row mode their messages' file lines move with their rows' first file lines
+    /// (`LineProblem.moved(to:from:to:)`), even for a problem whose row number stays. Without a scanner, as `move(_:)`.
+    public func move(_ problems: [LineProblem], from before: FileLineIndex,
+                     to after: FileLineIndex) -> (problems: [LineProblem], errors: Int, warnings: Int) {
+        guard before.isRowMode || after.isRowMode else { return move(problems) }
+        var kept: [LineProblem] = []
+        kept.reserveCapacity(problems.count)
+        var errors = 0, warnings = 0
+        for problem in problems {
+            if let line = line(for: problem.line) {
+                kept.append(problem.moved(to: line, from: before, to: after))
+            } else if problem.diagnostic.severity == .error {
+                errors += 1
+            } else {
+                warnings += 1
+            }
+        }
+        return (kept, errors, warnings)
+    }
 }

@@ -609,3 +609,62 @@ extension RowModeTests {
         #expect((0..<7).map(document.line(containingFileLine:)) == Array(0..<7))
     }
 }
+
+// MARK: Problems moving with their rows
+
+extension RowModeTests {
+    func problem(_ line: Int, _ message: String) -> LineProblem {
+        LineProblem(line: line, diagnostic: Diagnostic(range: NSRange(location: 2, length: 1), severity: .warning,
+                                                       message: message))
+    }
+
+    @Test func aProblemMovesWithTheFileLineItsRowStartsOn() throws {
+        // Rows start on file lines 0, 1, 4 and 5.
+        let list = try list("a\nb\\\nc\\\nd\ne\nf\n")
+        let before = FileLineIndex(LineDocument(lines: list))
+        var edits = LineEdits()
+        edits.delete(1..<2)
+        let after = FileLineIndex(LineDocument(lines: list, edits: edits))
+        // Row 2, on file line 4, goes to row 1, on file line 1.
+        let moved = problem(2, "Line 5: Bad").moved(to: 1, from: before, to: after)
+        #expect(moved.line == 1)
+        #expect(moved.diagnostic.message == "Line 2: Bad")
+        #expect(moved.diagnostic.range == NSRange(location: 2, length: 1) && moved.diagnostic.severity == .warning)
+        // A problem past a line break in its row stays on that line of the row.
+        var inserted = LineEdits()
+        inserted.insert(["x\\\ny"], at: 0, mayHoldLineBreaks: true)
+        let pushed = FileLineIndex(LineDocument(lines: list, edits: inserted))
+        #expect(problem(1, "Line 4: Bad").moved(to: 2, from: before, to: pushed).diagnostic.message == "Line 6: Bad")
+        // Its row didn't move, but the rows before it gained a line.
+        var changed = LineEdits()
+        changed.set(line: 0, to: "a\\\nz", mayHoldLineBreaks: true)
+        let longer = FileLineIndex(LineDocument(lines: list, edits: changed))
+        #expect(problem(3, "Line 6: Bad").moved(to: 3, from: before, to: longer).diagnostic.message == "Line 7: Bad")
+        // A message naming no line gets its row's.
+        #expect(problem(2, "Bad").moved(to: 1, from: before, to: after).diagnostic.message == "Line 2: Bad")
+    }
+
+    @Test func withoutAScannerAProblemMovesAsBefore() throws {
+        var plain = LineList(file: try LineFile(data: Data("a\nb\nc\n".utf8)))
+        plain.scanAll()
+        let index = FileLineIndex(LineDocument(lines: plain))
+        let problem = problem(2, "Line 3: Bad")
+        #expect(problem.moved(to: 0, from: index, to: index) == problem.moved(to: 0))
+        #expect(problem.moved(to: 2, from: index, to: index) == problem)
+        // A message that doesn't start with its own line, as before, keeps it after the new one.
+        #expect(self.problem(2, "Line 9: Bad").moved(to: 0, from: index, to: index).diagnostic.message == "Line 1: Line 9: Bad")
+    }
+
+    @Test func movingProblemsCountsTheirRowsFileLines() throws {
+        let list = try list("a\nb\\\nc\\\nd\ne\nf\n")
+        let before = FileLineIndex(LineDocument(lines: list))
+        var edits = LineEdits()
+        edits.delete(0..<2)
+        let after = FileLineIndex(LineDocument(lines: list, edits: edits))
+        let moved = LineMove(removed: [0..<2]).move([problem(1, "Line 3: Bad"), problem(2, "Line 5: Odd"),
+                                                     problem(3, "Line 6: Bad")], from: before, to: after)
+        #expect(moved.problems.map(\.line) == [0, 1])
+        #expect(moved.problems.map(\.diagnostic.message) == ["Line 1: Odd", "Line 2: Bad"])
+        #expect(moved.errors == 0 && moved.warnings == 1)
+    }
+}

@@ -52,6 +52,9 @@ public struct FileLineIndex: Sendable {
         fileLines = fileLine
     }
 
+    /// Whether the document is in row mode (`LineList.scanner`), where file lines aren't rows.
+    var isRowMode: Bool { runs != nil }
+
     /// The file line, from 0, where a row starts, as `LineDocument.fileLine(ofLine:)` gives it; past the last row,
     /// where it would start.
     public func fileLine(ofLine line: Int) -> Int {

@@ -183,6 +183,13 @@ public protocol Tokenizer: Sendable {
     /// Tokens for the whole of `text`, sorted by location and never overlapping. `expanded` are the ranges of
     /// expanded records, sorted, colored as expanded records.
     func tokens(in text: String, expanded: [NSRange]) -> [Token]
+    /// Tokens for one row of a record list, on its own: `isFirst` when it is the document's first row, such as a CSV
+    /// header, which may be colored otherwise. The default colors it as `tokens(in:expanded:)` colors a whole text.
+    func tokens(inRow row: String, isFirst: Bool) -> [Token]
+}
+
+extension Tokenizer {
+    public func tokens(inRow row: String, isFirst: Bool) -> [Token] { tokens(in: row, expanded: []) }
 }
 
 /// A file type whose fields are split by a separator the user can choose, such as CSV.

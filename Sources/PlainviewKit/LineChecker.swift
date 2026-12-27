@@ -20,6 +20,38 @@ extension LineProblem {
         return LineProblem(line: line, diagnostic: Diagnostic(range: diagnostic.range, severity: diagnostic.severity,
                                                               message: "Line \(line + 1): \(message)"))
     }
+
+    /// The same problem on row `line` of the document `after` indexes, moved there from its row of the document
+    /// `before` indexes, such as after rows were deleted or added. In row mode its message's file line moves as far as
+    /// its row's first file line did (`moved(to:fileLine:newFileLine:)`); without a scanner, as `moved(to:)`, and a
+    /// problem that stays on its line stays as it is.
+    public func moved(to line: Int, from before: FileLineIndex, to after: FileLineIndex) -> LineProblem {
+        guard before.isRowMode || after.isRowMode else { return line == self.line ? self : moved(to: line) }
+        return moved(to: line, fileLine: before.fileLine(ofLine: self.line), newFileLine: after.fileLine(ofLine: line))
+    }
+
+    /// The same problem on row `line`, whose first file line was `fileLine` and is now `newFileLine`, from 0: the
+    /// file line its message names ("Line N: …") moves as far, so a problem past a line break inside its row stays on
+    /// that line of the row. A message that names no line is given the row's first.
+    public func moved(to line: Int, fileLine: Int, newFileLine: Int) -> LineProblem {
+        let message: String
+        if let (number, rest) = Self.numberedLine(diagnostic.message) {
+            message = "Line \(number + newFileLine - fileLine): \(rest)"
+        } else {
+            message = "Line \(newFileLine + 1): \(diagnostic.message)"
+        }
+        return LineProblem(line: line, diagnostic: Diagnostic(range: diagnostic.range, severity: diagnostic.severity,
+                                                              message: message))
+    }
+
+    /// The line number a message starts with ("Line 12: …"), and the rest after ": ", or nil when it names none.
+    static func numberedLine(_ message: String) -> (Int, Substring)? {
+        guard message.hasPrefix("Line ") else { return nil }
+        let rest = message.dropFirst(5)
+        let digits = rest.prefix { $0.isASCII && $0.isNumber }
+        guard !digits.isEmpty, let number = Int(digits), rest.dropFirst(digits.count).hasPrefix(": ") else { return nil }
+        return (number, rest.dropFirst(digits.count + 2))
+    }
 }
 
 /// Checks every line of a document, a `LineList` read through its `LineEdits`, with a bundle's `RecordExpander`, for

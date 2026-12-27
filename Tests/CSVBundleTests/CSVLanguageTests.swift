@@ -338,3 +338,14 @@ extension CSVLanguageTests {
         }
     }
 }
+
+@Test func onlyTheFirstRowOfAListIsColoredAsTheHeader() throws {
+    let tokenizer = try #require(CSVLanguage.csv.tokenizer)
+    #expect(tokenizer.tokens(inRow: "name,age", isFirst: true).first?.kind == .key)
+    let row = tokenizer.tokens(inRow: "Ada,36", isFirst: false)
+    #expect(!row.contains { $0.kind == .key })
+    #expect(row.contains { $0.kind == .number && $0.range == NSRange(location: 4, length: 2) })
+    // Without a header, the first row is a row like any other.
+    let plain = try #require(CSVLanguage.csv.configured(separator: ",", firstRowIsHeader: false).tokenizer)
+    #expect(plain.tokens(inRow: "1,2", isFirst: true).allSatisfy { $0.kind != .key })
+}
