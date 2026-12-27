@@ -38,7 +38,20 @@ enum RowText {
         return result
     }
 
-    /// Replaces the line breaks in `text` with what they show as, keeping its length.
+    /// The text of a row as VoiceOver reads it: each line break shown (`showLineBreaks`) as a space, `\r\n` as one.
+    static func spoken(_ text: NSAttributedString) -> String {
+        let string = text.string as NSString
+        var spoken = ""
+        text.enumerateAttribute(.plainviewLineBreak, in: NSRange(location: 0, length: text.length)) { mark, range, _ in
+            guard mark != nil else { return spoken += string.substring(with: range) }
+            let arrows = (range.location..<NSMaxRange(range)).count { string.character(at: $0) == lineBreakArrow }
+            spoken += String(repeating: " ", count: arrows)
+        }
+        return spoken
+    }
+
+    /// Replaces the line breaks in `text` with what they show as, keeping its length, and marks them
+    /// (`plainviewLineBreak`).
     private static func showLineBreaks(in text: NSMutableAttributedString) {
         let units = Array(text.string.utf16)
         guard units.contains(where: { $0 == 0x0A || $0 == 0x0D }) else { return }
@@ -47,7 +60,12 @@ enum RowText {
             let shown = unit == 0x0D && index + 1 < units.count && units[index + 1] == 0x0A ? hiddenCarriageReturn : lineBreakArrow
             let range = NSRange(location: index, length: 1)
             text.replaceCharacters(in: range, with: String(utf16CodeUnits: [shown], count: 1))
-            text.addAttribute(.foregroundColor, value: dimmed, range: range)
+            text.addAttributes([.foregroundColor: dimmed, .plainviewLineBreak: true], range: range)
         }
     }
+}
+
+extension NSAttributedString.Key {
+    /// Marks what a line break inside a row shows as (`RowText.lineBreakArrow`, `RowText.hiddenCarriageReturn`).
+    static let plainviewLineBreak = NSAttributedString.Key("PlainviewLineBreak")
 }

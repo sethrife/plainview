@@ -111,6 +111,44 @@ import PlainviewKit
         #expect(try self.row(list, count + 1).number.stringValue == "\(2 + 2 * count)")
     }
 
+    @Test func aRowLongerThanAChunkIsFoundWhole() async throws {
+        // Longer than two scans, with 900 line breaks inside quotes.
+        let long = "1," + String(repeating: "x", count: LineFile.chunkSize * 2) + ",\""
+            + String(repeating: "ab\n", count: 900) + "\""
+        let list = try unscannedCSVList("h\n" + long + "\n2,z\n")
+        #expect(await scanned(list, tries: 4000))
+        #expect(list.lineCount == 3)
+        #expect(list.fileLine(ofLine: 2) == 902)
+        list.select(fileLine: 500)
+        #expect(list.selectedLine == 1)
+    }
+
+    @Test func theGutterWidensWhenAnEditAddsLines() async throws {
+        // 999 rows on 999 lines; row 1 gains a line break, so the last row starts on line 1,000.
+        let list = try await csvList("a\n" + (1..<999).map { "\($0)\n" }.joined())
+        #expect(list.lineCount == 999)
+        #expect(list.gutter == RecordRow.gutter(forRowCount: 999))
+        var edits = list.edits
+        edits.set(line: 1, to: "\"1\n1\"", mayHoldLineBreaks: true)
+        list.edits = edits
+        #expect(list.fileLine(ofLine: 998) == 999)
+        #expect(list.gutter == RecordRow.gutter(forRowCount: 1000))
+    }
+
+    @Test func newLinesWhileScanningReplaceTheScan() async throws {
+        let row = "1,\"a\nb\",c\n"
+        let count = LineFile.chunkSize / row.utf8.count * 3
+        let list = try unscannedCSVList("h1,h2,h3\n" + String(repeating: row, count: count))
+        try await Task.sleep(for: .milliseconds(1))
+        let other = LineList(file: try LineFile(data: Data(("x,y\n" + String(repeating: row, count: count / 2)).utf8)),
+                             scanner: list.lines.scanner)
+        list.replaceLines(other, edits: LineEdits())
+        #expect(await scanned(list, tries: 4000))
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(list.lineCount == count / 2 + 1)
+        #expect(list.fileLine(ofLine: count / 2) == 1 + 2 * (count / 2 - 1))
+    }
+
     // MARK: Text
 
     @Test func lineBreaksInsideARowShowAsReturnArrows() async throws {
@@ -121,6 +159,20 @@ import PlainviewKit
         #expect(shown == "1,\"x\u{200B}↵y\"")
         #expect(list.rowTextForTesting(2) == "2,\"p↵q↵r\"")
         #expect(try color(list, row: 1, at: 5) == TokenColors.color(for: .comment))
+    }
+
+    @Test func voiceOverReadsLineBreaksAsSpaces() async throws {
+        let list = try await csvList("a,b\n1,\"x\r\ny\"\n2,\"p\rq\nr\"\n3,\"↵\"\n")
+        #expect(try row(list, 1).accessibilityLabel() == "Line 2: 1,\"x y\"")
+        #expect(try row(list, 2).accessibilityLabel() == "Line 4: 2,\"p q r\"")
+        // An arrow in the text is read as it is.
+        #expect(try row(list, 3).accessibilityLabel() == "Line 7: 3,\"↵\"")
+    }
+
+    @Test func copyingRowsCopiesTheirBytes() async throws {
+        let list = try await csvList("a,b\r\n1,\"x\r\ny\"\r\n2,z\r\n")
+        list.select(lines: IndexSet(0..<3))
+        #expect(list.copiedText() == "a,b\r\n1,\"x\r\ny\"\r\n2,z")
     }
 
     @Test func csvRowsAreColoredByTheTokenizer() async throws {
@@ -201,6 +253,15 @@ import PlainviewKit
         #expect(headerChanges == 1)
         #expect(list.expand(line: 1))
         #expect(list.expandedRecord(ofLine: 1)?.text == "name:  Ada\nyears: 36")
+    }
+
+    @Test func theHeaderChangesWhenTheScanFindsIt() async throws {
+        let list = try unscannedCSVList("name,age\nAda,36\n")
+        var headerChanges = 0
+        list.onHeaderChanged = { headerChanges += 1 }
+        #expect(await scanned(list))
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(headerChanges == 1)
     }
 
     @Test func theHeaderChangesWhenItsRowGoesOrNewLinesComeIn() async throws {
@@ -309,5 +370,16 @@ import PlainviewKit
         list.edits = edits
         #expect(record.accessibilityLabel() == "Record on line 4")
         #expect(try row(list, 2).number.stringValue == "4")
+    }
+
+    @Test func problemsFollowAnEditThatAddsLines() async throws {
+        let list = try await csvList("a,b\n1,2\n3,4\n")
+        list.problems = [2: Diagnostic(range: NSRange(), message: "Line 3: Bad")]
+        var edits = list.edits
+        edits.set(line: 1, to: "\"1\n1\",2", mayHoldLineBreaks: true)
+        list.edits = edits
+        #expect(try row(list, 2).number.stringValue == "4")
+        #expect(list.problems[2]?.message == "Line 4: Bad")
+        #expect(try row(list, 2).accessibilityLabel() == "Line 4: 3,4. Line 4: Bad")
     }
 }

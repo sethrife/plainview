@@ -48,8 +48,9 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     /// first, asked on expanding. The list adds the line's text (`RecordContext.original`) and the file's line break
     /// (`RecordContext.lineBreak`). Nil gives no labels (`RecordContext.none`).
     public var recordContext: ((Int) -> RecordContext)?
-    /// Called after the first line's text may have changed: it was replaced, deleted, or lines came before it, or new
-    /// lines replaced the list's (`replaceLines(_:edits:)`), such as after a save. A CSV header gives the labels.
+    /// Called after the first line's text may have changed: scanning found it, it was replaced, deleted, or lines came
+    /// before it, or new lines replaced the list's (`replaceLines(_:edits:)`), such as after a save. A CSV header gives
+    /// the labels.
     public var onHeaderChanged: (() -> Void)?
     /// Which lines are expanded, and the table rows they cover.
     public internal(set) var rows = ListRows()
@@ -87,15 +88,22 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
 
     /// Changes to `lines` not yet saved: the document's lines. Rows, copying and Find read through them. Setting it
     /// shows lines replaced; lines deleted or added go through `move(_:edits:)`, which moves what hangs off them.
+    /// In row mode, a replaced row may span more or fewer file lines than before: the problems, the records and the
+    /// gutter follow the file lines of the rows after it.
     public var edits = LineEdits() {
         didSet {
             guard edits != oldValue else { return }
+            // The file lines before, for the problems' messages, while the cache, if any, still holds them.
+            let before = lines.scanner != nil && !isHoldingUpdates && !problems.isEmpty
+                ? fileLineCache ?? FileLineIndex(LineDocument(lines: lines, edits: oldValue)) : nil
             fileLineCache = nil
             for line in Set(oldValue.changedLines).union(edits.changedLines) where oldValue.replacement(ofLine: line) != edits.replacement(ofLine: line) {
                 cache.removeObject(forKey: line as NSNumber)
             }
             guard !isHoldingUpdates else { return }
+            if let before { renumberProblems(from: before) }
             renumberRecords()
+            updateGutter()
             updateRows()
             searchAgain()
             if headerSource(edits: oldValue, lines: lines) != headerSource(edits: edits, lines: lines) { onHeaderChanged?() }
@@ -232,6 +240,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
             while offset < file.data.count {
                 let start = offset
                 let end = min(start + LineFile.chunkSize, file.data.count)
+                let hadRows = (self?.lineCount ?? 0) > 0
                 if let scanner {
                     let scan = await Task.detached(priority: .userInitiated) {
                         file.data.withUnsafeBytes { scanner.scanRows(in: $0, from: start, until: end) }
@@ -252,6 +261,8 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
                 tableView.noteNumberOfRowsChanged()
                 updateGutter()
                 selectPendingLine()
+                // The first row, the header, was just found.
+                if !hadRows, lineCount > 0 { onHeaderChanged?() }
             }
             guard let self, !Task.isCancelled else { return }
             await scanEnded()
@@ -722,6 +733,17 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         return HeaderSource(file: list.file.id, line: line)
     }
 
+    /// After file lines may have changed, such as when a row before a problem's gains a line break: each problem's
+    /// message names the file line it named, moved as far as its row's first file line moved since `before`.
+    private func renumberProblems(from before: FileLineIndex) {
+        let after = fileLines
+        withoutUpdates {
+            problems = Dictionary(uniqueKeysWithValues: problems.map { line, problem in
+                (line, LineProblem(line: line, diagnostic: problem).moved(to: line, from: before, to: after).diagnostic)
+            })
+        }
+    }
+
     /// After file lines may have changed, such as when rows before a record gain a line break: each record's row
     /// starts where it does now, which its label and problem name.
     func renumberRecords() {
@@ -1091,7 +1113,7 @@ public final class RecordRow: NSTableCellView {
             toggle.setAccessibilityLabel(label)
         }
         setAccessibilityElement(true)
-        setAccessibilityLabel("Line \(shown): \(text.string)" + (problem.map { ". \($0.message)" } ?? ""))
+        setAccessibilityLabel("Line \(shown): \(RowText.spoken(text))" + (problem.map { ". \($0.message)" } ?? ""))
     }
 
     /// Nothing, under an expanded record, and nothing for VoiceOver.
