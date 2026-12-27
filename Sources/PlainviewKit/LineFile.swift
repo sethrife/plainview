@@ -313,6 +313,20 @@ extension LineList {
         return file.data[byteRange(ofLine: line).upperBound..<end]
     }
 
+    /// The kind of ending a row has, as `ending(ofLine:)` gives it, read in place: CRLF, LF, in row mode a lone CR, or
+    /// nil for none.
+    func endingKind(ofLine line: Int) -> LineEndings? {
+        guard line + 1 < starts.count else { return nil }
+        let start = Int(starts[line]), end = Int(starts[line + 1])
+        let data = file.data
+        guard end > start else { return nil }
+        switch data[end - 1] {
+        case 0x0D: return .cr
+        case 0x0A: return end - 2 >= start && data[end - 2] == 0x0D ? .crlf : .lf
+        default: return nil
+        }
+    }
+
     /// The line ending new lines get: the first row's, `\r\n`, `\n` or in row mode a lone `\r`, so that in a file whose
     /// rows all end alike (`hasOneLineEnding`) new rows end so too; `\n` when the first row has none.
     public var defaultEnding: Data {

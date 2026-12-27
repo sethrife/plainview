@@ -1,0 +1,152 @@
+import Foundation
+import Testing
+@testable import CSVBundle
+@testable import PlainviewKit
+
+/// The record list's row mode with the CSV scanner: file lines through changes, saving and transforms, checked against
+/// a fresh scan of what was written.
+@Suite struct CSVRowModeTests {
+    let scanner = CSVParser(separator: ",").rowScanner!
+
+    func list(_ bytes: String, chunk: Int = LineFile.chunkSize) throws -> LineList {
+        var list = LineList(file: try LineFile(data: Data(bytes.utf8)), scanner: scanner)
+        while list.scan(next: chunk) {}
+        return list
+    }
+
+    func rescan(_ url: URL) throws -> LineList {
+        var list = LineList(file: try LineFile(data: Data(contentsOf: url)), scanner: scanner)
+        list.scanAll()
+        return list
+    }
+
+    func temporaryURL() -> URL { FileManager.default.temporaryDirectory.appending(path: "plainview-\(UUID().uuidString)") }
+
+    /// One CSV row that the scanner reads as one, whose quotes all close: it never starts with a line break or ends
+    /// in a carriage return.
+    func closedRow(_ random: inout SeededGenerator) -> String {
+        if Int.random(in: 0..<6, using: &random) == 0 { return "" }
+        let fields = (0..<Int.random(in: 1...3, using: &random)).map { _ -> String in
+            if Int.random(in: 0..<4, using: &random) == 0 {
+                return ["a", "bc", "déf", "x y", "", "1"].randomElement(using: &random)!
+            }
+            var inside = ""
+            for _ in 0..<Int.random(in: 0...3, using: &random) {
+                inside += ["p", "\n", "\r\n", "\r", "\"\"", ",", "é"].randomElement(using: &random)!
+            }
+            return "\"" + inside + "\""
+        }
+        return fields.joined(separator: ",")
+    }
+
+    /// A file of rows, and random changes to it, with rows from `row`.
+    func randomDocument(_ random: inout SeededGenerator,
+                        row: (inout SeededGenerator) -> String) throws -> (bytes: String, list: LineList, edits: LineEdits) {
+        var bytes = ""
+        let rows = Int.random(in: 0..<10, using: &random)
+        for index in 0..<rows {
+            bytes += row(&random)
+            if index + 1 < rows || Bool.random(using: &random) { bytes += ["\n", "\r\n", "\r"].randomElement(using: &random)! }
+        }
+        let list = try list(bytes, chunk: Int.random(in: 1...16, using: &random))
+        var edits = LineEdits()
+        for _ in 0..<Int.random(in: 0...6, using: &random) {
+            let count = edits.count(in: list)
+            switch Int.random(in: 0..<3, using: &random) {
+            case 0 where count > 0:
+                let line = Int.random(in: 0..<count, using: &random)
+                edits.replace(line: line, with: row(&random), original: edits.original(ofLine: line, in: list),
+                              mayHoldLineBreaks: true)
+            case 1:
+                let texts = (0..<Int.random(in: 1...3, using: &random)).map { _ in row(&random) }
+                edits.insert(texts, at: Int.random(in: 0...count, using: &random), mayHoldLineBreaks: true)
+            case 2 where count > 0:
+                let start = Int.random(in: 0..<count, using: &random)
+                edits.delete(start..<Int.random(in: start + 1...min(count, start + 3), using: &random))
+            default: break
+            }
+        }
+        return (bytes, list, edits)
+    }
+
+    /// The document's file lines, both ways, against the line breaks in its rows' text.
+    func expectFileLines(_ document: LineDocument, _ context: Comment) {
+        let texts = (0..<document.count).map { document.text(ofLine: $0) }
+        var first = [0]   // the file line each row starts at, and last, the number of file lines
+        for text in texts { first.append(first[first.count - 1] + 1 + LineBreakCount.in(text)) }
+        let total = first[first.count - 1]
+        #expect((0...texts.count + 2).map { document.fileLine(ofLine: $0) }
+                == first + [total + 1, total + 2], context)
+        let rows = (0..<total + 3).map { line in line >= total ? texts.count + line - total : first.lastIndex { $0 <= line }! }
+        #expect((0..<total + 3).map { document.line(containingFileLine: $0) } == rows, context)
+    }
+
+    @Test func savingFindsTheRowsAFreshScanFinds() throws {
+        var random = SeededGenerator(seed: 0xC5F0_2026)
+        for round in 0..<1_000 {
+            let (bytes, list, edits) = try randomDocument(&random, row: closedRow)
+            let document = LineDocument(lines: list, edits: edits)
+            let texts = (0..<document.count).map { document.text(ofLine: $0) }
+            let context = Comment(rawValue: "round \(round): \(bytes.debugDescription) \(texts.debugDescription)")
+            expectFileLines(document, context)
+            let url = temporaryURL()
+            defer { try? FileManager.default.removeItem(at: url) }
+            let output = try LineFileWriter.write(list, edits: edits, to: url)
+            let again = try rescan(url)
+            #expect(output.starts == again.starts, context)
+            #expect(output.spans == again.spans, context)
+            #expect(output.endings == again.endings, context)
+            #expect((0..<again.count).map { again.text(ofLine: $0) } == texts, context)
+            // The saved list, read through changes that keep rows of the file before, as undo does.
+            let saved = LineList(file: again.file, starts: output.starts, endings: output.endings,
+                                 spans: output.spans ?? [], scanner: scanner)
+            var undone = LineEdits.lines(of: list, replacing: saved)
+            if saved.count > 0 { undone.delete(0..<1) }
+            expectFileLines(LineDocument(lines: saved, edits: undone), context)
+            if document.count > 0 {
+                var back = LineEdits()
+                back.insert(edits.taken(0..<document.count, in: list, maxTextLines: 0), at: saved.count / 2, in: saved)
+                expectFileLines(LineDocument(lines: saved, edits: back), context)
+            }
+        }
+    }
+
+    func transformFindsTheRowsAFreshScanFinds(isBlank: @escaping @Sendable (String) -> Bool, seed: UInt64) throws {
+        var random = SeededGenerator(seed: seed)
+        for round in 0..<1_000 {
+            let (bytes, list, edits) = try randomDocument(&random, row: closedRow)
+            let document = LineDocument(lines: list, edits: edits)
+            let texts = (0..<document.count).map { document.text(ofLine: $0) }.filter { !isBlank($0) }
+            let url = temporaryURL()
+            defer { try? FileManager.default.removeItem(at: url) }
+            let output = try LineTransform.write(document, to: url, isBlank: isBlank) { $0 }
+            let again = try rescan(url)
+            let context = Comment(rawValue: "round \(round): \(bytes.debugDescription) \(texts.debugDescription)")
+            #expect(output.starts == again.starts, context)
+            #expect(output.spans == again.spans, context)
+            #expect(output.endings == again.endings, context)
+            #expect((0..<again.count).map { again.text(ofLine: $0) } == texts, context)
+        }
+    }
+
+    @Test func formatFindsTheRowsAFreshScanFinds() throws {
+        try transformFindsTheRowsAFreshScanFinds(isBlank: { $0.isEmpty }, seed: 0x7AB1)
+    }
+
+    /// Convert Separator keeps blank rows.
+    @Test func convertingKeepsEmptyRowsAndFindsTheRowsAFreshScanFinds() throws {
+        try transformFindsTheRowsAFreshScanFinds(isBlank: { _ in false }, seed: 0x7AB2)
+    }
+
+    @Test func convertingKeepsAnEmptyRowAfterALoneCR() throws {
+        let list = try list("a\rb\n\nc\n")
+        var edits = LineEdits()
+        edits.delete(1..<2)
+        let url = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let output = try LineTransform.write(LineDocument(lines: list, edits: edits), to: url, isBlank: { _ in false }) { $0 }
+        let again = try rescan(url)
+        #expect((0..<again.count).map { again.text(ofLine: $0) } == ["a", "", "c"])
+        #expect(output.starts == again.starts)
+    }
+}

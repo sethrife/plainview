@@ -488,3 +488,46 @@ extension RowModeTests {
         #expect(plain == plainAgain)
     }
 }
+
+// MARK: Transforms in row mode
+
+extension RowModeTests {
+    @Test func transformKeepsAnEmptyRowAfterALoneCR() throws {
+        // Deleting b puts the empty row right after a's lone CR: its LF would join that CR (Convert Separator keeps
+        // blank rows), so it gets a CRLF, as `LineFileWriter` writes it.
+        let list = try list("a\rb\n\nc\n")
+        var edits = LineEdits()
+        edits.delete(1..<2)
+        let url = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let output = try LineTransform.write(LineDocument(lines: list, edits: edits), to: url, isBlank: { _ in false }) { $0 }
+        #expect(try Data(contentsOf: url) == Data("a\r\r\nc\n".utf8))
+        let rescanned = try rescan(url)
+        #expect((0..<rescanned.count).map { rescanned.text(ofLine: $0) } == ["a", "", "c"])
+        #expect(output.starts == rescanned.starts)
+        #expect(output.endings == rescanned.endings)
+    }
+
+    /// Transforming in row mode costs little more than without a scanner: line breaks are counted in UTF-8, and a
+    /// row's own ending is read in place.
+    @Test func transformingInRowModeIsAboutAsFastAsWithoutAScanner() throws {
+        let text = (0..<60_000).map { "row \($0) with some text, and more text after it" }.joined(separator: "\r\n") + "\r\n"
+        let file = try LineFile(data: Data(text.utf8))
+        var rows = LineList(file: file, scanner: BackslashScanner())
+        rows.scanAll()
+        var plain = LineList(file: file)
+        plain.scanAll()
+        let url = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let clock = ContinuousClock()
+        func time(_ list: LineList) throws -> Duration {
+            try (0..<3).map { _ in
+                try clock.measure { _ = try LineTransform.write(LineDocument(lines: list), to: url, isBlank: { $0.isEmpty }) { $0 } }
+            }.min()!
+        }
+        _ = try time(plain)   // warm up
+        let rowTime = try time(rows), plainTime = try time(plain)
+        print("transform: row mode \(rowTime), without a scanner \(plainTime)")
+        #expect(rowTime / plainTime < 1.6, "row mode \(rowTime), without a scanner \(plainTime)")
+    }
+}

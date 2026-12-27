@@ -34,9 +34,10 @@ public enum LineTransform {
     ///
     /// In row mode (`LineList.scanner`), rows may hold line breaks, before and after the change, which must keep each
     /// row one row as the scanner reads it. A row keeps the ending of the row it reads or replaced, a lone CR
-    /// included; added rows, and a row without one that has a row after it, get the file's. The output carries the
-    /// new file's spans (`LineFileWriter.Output.spans`), and a problem's "Line N" names the file line where its row
-    /// starts.
+    /// included; added rows, and a row without one that has a row after it, get the file's. An LF that would follow
+    /// a CR written just before, such as an empty row's after a row ending in a lone CR, is written as CRLF, so the
+    /// two don't read as one ending. The output carries the new file's spans (`LineFileWriter.Output.spans`), and a
+    /// problem's "Line N" names the file line where its row starts.
     public static func write(_ document: LineDocument, to url: URL, every: Int = 20_000,
                              progress: ((Double) -> Void)? = nil, isCancelled: () -> Bool = { false },
                              isBlank: @escaping @Sendable (String) -> Bool = LineChecker.isBlank,
@@ -85,17 +86,18 @@ public enum LineTransform {
     private final class State: @unchecked Sendable {
         let handle: FileHandle
         let ending: Data
-        let crlf = Data("\r\n".utf8)
+        let lf = Data("\n".utf8), crlf = Data("\r\n".utf8), cr = Data("\r".utf8)
         var starts: ContiguousArray<UInt32>
         var endings: LineEndings = []
         var digest = LineDigest()
         /// Bytes written so far, buffered ones included.
         var written = 0
         var buffer = Data()
-        /// Whether a line has been written, which the next one needs an ending before, and whether it ends in a
-        /// carriage return, which an LF would join.
+        /// Whether a line has been written, which the next one needs an ending before, and whether the last byte
+        /// written is a carriage return, which an LF would join: a line's own, or in row mode the lone CR ending the
+        /// row before an empty one.
         var hasLine = false
-        var lastEndsInCR = false
+        var lastIsCR = false
         var isClosed = false
         /// In row mode: the ending the last row written gets once a row follows it, or the file ends with one, and the
         /// spans of the rows written so far.
@@ -126,6 +128,7 @@ public enum LineTransform {
         func put(_ bytes: UnsafeRawBufferPointer) throws {
             guard written + bytes.count < Int(UInt32.max) else { throw LineFile.Failure.tooLarge }
             written += bytes.count
+            if let last = bytes.last { lastIsCR = last == 0x0D }
             if bytes.count >= LineFileWriter.bufferSize {
                 try flush()
                 try handle.write(contentsOf: bytes)
@@ -147,7 +150,7 @@ public enum LineTransform {
 
         /// Ends the last line written with the file's ending, or in row mode its own, or CRLF after a carriage return.
         func endLine() throws {
-            let end = lastEndsInCR ? crlf : lastEnding
+            let end = lastIsCR ? crlf : lastEnding
             try put(end)
             endings.insert(LineEndings(of: end))
             starts.append(UInt32(written))
@@ -180,28 +183,33 @@ public enum LineTransform {
                         message: "Line \(line + 1): The change made more than one line of it."))
                 }
                 if hasLine { try endLine() }
-                if isRowMode {
-                    let extra = LineBreakCount.in(new)
-                    if extra > 0 { spans.append(RowSpan(row: starts.count - 1, extraLines: extra)) }
-                    lastEnding = ownEnding(ofLine: line, in: document) ?? ending
-                }
+                if isRowMode { lastEnding = ownEnding(ofLine: line, in: document) ?? ending }
                 try new.withUTF8 { bytes in
-                    try put(UnsafeRawBufferPointer(bytes))
-                    digest.add(UnsafeRawBufferPointer(bytes))
+                    let bytes = UnsafeRawBufferPointer(bytes)
+                    if isRowMode {
+                        let extra = LineBreakCount.in(bytes)
+                        if extra > 0 { spans.append(RowSpan(row: starts.count - 1, extraLines: extra)) }
+                    }
+                    try put(bytes)
+                    digest.add(bytes)
                 }
                 hasLine = true
-                lastEndsInCR = new.utf8.last == 0x0D
             }
             return range.upperBound
         }
 
-        /// The ending of the file row a row reads or replaced, or nil when it is new or that row has none.
+        /// The ending of the file row a row reads or replaced, or nil when it is new or that row has none: read in
+        /// place, without copying it out of the file.
         func ownEnding(ofLine line: Int, in document: LineDocument) -> Data? {
             let place = document.edits.place(ofLine: line, in: document.lines)
                 ?? document.edits.origin(ofLine: line)?.place(in: document.lines)
             guard let place else { return nil }
-            let own = place.list.ending(ofLine: place.line)
-            return own.isEmpty ? nil : own
+            switch place.list.endingKind(ofLine: place.line) {
+            case .crlf?: return crlf
+            case .cr?: return cr
+            case .lf?: return lf
+            default: return nil
+            }
         }
 
         func finish(endsWithBreak: Bool) throws -> LineFileWriter.Output {

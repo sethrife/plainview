@@ -131,6 +131,17 @@ public struct RowSpans: Sendable, Equatable, RandomAccessCollection, Expressible
 public enum LineBreakCount {
     public static func `in`(_ text: String) -> Int { before(text.utf16.count, in: text) }
 
+    /// Line breaks in UTF-8 bytes, counted as in text.
+    public static func `in`(_ bytes: UnsafeRawBufferPointer) -> Int {
+        var count = 0
+        var previousWasCR = false
+        for byte in bytes {
+            if byte == 0x0D { count += 1 } else if byte == 0x0A, !previousWasCR { count += 1 }
+            previousWasCR = byte == 0x0D
+        }
+        return count
+    }
+
     /// Line breaks that end before UTF-16 offset `offset`: a `\r\n` counts once, at its `\r`.
     public static func before(_ offset: Int, in text: String) -> Int {
         var count = 0
