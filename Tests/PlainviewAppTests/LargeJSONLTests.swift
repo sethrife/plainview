@@ -2635,9 +2635,9 @@ extension AppTests {
             let (first, one) = try open(Self.spacedContents(), name: "one.jsonl")
             let (second, two) = try open(Self.spacedContents(), name: "two.jsonl")
             let lists = (try await list(one), try await list(two))
-            async let a: Void = one.format()
-            async let b: Void = two.format()
-            _ = await (a, b)
+            let a = Task { await one.format() }
+            let b = Task { await two.format() }
+            _ = await (a.value, b.value)
             endEvent()
             #expect(lists.0.rowTextForTesting(3) == Self.formatted(3))
             #expect(lists.1.rowTextForTesting(3) == Self.formatted(3))

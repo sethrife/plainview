@@ -254,10 +254,16 @@ import PlainviewKit
         return color
     }
 
-    func settle(_ editor: EditorView) async {
-        for _ in 0..<40 { try? await Task.sleep(for: .milliseconds(10)) }
+    /// Whether `shows` comes to hold within about two seconds, laying out what TextKit shows before each look, as
+    /// colors worked out in the background arrive a while after the change.
+    func settle(_ editor: EditorView, until shows: () -> Bool) async -> Bool {
         let layout = editor.textView.textLayoutManager!
-        layout.ensureLayout(for: layout.documentRange)
+        for _ in 0..<400 {
+            layout.ensureLayout(for: layout.documentRange)
+            if shows() { return true }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return false
     }
 
     /// What the window does when the separator changes: the new tokenizer, then no grammar again.
@@ -266,15 +272,17 @@ import PlainviewKit
             let (editor, window) = windowedEditor("a,b\n1,2\nx,y\n")
             defer { window.close() }
             editor.controller.tokenizer = CSVLanguage.csv.tokenizer
-            await settle(editor)
-            #expect(displayed("2", editor) == TokenColors.color(for: .number))
+            #expect(await settle(editor) { displayed("2", editor) == TokenColors.color(for: .number) })
             let semicolons = CSVLanguage.csv.configured(separator: ";", firstRowIsHeader: true).tokenizer
             if clearsGrammarFirst { editor.controller.grammar = nil }
             editor.controller.tokenizer = semicolons
             if !clearsGrammarFirst { editor.controller.grammar = nil }
-            await settle(editor)
-            #expect(editor.controller.plainTokens.allSatisfy { $0.kind != .number })
-            #expect(displayed("2", editor) != TokenColors.color(for: .number), "clears grammar first: \(clearsGrammarFirst)")
+            // The new tokens have arrived, none a number, and the row that had one is drawn without it.
+            #expect(await settle(editor) {
+                let tokens = editor.controller.plainTokens
+                return !tokens.isEmpty && tokens.allSatisfy { $0.kind != .number }
+                    && displayed("2", editor) != TokenColors.color(for: .number)
+            }, "clears grammar first: \(clearsGrammarFirst)")
         }
     }
 
@@ -284,15 +292,23 @@ import PlainviewKit
         let tokenizer = FixedTokenizer()
         tokenizer.tokens = [Token(range: NSRange(location: 6, length: 1), kind: .number)]
         editor.controller.tokenizer = tokenizer
-        await settle(editor)
-        #expect(displayed("2", editor) == TokenColors.color(for: .number))
+        #expect(await settle(editor) { displayed("2", editor) == TokenColors.color(for: .number) })
         // Only the last row has a token now, so only a diff from the tokens drawn redraws the row before it.
         tokenizer.tokens = [Token(range: NSRange(location: 8, length: 1), kind: .key)]
         editor.controller.grammar = nil
         editor.controller.tokenizer = tokenizer
-        await settle(editor)
-        #expect(displayed("2", editor) != TokenColors.color(for: .number))
-        #expect(displayed("x", editor) == TokenColors.color(for: .key))
+        #expect(await settle(editor) {
+            displayed("x", editor) == TokenColors.color(for: .key) && displayed("2", editor) != TokenColors.color(for: .number)
+        })
+    }
+}
+
+extension Token {
+    /// Follows an edit, as the editor moves its tokens: nil when the edit touched the token itself.
+    func moved(by editedRange: NSRange, delta: Int) -> Token? {
+        if editedRange.location >= NSMaxRange(range) { return self }
+        guard NSMaxRange(editedRange) - delta <= range.location else { return nil }
+        return Token(range: NSRange(location: range.location + delta, length: range.length), kind: kind)
     }
 }
 

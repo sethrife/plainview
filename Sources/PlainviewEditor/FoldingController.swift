@@ -401,10 +401,11 @@ extension FoldingController: @MainActor NSTextStorageDelegate {
 }
 
 extension FoldingController {
-    /// Tokens the edit touched are dropped. TextKit redraws the edited lines itself; the rest of a dropped token that
-    /// spans lines, such as a quoted CSV header name, is redrawn here.
-    /// As `Token.moved(by:delta:)` moves each token, but in place: tokens are sorted and never overlap, so those the
-    /// edit touched lie between the ones that end at or before it and the ones that start at or after its old end.
+    /// Follows an edit: a token that ends at or before it stays, one that starts at or after its old end moves by
+    /// `delta`, and those the edit touched are dropped. TextKit redraws the edited lines itself; the rest of a dropped
+    /// token that spans lines, such as a quoted CSV header name, is redrawn here. In place: tokens are sorted and never
+    /// overlap, so those the edit touched lie between the ones that end at or before it and the ones that start at or
+    /// after its old end.
     private func movePlainTokens(by editedRange: NSRange, delta: Int, in text: NSString) {
         var first = 0, high = plainTokens.count
         while first < high {
@@ -433,15 +434,6 @@ extension FoldingController {
         guard let lost else { return }
         let edited = text.paragraphRange(for: editedRange)
         if lost.location < edited.location || NSMaxRange(lost) > NSMaxRange(edited) { refresh(lost) }
-    }
-}
-
-extension Token {
-    /// Follows an edit. Nil when the edit touched the token itself.
-    func moved(by editedRange: NSRange, delta: Int) -> Token? {
-        if editedRange.location >= NSMaxRange(range) { return self }
-        guard NSMaxRange(editedRange) - delta <= range.location else { return nil }
-        return Token(range: NSRange(location: range.location + delta, length: range.length), kind: kind)
     }
 }
 
