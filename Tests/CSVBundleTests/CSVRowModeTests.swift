@@ -344,6 +344,38 @@ extension CSVRowModeTests {
         #expect(transformed.needsRescan || (transformed.starts == rescanned.starts && transformed.spans == rescanned.spans))
     }
 
+    /// Converting from comma to semicolon: `a;"x` and `y"` read as two rows with a comma, as one with a semicolon,
+    /// which the new rows are found with, so nothing needs scanning again and the spans are a fresh scan's.
+    @Test func convertingFindsTheNewRowsWithTheNewScanner() throws {
+        let semicolon = CSVParser(separator: ";").rowScanner!
+        let old = try list("h,i\na,\"x\ny\"\nb,c\n")
+        let url = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let output = try LineTransform.write(LineDocument(lines: old), to: url, isBlank: { _ in false },
+                                             scanner: semicolon) { try CSVLanguage.csv.convertingRow($0, to: ";") }
+        var again = LineList(file: try LineFile(data: Data(contentsOf: url)), scanner: semicolon)
+        again.scanAll()
+        #expect((0..<again.count).map { again.text(ofLine: $0) } == ["h;i", "a;\"x\ny\"", "b;c"])
+        #expect(!output.needsRescan)
+        #expect(output.starts == again.starts && output.spans == again.spans)
+    }
+
+    /// A row the change leaves as it was keeps its list's spans only when its list finds rows as the new scanner
+    /// does: `a,"x` and `y"` are one row with a comma, two with a semicolon.
+    @Test func aRowLeftAsItWasIsReadWithTheNewScanner() throws {
+        let semicolon = CSVParser(separator: ";").rowScanner!
+        let old = try list("a,\"x\ny\"\n")
+        #expect(old.count == 1)
+        let url = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let output = try LineTransform.write(LineDocument(lines: old), to: url, isBlank: { _ in false },
+                                             scanner: semicolon) { $0 }
+        var again = LineList(file: try LineFile(data: Data(contentsOf: url)), scanner: semicolon)
+        again.scanAll()
+        #expect(again.count == 2)
+        #expect(output.needsRescan || (output.starts == again.starts && output.spans == again.spans))
+    }
+
     /// A list without a scanner counts as another scanner too.
     @Test func rowsOfAListWithoutAScannerSayToScanAgain() throws {
         var old = LineList(file: try LineFile(data: Data("\"a\nb\"\n".utf8)))

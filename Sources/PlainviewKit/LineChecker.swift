@@ -45,7 +45,7 @@ extension LineProblem {
     }
 
     /// The line number a message starts with ("Line 12: …"), and the rest after ": ", or nil when it names none.
-    static func numberedLine(_ message: String) -> (Int, Substring)? {
+    public static func numberedLine(_ message: String) -> (Int, Substring)? {
         guard message.hasPrefix("Line ") else { return nil }
         let rest = message.dropFirst(5)
         let digits = rest.prefix { $0.isASCII && $0.isNumber }

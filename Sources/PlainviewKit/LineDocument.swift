@@ -81,8 +81,10 @@ public struct LineDocument: Sendable {
     }
 
     /// The row holding a file line, from 0, in the document as it would be saved; past the end, the row it would be.
-    /// Without a scanner, the line itself. Walks every change, as `fileLine(ofLine:)` does: for many lookups, use a
-    /// `FileLineIndex`.
+    /// Without a scanner, the line itself.
+    ///
+    /// The slow reference: it walks every change on each call (O(changes)), and tests check `FileLineIndex` against
+    /// it. App code should use a `FileLineIndex`.
     public func line(containingFileLine fileLine: Int) -> Int {
         guard lines.scanner != nil else { return fileLine }
         var rows = 0

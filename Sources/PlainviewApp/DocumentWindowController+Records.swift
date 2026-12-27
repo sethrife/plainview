@@ -166,7 +166,7 @@ extension DocumentWindowController {
             return
         }
         NSSound.beep()
-        guard let list = surface as? RecordListView, let number = Self.lineNumber(in: problem.message) else { return }
+        guard let list = surface as? RecordListView, let (number, _) = LineProblem.numberedLine(problem.message) else { return }
         // The message names a file line: the row holding it, in row mode, where rows can span lines.
         let line = list.line(containingFileLine: number - 1)
         list.select(line: line)

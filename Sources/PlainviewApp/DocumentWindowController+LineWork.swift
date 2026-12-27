@@ -73,7 +73,7 @@ extension DocumentWindowController {
                     let output = try LineTransform.write(document, to: url, progress: { share in
                         // In order, before the result, which comes back on the main queue too.
                         DispatchQueue.main.async { MainActor.assumeIsolated { self?.showProgress(share, of: run) } }
-                    }, isCancelled: isCancelled, isBlank: isBlank, change: change)
+                    }, isCancelled: isCancelled, isBlank: isBlank, scanner: scanner, change: change)
                     // Mapped from a clone, which is deleted, as `url` is, so the lines live only as long as they are read.
                     let file = try LineFile(cloneOf: url)
                     guard file.data.count == output.size, Int(output.starts[0]) == file.bodyStart,
@@ -264,12 +264,6 @@ extension DocumentWindowController {
                   let then = complete(expected).digest(isCancelled: isCancelled) else { return nil }
             return now == then ? nil : notice
         }
-    }
-
-    /// The one-based line a problem from the list names ("Line 4: …").
-    static func lineNumber(in message: String) -> Int? {
-        guard message.hasPrefix("Line "), let colon = message.firstIndex(of: ":") else { return nil }
-        return Int(message[message.index(message.startIndex, offsetBy: 5)..<colon])
     }
 
     /// The commands the window offers: the bundle's, or in the record list, those that work a line at a time.

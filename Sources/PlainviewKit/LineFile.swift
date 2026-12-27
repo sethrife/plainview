@@ -309,8 +309,11 @@ extension LineList: Equatable {
     }
 
     /// Whether the two lists find rows alike: both with equal row scanners, or neither with one.
-    public func scansAlike(_ other: LineList) -> Bool {
-        switch (scanner, other.scanner) {
+    public func scansAlike(_ other: LineList) -> Bool { scansAlike(scanner: other.scanner) }
+
+    /// Whether the list finds rows as `scanner` does: with an equal row scanner, or neither with one.
+    func scansAlike(scanner other: (any RowScanner)?) -> Bool {
+        switch (scanner, other) {
         case (nil, nil): return true
         case let (one?, other?): return one.isEqual(to: other)
         default: return false
