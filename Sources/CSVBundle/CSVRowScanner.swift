@@ -15,7 +15,7 @@ struct CSVRowScanner: RowScanner {
     }
 
     func scanRows(in bytes: UnsafeRawBufferPointer, from start: Int, until stop: Int) -> RowScan {
-        var scan = RowScan(end: start)
+        var scan = RowScan(start: start)
         let end = bytes.count
         guard start < end, let base = bytes.baseAddress else { return scan }
         let b = base.assumingMemoryBound(to: UInt8.self)

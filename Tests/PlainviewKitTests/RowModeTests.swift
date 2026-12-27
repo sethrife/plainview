@@ -3,9 +3,9 @@ import Testing
 @testable import PlainviewKit
 
 /// Rows end at line breaks, except one right after a backslash, which stays in its row.
-struct BackslashScanner: RowScanner {
+struct BackslashScanner: RowScanner, Equatable {
     func scanRows(in bytes: UnsafeRawBufferPointer, from start: Int, until stop: Int) -> RowScan {
-        var scan = RowScan(end: start)
+        var scan = RowScan(start: start)
         var row = 0
         var extra = 0
         var i = start
@@ -326,5 +326,165 @@ extension RowModeTests {
         let left = try #require(now.left(afterWriting: written, over: old, to: new))
         #expect(left.changedLines == [1])
         #expect(left.text(ofLine: 1, in: new) == "r\\\ns")
+    }
+}
+
+// MARK: Spans kept compactly
+
+extension RowModeTests {
+    /// The answers spans kept as `[RowSpan]` gave, before they were kept in 8 bytes each.
+    struct OldSpans {
+        let spans: [RowSpan]
+        let spanLines: [Int]   // `spanLines[i]`: the line breaks inside `spans[0..<i]`
+
+        init(_ spans: [RowSpan]) {
+            self.spans = spans
+            spanLines = spans.reduce(into: [0]) { $0.append($0[$0.count - 1] + $1.extraLines) }
+        }
+
+        func fileLine(ofRow row: Int) -> Int {
+            var low = 0, high = spans.count
+            while low < high {
+                let mid = (low + high) / 2
+                if spans[mid].row < row { low = mid + 1 } else { high = mid }
+            }
+            return row + spanLines[low]
+        }
+
+        func row(containingFileLine line: Int) -> Int {
+            var low = 0, high = spans.count
+            while low < high {
+                let mid = (low + high) / 2
+                if spans[mid].row + spanLines[mid] <= line { low = mid + 1 } else { high = mid }
+            }
+            guard low > 0 else { return line }
+            let span = spans[low - 1]
+            let first = span.row + spanLines[low - 1]
+            if line <= first + span.extraLines { return span.row }
+            return line - spanLines[low]
+        }
+    }
+
+    @Test func compactSpansGiveTheAnswersSpansGaveBefore() throws {
+        var random = SplitMix(state: 0x5BA2_2026_1227)
+        for round in 0..<200 {
+            var spans: [RowSpan] = []
+            var row = Int.random(in: 0..<4, using: &random)
+            for _ in 0..<Int.random(in: 0..<40, using: &random) {
+                spans.append(RowSpan(row: row, extraLines: Int.random(in: 1...(round % 5 == 0 ? 1_000 : 3), using: &random)))
+                row += Int.random(in: 1...4, using: &random)
+            }
+            let rows = row + Int.random(in: 0..<3, using: &random)
+            let text = String(repeating: "a\n", count: rows)   // the bytes don't matter to spans
+            let file = try LineFile(data: Data(text.utf8))
+            var starts = ContiguousArray<UInt32>([0])
+            for index in 0..<rows { starts.append(UInt32(2 * index + 2)) }
+            let list = LineList(file: file, starts: starts, spans: RowSpans(spans), scanner: BackslashScanner())
+            let old = OldSpans(spans)
+            let context = Comment(rawValue: "round \(round): \(spans)")
+            #expect(Array(list.spans) == spans, context)
+            #expect(list.spans.count == spans.count, context)
+            let lines = old.fileLine(ofRow: rows + 3)
+            #expect((0...rows + 3).map(list.fileLine(ofRow:)) == (0...rows + 3).map(old.fileLine(ofRow:)), context)
+            #expect((0...lines).map(list.row(containingFileLine:)) == (0...lines).map(old.row(containingFileLine:)),
+                    context)
+            for _ in 0..<20 {
+                let lower = Int.random(in: 0...rows + 2, using: &random)
+                let upper = Int.random(in: lower...rows + 2, using: &random)
+                #expect(Array(list.spans(inRows: lower..<upper)) == spans.filter { (lower..<upper).contains($0.row) },
+                        context)
+                #expect(list.extraLines(inRows: lower..<upper)
+                        == spans.filter { (lower..<upper).contains($0.row) }.reduce(0) { $0 + $1.extraLines }, context)
+            }
+        }
+    }
+
+    @Test func spansRefuseRowsOutOfOrder() async {
+        await #expect(processExitsWith: .failure) {
+            var spans: RowSpans = [RowSpan(row: 3, extraLines: 1)]
+            spans.append(RowSpan(row: 3, extraLines: 1))
+        }
+    }
+}
+
+// MARK: Scans, endings and equality
+
+extension RowModeTests {
+    @Test func aScanMustStartAtTheLastRowFound() async throws {
+        await #expect(processExitsWith: .failure) {
+            var list = LineList(file: try LineFile(data: Data("a\nb\nc\n".utf8)), scanner: BackslashScanner())
+            list.scan(next: 1)   // finds a; scanning goes on from b, at 2
+            var scan = RowScan(start: 3)
+            scan.starts = [4]
+            scan.end = 4
+            list.add(scan)
+        }
+        var list = LineList(file: try LineFile(data: Data("a\nb\\\nc\n".utf8)), scanner: BackslashScanner())
+        list.scan(next: 1)
+        let scan = list.file.data.withUnsafeBytes { BackslashScanner().scanRows(in: $0, from: 2, until: 3) }
+        #expect(scan.start == 2)
+        list.add(scan)
+        #expect(list.fileLine(ofRow: 2) == 3)
+    }
+
+    @Test func newRowsGetTheFirstRowsEnding() throws {
+        #expect(try list("a\rb\rc").defaultEnding == Data("\r".utf8))
+        #expect(try list("a\r\nb\rc").defaultEnding == Data("\r\n".utf8))
+        #expect(try list("a\nb\r\n").defaultEnding == Data("\n".utf8))
+        #expect(try list("a").defaultEnding == Data("\n".utf8))
+        #expect(try list("").defaultEnding == Data("\n".utf8))
+        var plain = LineList(file: try LineFile(data: Data("a\rb\r\nc\n".utf8)))   // JSONL: a CR alone is in its line
+        plain.scanAll()
+        #expect(plain.defaultEnding == Data("\r\n".utf8))
+    }
+
+    @Test func loneCarriageReturnEndingsAreOneEnding() throws {
+        let scanned = try list("a\rb\\\rc\rd\r")
+        #expect(scanned.endings == [.cr])
+        #expect(scanned.hasOneLineEnding)
+        #expect(scanned.defaultEnding == Data("\r".utf8))
+        // Read from the file when the list doesn't know its endings.
+        let made = LineList(file: try LineFile(data: scanned.file.data), starts: scanned.starts, spans: scanned.spans,
+                            scanner: BackslashScanner())
+        #expect(made.endings == nil)
+        #expect(made.hasOneLineEnding)
+        for mixed in ["a\rb\n", "a\rb\r\n", "a\r\nb\n"] {
+            let list = try list(mixed)
+            #expect(!list.hasOneLineEnding, "\(mixed.debugDescription)")
+            let made = LineList(file: try LineFile(data: list.file.data), starts: list.starts, scanner: BackslashScanner())
+            #expect(!made.hasOneLineEnding, "\(mixed.debugDescription)")
+        }
+    }
+
+    @Test func newRowsInAFileOfLoneCarriageReturnsEndSo() throws {
+        let list = try list("a\rb\\\rc")
+        var edits = LineEdits()
+        edits.replace(line: 0, with: "x", original: "a")
+        edits.insert(["new"], at: 2)
+        let url = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let output = try LineFileWriter.write(list, edits: edits, to: url)
+        #expect(try Data(contentsOf: url) == Data("x\rb\\\rc\rnew\r".utf8))
+        #expect(output.endings == [.cr])
+        let rescanned = try rescan(url)
+        #expect(rescanned.starts == output.starts)
+        #expect(rescanned.spans == output.spans)
+        #expect(rescanned.hasOneLineEnding)
+    }
+
+    @Test func listsAreEqualOnlyWithTheSameScanner() throws {
+        let file = try LineFile(data: Data("a\nb\n".utf8))
+        var rows = LineList(file: file, scanner: BackslashScanner())
+        rows.scanAll()
+        var plain = LineList(file: file)
+        plain.scanAll()
+        #expect(rows.starts == plain.starts)
+        #expect(rows != plain)
+        var again = LineList(file: file, scanner: BackslashScanner())
+        again.scanAll()
+        #expect(rows == again)
+        var plainAgain = LineList(file: file)
+        plainAgain.scanAll()
+        #expect(plain == plainAgain)
     }
 }

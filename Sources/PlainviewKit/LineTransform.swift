@@ -101,7 +101,7 @@ public enum LineTransform {
         /// spans of the rows written so far.
         let isRowMode: Bool
         var lastEnding: Data
-        var spans: [RowSpan] = []
+        var spans = RowSpans()
 
         init(url: URL, lines: LineList, lineCount: Int) throws {
             guard FileManager.default.createFile(atPath: url.path, contents: nil) else {

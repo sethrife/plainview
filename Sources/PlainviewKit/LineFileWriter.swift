@@ -20,10 +20,10 @@ public enum LineFileWriter {
         public let digest: LineDigest?
         /// In row mode (`LineList.scanner`), the new file's rows that span several file lines, sorted, as a scan would
         /// find them when the scanner reads each row written as one; nil for a list without a scanner.
-        public let spans: [RowSpan]?
+        public let spans: RowSpans?
 
         public init(starts: ContiguousArray<UInt32>, size: Int, endings: LineEndings? = nil, digest: LineDigest? = nil,
-                    spans: [RowSpan]? = nil) {
+                    spans: RowSpans? = nil) {
             self.starts = starts
             self.size = size
             self.endings = endings
@@ -64,7 +64,7 @@ public enum LineFileWriter {
         var endings: LineEndings = []
         starts.reserveCapacity(edits.count(in: lines) + 1)
         let isRowMode = lines.scanner != nil
-        var spans: [RowSpan] = []
+        var spans = RowSpans()
         var written = 0   // bytes written so far, buffered ones included
         var lastIsCR = false   // whether the last byte written is a carriage return
         var buffer = Data()
@@ -106,13 +106,7 @@ public enum LineFileWriter {
         }
         /// Adds the spans of `list`'s rows in `range`, the first of them written as row `first`.
         func appendSpans(of list: LineList, in range: Range<Int>, at first: Int) {
-            var low = 0, high = list.spans.count   // the first span at or after the range
-            while low < high {
-                let mid = (low + high) / 2
-                if list.spans[mid].row < range.lowerBound { low = mid + 1 } else { high = mid }
-            }
-            for span in list.spans[low...] {
-                guard span.row < range.upperBound else { break }
+            for span in list.spans(inRows: range) {
                 spans.append(RowSpan(row: span.row - range.lowerBound + first, extraLines: span.extraLines))
             }
         }
