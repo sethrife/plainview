@@ -47,6 +47,9 @@ public struct CSVParser: RecordFinder {
         separatorUnit = usable.utf16.first ?? 0x2C
     }
 
+    /// Finds rows in a file's bytes by the same rules, for the record list.
+    public var rowScanner: (any RowScanner)? { CSVRowScanner(separator: separator) }
+
     /// Whether `separator` can split fields: one UTF-16 unit that isn't a quote or a line break.
     public static func isUsableSeparator(_ separator: Character) -> Bool {
         let units = separator.utf16
