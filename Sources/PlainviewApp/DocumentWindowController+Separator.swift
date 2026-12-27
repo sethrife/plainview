@@ -97,6 +97,9 @@ extension DocumentWindowController {
     /// document's lines with their changes, as that type then found its rows.
     struct ListState {
         let choice: Document.TypeChoice
+        /// The separator guessed from the file then, which the choice reads with when it chose none: guessed again, it
+        /// would read whatever file is mapped by the time undo puts the rows back.
+        let guess: Document.SeparatorGuess?
         /// The type the choice gave.
         let bundleID: String?
         let lines: LineList
@@ -110,7 +113,8 @@ extension DocumentWindowController {
         for (line, saved) in list.expandedSavedLines() where line < edits.count(in: lines) {
             edits.set(line: line, to: saved, mayHoldLineBreaks: lines.scanner != nil)
         }
-        return ListState(choice: source.typeChoice, bundleID: source.bundle?.info.id, lines: lines, edits: edits)
+        return ListState(choice: source.typeChoice, guess: source.separatorGuess, bundleID: source.bundle?.info.id,
+                         lines: lines, edits: edits)
     }
 
     /// After the type or its settings changed with the list showing: the list reads them (`configureList(_:)`), and
@@ -342,7 +346,7 @@ extension DocumentWindowController {
     }
 
     /// Registers undo that puts back `previous`: its lines and changes, which the list shows, as they are, then its
-    /// type and settings: rows found by one separator never mix with another's. Its redo puts back the list as it is
+    /// type and settings, with the separator they were read with: rows found by one separator never mix with another's. Its redo puts back the list as it is
     /// then. Undo when the document doesn't read as `expected`, the document right after the change, as after changes
     /// not undone, such as typing collapsed into a line by undoing its expand, says it takes them out, as undoing Format
     /// does. Settings that come back with the lines of another file, such as Convert Separator's, are kept on the file
@@ -358,6 +362,7 @@ extension DocumentWindowController {
                 for line in list.expandedLines { list.removeRecord(ofLine: line) }
                 let sameFile = previous.lines.file.id == controller.source.lines?.file.id
                 controller.source.restoreLines(previous.lines, edits: previous.edits)
+                controller.source.restoreSeparatorGuess(previous.guess)
                 controller.source.restoreTypeChoice(previous.choice, bundleID: previous.bundleID, writingAttribute: sameFile)
                 controller.showDocumentLines(in: list)
                 controller.registerListUndo(restoring: now, expecting: LineDocument(lines: previous.lines, edits: previous.edits),

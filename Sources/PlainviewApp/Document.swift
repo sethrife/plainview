@@ -214,8 +214,14 @@ public final class Document: NSDocument {
     /// setting. The window's undo of a change of type puts back the settings with the type.
     public func chooseType(_ id: String) {
         var settings = separatorSettingsValue
-        if bundle(choosing: id)?.info.id != bundle?.info.id { settings.separator = nil }
-        if let mayChooseType, !mayChooseType(id, bundle(choosing: id, settings: settings)) { return }
+        let current = bundle?.info.id
+        // Bundles built to ask about the type guess its separator, which mustn't replace the guess of the type in use
+        // when the type is refused, or isn't chosen yet: a guess made again later reads whatever file is mapped then.
+        let guess = guessedSeparator
+        if bundle(choosing: id)?.info.id != current { settings.separator = nil }
+        let candidate = bundle(choosing: id, settings: settings)
+        guessedSeparator = guess
+        if let mayChooseType, !mayChooseType(id, candidate) { return }
         chosenType = id
         if settings != separatorSettingsValue {
             separatorSettings.withLock { $0 = settings }
@@ -294,9 +300,25 @@ public final class Document: NSDocument {
     /// Whether settings changed without being written to the file, for the next save to write, even the defaults,
     /// which it then writes by removing any kept there.
     private nonisolated let settingsAwaitSave = Mutex(false)
+    /// The separator the file's text suggests for one type.
+    struct SeparatorGuess: Hashable, Sendable {
+        let typeID: String
+        let value: Character?
+    }
     /// The separator the file's text suggests, for one type, worked out once each time the file is read (see
     /// `loadedText`), so it doesn't change while the user types, nor in line mode when a save maps another file.
-    private var guessedSeparator: (typeID: String, value: Character?)?
+    private var guessedSeparator: SeparatorGuess?
+
+    /// The guess the type in use reads with, worked out now if it wasn't; nil for a type without a separator. The
+    /// record list keeps it with the rows found, for undo to put back with them (`restoreSeparatorGuess(_:)`).
+    var separatorGuess: SeparatorGuess? {
+        guard let bundle, bundle.separatorChoice != nil else { return nil }
+        return guessedSeparator?.typeID == bundle.info.id ? guessedSeparator : nil
+    }
+
+    /// Puts back a guess kept with rows found from it, such as by undo bringing back another file's rows: a guess
+    /// made again would read the file mapped now. Nil guesses again when next asked. Before the type and settings.
+    func restoreSeparatorGuess(_ guess: SeparatorGuess?) { guessedSeparator = guess }
     /// A file about to be mapped in line mode, whose start the separator is guessed from while its list is made.
     private var fileBeingMapped: LineFile?
 
@@ -333,7 +355,7 @@ public final class Document: NSDocument {
             guessed = cached.value
         } else {
             guessed = choice.guessedSeparator(in: separatorSample)
-            guessedSeparator = (bundle.info.id, guessed)
+            guessedSeparator = SeparatorGuess(typeID: bundle.info.id, value: guessed)
         }
         return choice.configured(separator: settings.separator?.first ?? guessed ?? choice.defaultSeparator,
                                  firstRowIsHeader: settings.firstRowIsHeader)
