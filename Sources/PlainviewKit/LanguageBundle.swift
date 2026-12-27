@@ -139,6 +139,8 @@ public protocol RecordFinder: Sendable {
     /// quote that's never closed, which an edit further on could close. Without that, an edit can't move a start
     /// before it, so starts can be found again from the last one before an edit.
     func scanRecordStarts(in text: NSString, range: NSRange, limit: Int) -> RecordScan
+    /// Finds rows in a file's bytes for the record list, or nil when the list can't show this format.
+    var rowScanner: (any RowScanner)? { get }
 }
 
 extension RecordFinder {
@@ -146,6 +148,8 @@ extension RecordFinder {
     public func scanRecordStarts(in text: NSString, range: NSRange, limit: Int) -> RecordScan {
         RecordScan(starts: recordStarts(in: text, range: range, limit: limit), readsPastEnds: true)
     }
+
+    public var rowScanner: (any RowScanner)? { nil }
 }
 
 /// Where records start, from `RecordFinder.scanRecordStarts(in:range:limit:)`.

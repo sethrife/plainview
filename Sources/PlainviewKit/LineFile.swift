@@ -120,8 +120,14 @@ public struct LineFile: Sendable {
 }
 
 /// The lines of a `LineFile` found so far. Scanning adds line breaks in chunks, here or elsewhere.
+///
+/// In row mode, with a `scanner`, such as for CSV, the list holds rows instead, which may span several file lines;
+/// `spans` notes the rows that do, for `fileLine(ofRow:)` and `row(containingFileLine:)`. A row then may also end in a
+/// lone `\r`.
 public struct LineList: Sendable {
     public let file: LineFile
+    /// Finds rows in row mode, such as for CSV; nil for JSONL, whose rows are lines.
+    public let scanner: (any RowScanner)?
     /// The start of every line found so far. The first is the start of the body.
     public private(set) var starts: ContiguousArray<UInt32>
     /// How far scanning has got, in bytes.
@@ -129,23 +135,39 @@ public struct LineList: Sendable {
     /// The kinds of line break found so far, noted while scanning, or nil when they aren't known, as for a list made
     /// from starts without them, or given breaks without them (`add(_:through:)`).
     public private(set) var endings: LineEndings?
+    /// Rows that hold line breaks, sorted by row, in row mode.
+    public private(set) var spans: [RowSpan] = []
+    /// `spanLines[i]`: the line breaks inside `spans[0..<i]`. One longer than `spans`.
+    private var spanLines: [Int] = [0]
 
     public init(file: LineFile) {
+        self.init(file: file, scanner: nil)
+    }
+
+    /// An empty list to scan, in row mode when given a scanner.
+    public init(file: LineFile, scanner: (any RowScanner)?) {
         self.file = file
+        self.scanner = scanner
         starts = [UInt32(file.bodyStart)]
         scanned = file.bodyStart
         endings = []
     }
 
     /// A complete list from line starts already known, such as those `LineFileWriter` returns, with the kinds of line
-    /// break, if known.
-    public init(file: LineFile, starts: ContiguousArray<UInt32>, endings: LineEndings? = nil) {
+    /// break, if known, and in row mode the rows that span several file lines.
+    public init(file: LineFile, starts: ContiguousArray<UInt32>, endings: LineEndings? = nil, spans: [RowSpan] = [],
+                scanner: (any RowScanner)? = nil) {
         precondition(starts.first.map { Int($0) == file.bodyStart } ?? false, "Line starts must begin at the body.")
         precondition(Int(starts[starts.count - 1]) <= file.data.count, "Line starts must be within the file.")
+        precondition(zip(spans, spans.dropFirst()).allSatisfy { $0.row < $1.row }, "Spans must be sorted by row.")
         self.file = file
+        self.scanner = scanner
         self.starts = starts
         scanned = file.data.count
         self.endings = endings
+        self.spans = spans
+        spanLines.reserveCapacity(spans.count + 1)
+        for span in spans { spanLines.append(spanLines[spanLines.count - 1] + span.extraLines) }
     }
 
     /// Whether the whole file has been scanned, so `count` includes a last line without a break.
@@ -168,7 +190,27 @@ public struct LineList: Sendable {
         scanned = max(scanned, min(end, file.data.count))
     }
 
-    /// Scans the next `length` bytes, on the calling thread. False when there was nothing left to scan.
+    /// Adds the rows a row scanner found from where scanning had got, the start of the last row found so far.
+    public mutating func add(_ scan: RowScan) {
+        precondition(zip(scan.starts, scan.starts.dropFirst()).allSatisfy { $0 < $1 }, "Line breaks must be in order.")
+        precondition(scan.starts.first.map { $0 > starts[starts.count - 1] } ?? true,
+                     "Line breaks must follow the lines already found.")
+        precondition(scan.starts.last.map { Int($0) <= scan.end } ?? true,
+                     "Line breaks must be no later than the end of the scan.")
+        self.endings?.formUnion(scan.endings)
+        let first = starts.count - 1   // the row the scan started at
+        for span in scan.spans {
+            let row = span.row + first
+            precondition(spans.last.map { $0.row < row } ?? true, "Spans must be sorted by row.")
+            spans.append(RowSpan(row: row, extraLines: span.extraLines))
+            spanLines.append(spanLines[spanLines.count - 1] + span.extraLines)
+        }
+        starts.append(contentsOf: scan.starts)
+        scanned = max(scanned, min(scan.end, file.data.count))
+    }
+
+    /// Scans the next `length` bytes, on the calling thread. False when there was nothing left to scan. In row mode,
+    /// reads past them to the end of the last row that starts in them.
     /// For synchronous callers, such as tests: the record list scans in the background with
     /// `LineFile.lineBreaks(in:)` and adds what it finds with `add(_:through:)`.
     @discardableResult
@@ -176,8 +218,14 @@ public struct LineList: Sendable {
         precondition(length > 0, "Scan at least one byte.")
         guard !isComplete else { return false }
         let end = min(scanned + length, file.data.count)
-        let (breaks, endings) = file.lineBreaksAndEndings(in: scanned..<end)
-        add(breaks, endings: endings, through: end)
+        if let scanner {
+            let from = scanned
+            let scan = file.data.withUnsafeBytes { scanner.scanRows(in: $0, from: from, until: end) }
+            add(scan)
+        } else {
+            let (breaks, endings) = file.lineBreaksAndEndings(in: scanned..<end)
+            add(breaks, endings: endings, through: end)
+        }
         return true
     }
 
@@ -194,12 +242,18 @@ public struct LineList: Sendable {
         return Int(starts[starts.count - 1]) == file.data.count ? starts.count - 1 : starts.count
     }
 
-    /// The bytes of a row, without its `\n` or a `\r` before that. A `\r` at the end of a last line without a `\n` is kept.
+    /// The bytes of a row, without its `\n` or a `\r` before that, or in row mode a lone `\r` that ends it. A `\r` at
+    /// the end of a last line without a `\n` is kept.
     public func byteRange(ofLine line: Int) -> Range<Int> {
         let start = Int(starts[line])
         guard line + 1 < starts.count else { return start..<file.data.count }
-        var end = Int(starts[line + 1]) - 1
-        if end > start, file.data[end - 1] == 0x0D { end -= 1 }
+        var end = Int(starts[line + 1])
+        if end > start, file.data[end - 1] == 0x0A {
+            end -= 1
+            if end > start, file.data[end - 1] == 0x0D { end -= 1 }
+        } else if end > start, file.data[end - 1] == 0x0D {
+            end -= 1
+        }
         return start..<end
     }
 
@@ -215,6 +269,35 @@ public struct LineList: Sendable {
     public func text(ofLine line: Int) -> String {
         String(decoding: file.data[byteRange(ofLine: line)], as: UTF8.self)
     }
+
+    /// The file line, from 0, where a row starts.
+    public func fileLine(ofRow row: Int) -> Int {
+        var low = 0, high = spans.count   // spans before `row`
+        while low < high {
+            let mid = (low + high) / 2
+            if spans[mid].row < row { low = mid + 1 } else { high = mid }
+        }
+        return row + spanLines[low]
+    }
+
+    /// The row holding a file line, from 0. Past the last row, the row it would be.
+    public func row(containingFileLine line: Int) -> Int {
+        var low = 0, high = spans.count   // spans that start at or before `line`
+        while low < high {
+            let mid = (low + high) / 2
+            if spans[mid].row + spanLines[mid] <= line { low = mid + 1 } else { high = mid }
+        }
+        guard low > 0 else { return line }
+        let span = spans[low - 1]
+        let first = span.row + spanLines[low - 1]
+        if line <= first + span.extraLines { return span.row }
+        return line - spanLines[low]
+    }
+
+    /// The line breaks inside rows `range`.
+    public func extraLines(inRows range: Range<Int>) -> Int {
+        fileLine(ofRow: range.upperBound) - range.upperBound - (fileLine(ofRow: range.lowerBound) - range.lowerBound)
+    }
 }
 
 extension LineList: Equatable {
@@ -225,7 +308,7 @@ extension LineList: Equatable {
 }
 
 extension LineList {
-    /// The bytes that end a row: `\n`, `\r\n`, or none for a last row without a break.
+    /// The bytes that end a row: `\n`, `\r\n`, in row mode a lone `\r`, or none for a last row without a break.
     public func ending(ofLine line: Int) -> Data {
         let end = line + 1 < starts.count ? Int(starts[line + 1]) : file.data.count
         return file.data[byteRange(ofLine: line).upperBound..<end]
@@ -240,15 +323,18 @@ extension LineList {
     public var endsWithBreak: Bool { starts.count > 1 && Int(starts[starts.count - 1]) == file.data.count }
 }
 
-/// The kinds of line break a file holds: a `\n` alone, and one after a `\r`.
+/// The kinds of line break a file holds: a `\n` alone, one after a `\r`, and in row mode a lone `\r`.
 public struct LineEndings: OptionSet, Sendable, Hashable {
     public let rawValue: UInt8
     public init(rawValue: UInt8) { self.rawValue = rawValue }
     public static let lf = LineEndings(rawValue: 1)
     public static let crlf = LineEndings(rawValue: 2)
+    public static let cr = LineEndings(rawValue: 4)
 
-    /// The kind of an ending written: CRLF for `\r\n`, LF for `\n`.
-    init(of ending: Data) { self = ending.count == 2 ? .crlf : .lf }
+    /// The kind of an ending written: CRLF for `\r\n`, CR for a lone `\r`, LF for `\n` (and for none).
+    init(of ending: Data) {
+        if ending.count == 2 { self = .crlf } else if ending.count == 1, ending.first == 0x0D { self = .cr } else { self = .lf }
+    }
 }
 
 /// Whether the line breaks of mapped files whose list doesn't know them are all alike, by file id, worked out once
@@ -256,21 +342,22 @@ public struct LineEndings: OptionSet, Sendable, Hashable {
 private let oneLineEnding = Mutex<[UUID: Bool]>([:])
 
 extension LineList {
-    /// Whether every line break of the file is the same, all LF or all CRLF, so that new text, which gets the ending of
+    /// Whether every line break of the file is the same, all LF, all CRLF or all lone CR, so that new text, which gets the ending of
     /// the first line (`defaultEnding`), is written as the file's lines are, and the first line of a file saved from it
     /// has that ending too. From the endings noted while scanning or writing; for a list made without them, read once
     /// per file. For a complete list.
     public var hasOneLineEnding: Bool {
         precondition(isComplete, "Read the line endings once the file is scanned.")
-        if let endings { return endings != [.lf, .crlf] }
+        if let endings { return endings.rawValue.nonzeroBitCount <= 1 }
         if let known = oneLineEnding.withLock({ $0[file.id] }) { return known }
         let found = file.data.withUnsafeBytes { raw -> Bool in
-            var kind: Bool?   // whether the breaks are CRLF
+            var kind: LineEndings?
             for index in 1..<starts.count {
                 let newline = Int(starts[index]) - 1
-                let isCRLF = newline > 0 && raw[newline - 1] == 0x0D
-                if let kind, kind != isCRLF { return false }
-                kind = isCRLF
+                let found: LineEndings = raw[newline] != 0x0A ? .cr   // in row mode, a row may end in a lone CR
+                    : newline > 0 && raw[newline - 1] == 0x0D ? .crlf : .lf
+                if let kind, kind != found { return false }
+                kind = found
             }
             return true
         }
