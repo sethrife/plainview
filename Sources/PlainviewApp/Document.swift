@@ -135,6 +135,10 @@ public final class Document: NSDocument {
     /// hold the save there. Debug builds only, so a release save takes no lock for it.
     func beforeNextLineWriteForTesting(_ hook: @escaping @Sendable () -> Void) { writeHook.withLock { $0 = hook } }
     private nonisolated let writeHook = Mutex<(@Sendable () -> Void)?>(nil)
+
+    /// For each scan of a written file whose rows may read otherwise, whether it ran on the main thread. For tests.
+    var rescanThreadsForTesting: [Bool] { rescanThreads.withLock { $0 } }
+    private nonisolated let rescanThreads = Mutex<[Bool]>([])
     #endif
 
     public override class var autosavesInPlace: Bool { true }
@@ -653,6 +657,29 @@ public final class Document: NSDocument {
         /// What the writer wrote, once written, and the written file's modification date.
         var output: LineFileWriter.Output?
         var writtenDate: Date?
+        /// The rows of the written file as its scanner finds them, when the writer said they may not be those it
+        /// wrote (`LineFileWriter.Output.needsRescan`): scanned while writing, away from the main thread.
+        var rescan: Rescan?
+    }
+    /// A written file's rows as a scan found them (`LineList`'s own values).
+    private struct Rescan: Sendable {
+        let starts: ContiguousArray<UInt32>
+        let endings: LineEndings?
+        let spans: RowSpans
+        let readsPastEnds: Bool
+
+        init(_ lines: LineList) {
+            starts = lines.starts
+            endings = lines.endings
+            spans = lines.spans
+            readsPastEnds = lines.readsPastEnds
+        }
+
+        /// The list of `file`, the file scanned, mapped again.
+        func list(of file: LineFile, scanner: (any RowScanner)?) -> LineList {
+            LineList(file: file, starts: starts, endings: endings, spans: spans, scanner: scanner,
+                     readsPastEnds: readsPastEnds)
+        }
     }
     /// Saves in line mode under way, in the order they started. Usually one, but AppKit can start a save, such as a
     /// Save To, while an autosave is writing: AppKit then writes them one at a time, each in its own call to
@@ -735,10 +762,23 @@ public final class Document: NSDocument {
         #endif
         let output = try LineFileWriter.write(snapshot.lines, edits: snapshot.edits, to: url)
         let date = Self.modificationDate(of: url)
+        // Rows that may read otherwise are found here, on the save's thread, rather than on the main thread once it
+        // ends: a scan of a large file takes seconds. A copy (Save To) isn't read back.
+        var rescan: Rescan?
+        if output.needsRescan, !LineSaveWriting.isCopy,
+           let file = try? LineFile(data: Data(contentsOf: url, options: .alwaysMapped)), file.data.count == output.size {
+            #if DEBUG
+            rescanThreads.withLock { $0.append(Thread.isMainThread) }
+            #endif
+            var scanned = LineList(file: file, scanner: snapshot.lines.scanner)
+            scanned.scanAll()
+            rescan = Rescan(scanned)
+        }
         lineSaves.withLock { saves in
             guard let index = saves.firstIndex(where: { $0.snapshot.id == snapshot.id }) else { return }
             saves[index].output = output
             saves[index].writtenDate = date
+            saves[index].rescan = rescan
         }
     }
 
@@ -749,10 +789,12 @@ public final class Document: NSDocument {
         return try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
     }
 
-    /// After a save in line mode: maps the file written, with the line starts the writer found, and keeps the changes
-    /// made since the snapshot. The file is taken as the one written when its size and modification date are those
-    /// written; the date is read after the copy is made, so a change made before the copy shows as another date.
-    private func linesSaved(_ snapshot: LineSnapshot, output: LineFileWriter.Output, writtenDate: Date?, at url: URL) {
+    /// After a save in line mode: maps the file written, with the line starts the writer found, or in row mode where
+    /// rows may read otherwise, those the save's own scan found (`LineSave.rescan`), and keeps the changes made since
+    /// the snapshot. The file is taken as the one written when its size and modification date are those written; the
+    /// date is read after the copy is made, so a change made before the copy shows as another date.
+    private func linesSaved(_ snapshot: LineSnapshot, output: LineFileWriter.Output, rescan: Rescan?, writtenDate: Date?,
+                            at url: URL) {
         guard let file = try? LineFile(cloneOf: url) else {
             // The old file stays mapped, with every change relative to it: save them all again. The disk now
             // holds what was written, not the mapped file, so nothing may mark the document clean until then.
@@ -764,23 +806,51 @@ public final class Document: NSDocument {
         var saved: LineList
         // The rows are found as the list written found them.
         let scanner = snapshot.lines.scanner
-        if file.data.count == output.size, Int(output.starts[0]) == file.bodyStart,
-           writtenDate == nil || date == nil || writtenDate == date, !output.needsRescan {
+        let isAsWritten = file.data.count == output.size && Int(output.starts[0]) == file.bodyStart
+            && (writtenDate == nil || date == nil || writtenDate == date)
+        // The file as the writer listed it, when its rows may read otherwise.
+        var written: LineList?
+        if isAsWritten, !output.needsRescan {
             saved = LineList(file: file, starts: output.starts, endings: output.endings, spans: output.spans ?? [],
                              scanner: scanner)
+        } else if isAsWritten, let rescan {
+            saved = rescan.list(of: file, scanner: scanner)
+            written = LineList(file: file, starts: output.starts, endings: output.endings, spans: output.spans ?? [],
+                               scanner: scanner)
         } else {
-            // Changed again since it was written, or in row mode written where rows may read otherwise: scan it.
+            // Changed again since it was written, or in row mode written where rows may read otherwise without a scan
+            // of its own (it couldn't map what it wrote): scan it.
             saved = LineList(file: file, scanner: scanner)
             saved.scanAll()
+            if isAsWritten {
+                written = LineList(file: file, starts: output.starts, endings: output.endings, spans: output.spans ?? [],
+                                   scanner: scanner)
+            }
         }
         let left: LineEdits
         let recordLines: [Int]
-        // Lines not changed since the snapshot are as the save wrote them, expanded records' lines included; a line
-        // changed back to the old file's text during the save becomes a change again. The file written has every line
-        // of the document; lines past the end are dropped only when another program changed it since the write. Only
-        // while every line is where the save wrote it: nil otherwise.
-        if lineMoves == snapshot.lineMoves,
-           let aligned = lineEdits.left(afterWriting: snapshot.lineEdits, over: snapshot.lines, to: saved) {
+        var moved: LineMove?
+        let rowsAlign = lineMoves == snapshot.lineMoves && lineEdits.hasSameRows(as: snapshot.lineEdits, over: snapshot.lines)
+        if rowsAlign, let written, let regroup = RowRegroup(written: written, found: saved) {
+            // Rows the save wrote read into other rows, such as two joined by a quote one of them now closes: every row
+            // is matched by the byte it starts at. Changes made during the save stay on their rows, or keep their
+            // group of rows as the user has it now, as one row of new text, which the next save writes.
+            let expanded = expandedLinesSource?() ?? [:]
+            let lineEdits = lineEdits
+            let result = regroup.changesLeft(
+                now: lineEdits, written: snapshot.lineEdits, over: snapshot.lines, writtenList: written, found: saved,
+                writtenText: { snapshot.edits.text(ofLine: $0, in: snapshot.lines) },
+                current: { expanded[$0] ?? lineEdits.text(ofLine: $0, in: snapshot.lines) })
+            left = result.edits
+            moved = result.move
+            // The window checks every row again.
+            recordLines = []
+            if result.hasChanges { markEdited() }
+        } else if rowsAlign, let aligned = lineEdits.left(afterWriting: snapshot.lineEdits, over: snapshot.lines, to: saved) {
+            // Lines not changed since the snapshot are as the save wrote them, expanded records' lines included; a
+            // line changed back to the old file's text during the save becomes a change again. The file written has
+            // every line of the document; lines past the end are dropped only when another program changed it since
+            // the write. Only while every line is where the save wrote it: nil otherwise.
             left = aligned
             recordLines = snapshot.expanded.keys.filter { $0 < left.count(in: saved) }.sorted()
         } else {
@@ -796,8 +866,15 @@ public final class Document: NSDocument {
         }
         lines = saved
         lineEdits = left
+        rowsMovedBySave = moved
+        defer { rowsMovedBySave = nil }
         onLinesSaved?(recordLines)
     }
+
+    /// While `onLinesSaved` runs, after a save whose file reads into other rows than the document had, where each row
+    /// went (`RowRegroup.changesLeft`): whatever is kept by row moves with it, and undo kept from before can't be
+    /// trusted. Nil otherwise.
+    private(set) var rowsMovedBySave: LineMove?
 
     public override func data(ofType typeName: String) throws -> Data {
         if let lines = completeLines() {
@@ -913,7 +990,8 @@ public final class Document: NSDocument {
                     // records. Leaving needs every change saved, so the text it decoded, now `diskText`, is what was written.
                     if snapshot == nil || self.isLineMode { self.diskText = self.writtenText }
                     if let snapshot, let output = finished?.output, self.isLineMode {
-                        self.linesSaved(snapshot, output: output, writtenDate: finished?.writtenDate, at: url)
+                        self.linesSaved(snapshot, output: output, rescan: finished?.rescan,
+                                        writtenDate: finished?.writtenDate, at: url)
                         // Changes made during the save may have been undone since.
                         self.linesMayMatchDisk()
                     }

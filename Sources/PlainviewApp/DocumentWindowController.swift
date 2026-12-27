@@ -695,8 +695,21 @@ public final class DocumentWindowController: NSWindowController {
     /// fewer, whose problems go; after a save during which lines moved, its lines may go past the new file's end. The
     /// lines the save wrote from expanded records (`written`), such as an invalid one's joined line, are checked again;
     /// the other lines changed were checked when they changed.
+    ///
+    /// After a save whose file reads into other rows than the document had (`Document.rowsMovedBySave`), such as when
+    /// a quote typed in one row closes one left open before it: expanded records move with their rows, those of rows
+    /// joined or split go (what they held was saved, or is in the document's new row), every row is checked again, and
+    /// undo, whose steps name rows by number, is cleared with a notice.
     private func linesSaved(writtenFromRecords written: [Int]) {
         guard !isClosed, let list = surface as? RecordListView, let lines = source.lines else { return }
+        if let move = source.rowsMovedBySave {
+            list.replaceLines(lines, edits: source.lineEdits, moving: move)
+            clearListUndo(notice: "Undo isn't available because saving changed where rows end, as a quote now opens "
+                          + "or closes elsewhere.")
+            checkEveryRow(in: list)
+            if source.isPlainviewDraft { synchronizeWindowTitleWithDocumentName() }
+            return
+        }
         list.replaceLines(lines, edits: source.lineEdits)
         let count = source.lineEdits.count(in: lines)
         let removed = lineProblems.count { $0.line >= count }

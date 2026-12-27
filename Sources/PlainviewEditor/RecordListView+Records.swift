@@ -167,6 +167,38 @@ extension RecordListView {
         if header != headerSource(edits: edits, lines: lines) { onHeaderChanged?() }
     }
 
+    /// New lines replaced the old, read into other rows, as after a save whose file a scan reads otherwise: `move` says
+    /// where each row of the old lines went among the new. The expanded records, the selection, the highlight and the
+    /// matches move with their rows, and records of rows that went are dropped: keep what was typed in them first. The
+    /// problems go, to be found again. Then as `replaceLines(_:edits:)`.
+    public func replaceLines(_ lines: LineList, edits: LineEdits, moving move: LineMove) {
+        guard !isClosed else { return }
+        let selected = Self.lines(selectedLines, movedBy: move)
+        for line in records.keys where move.line(for: line) == nil { dropRecord(ofLine: line, updatesTable: false) }
+        let moved = records.values.map { record in
+            record.move(toLine: move.line(for: record.line)!, fileLine: record.fileLine)
+            return record
+        }
+        records = Dictionary(uniqueKeysWithValues: moved.map { ($0.line, $0) })
+        rows.move(move)
+        withoutUpdates {
+            problems = [:]
+            highlight = highlight.flatMap { match in move.line(for: match.line).map { LineMatch(line: $0, range: match.range) } }
+        }
+        matches = matches.compactMap { match in move.line(for: match.line).map { LineMatch(line: $0, range: match.range) } }
+        let waiting = pendingLineIsFileLine ? pendingLine : pendingLine.flatMap(move.line(for:))
+        let waitingFileLine = waiting != nil && pendingLineIsFileLine
+        replaceLines(lines, edits: edits)
+        clearRowCache()
+        tableView.reloadData()
+        tableView.selectRowIndexes(rowsShowing(selected), byExtendingSelection: false)
+        if pendingLine != nil || waiting != nil {
+            pendingLine = waiting
+            pendingLineIsFileLine = waitingFileLine
+        }
+        layoutRecords()
+    }
+
     /// Where `lines` go in a move, range by range, so a huge selection costs no more than a few.
     static func lines(_ lines: IndexSet, movedBy move: LineMove) -> IndexSet {
         guard !move.removed.isEmpty || !move.inserted.isEmpty else { return lines }

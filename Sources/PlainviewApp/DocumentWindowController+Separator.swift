@@ -147,9 +147,24 @@ extension DocumentWindowController {
         showDocumentLines(in: list)
     }
 
+    /// Clears the list's undo, whose steps name rows that are now other rows, with a notice, unless there was none.
+    func clearListUndo(notice: String) {
+        guard let undo = source.undoManager, undo.canUndo || undo.canRedo else { return }
+        undo.removeAllActions()
+        show(notice: notice)
+    }
+
     /// Shows the document's lines in place of the list's, read another way, such as rows found with another separator:
     /// the problems go, and every row is checked again once the list has them all.
     func showDocumentLines(in list: RecordListView) {
+        guard let lines = source.lines else { return }
+        for line in list.expandedLines { list.removeRecord(ofLine: line) }
+        list.replaceLines(lines, edits: source.lineEdits)
+        checkEveryRow(in: list)
+    }
+
+    /// Drops every problem and checks every row again, once the list has them all, as after its rows were found again.
+    func checkEveryRow(in list: RecordListView) {
         guard let lines = source.lines else { return }
         validation?.cancel()
         validation = nil
@@ -158,9 +173,7 @@ extension DocumentWindowController {
         status.diagnostics = nil
         status.totalProblems = nil
         status.isChecking = true
-        for line in list.expandedLines { list.removeRecord(ofLine: line) }
         list.problems = [:]
-        list.replaceLines(lines, edits: source.lineEdits)
         listHeader = header(of: list)
         // A list still to scan is checked once scanned (`onScanned`).
         if lines.isComplete { checkLines(lines) }

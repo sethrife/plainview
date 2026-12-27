@@ -526,10 +526,13 @@ extension AppTests {
         // MARK: Saving
 
         @Test func aSaveThatClosesAnUnclosedQuoteScansTheFileAgain() async throws {
-            let (document, window) = try open(Self.contents([5: "5,\"abc", 6: "6,def"]), name: "rescan.csv")
+            let (document, window) = try open(Self.contents([5: "5,\"abc", 6: "6,def", 10: "short"]), name: "rescan.csv")
             let list = try await checked(window)
             #expect(list.lineCount == Self.rowCount)
             #expect(list.problems[5]?.severity == .error)
+            window.expandRecord(line: 20)
+            endEvent()
+            #expect(document.undoManager?.canUndo == true)
             document.replaceLine(6, with: "6,de\"f")
             list.edits = document.lineEdits
             await saved(document)
@@ -540,6 +543,18 @@ extension AppTests {
             #expect(text(list, 5) == "5,\"abc\n6,de\"f")
             #expect(text(list, 6) == Self.row(7))
             #expect(list.fileLine(ofLine: 6) == 7)
+            // The expanded record moved with its row; undo, whose steps name rows by number, is cleared.
+            #expect(list.expandedLines == [19])
+            #expect(list.expandedRecord(ofLine: 19)?.original == Self.row(20))
+            #expect(document.undoManager?.canUndo == false)
+            #expect(document.problem == .notice("Undo isn't available because saving changed where rows end, as a quote "
+                                                + "now opens or closes elsewhere."))
+            // Every row checked again: the quote now closes, and row 10 is row 9.
+            #expect(await waitUntil { !window.status.isChecking })
+            #expect(window.lineProblems.map { "\($0.line) \($0.diagnostic.message)" }
+                    == ["5 Line 7: Text after a closing quote is kept as part of the value.",
+                        "9 Line 11: Row has 1 field; the header has 2."])
+            #expect(!document.hasUnautosavedChanges)
         }
 
         // MARK: JSONL
