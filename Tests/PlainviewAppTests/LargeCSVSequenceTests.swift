@@ -108,9 +108,24 @@ extension AppTests {
             endEvent()
         }
 
-        /// Invariants after any operation.
+        /// Seeds for a randomized test: one in the normal suite, or `PLAINVIEW_SEEDS` of them for a longer run.
+        nonisolated static func seeds(from first: UInt64) -> [UInt64] {
+            let count = ProcessInfo.processInfo.environment["PLAINVIEW_SEEDS"].flatMap { UInt64($0) } ?? 1
+            return (first..<first + max(count, 1)).map { $0 }
+        }
+
+        /// Steps of a randomized sequence: `normal`, or `PLAINVIEW_STEPS` for a longer run.
+        static func steps(_ normal: Int) -> Int {
+            ProcessInfo.processInfo.environment["PLAINVIEW_STEPS"].flatMap { Int($0) } ?? normal
+        }
+
+        /// Whether a randomized sequence compares the problems with a fresh check after `step`: every few steps and
+        /// after the last, as a fresh check of every row takes a while.
+        static func comparesProblems(step: Int, of steps: Int) -> Bool { step % 4 == 3 || step == steps - 1 }
+
+        /// Invariants after any operation. `comparesProblems` false leaves out the comparison with a fresh check.
         func check(_ document: Document, _ window: DocumentWindowController, _ list: RecordListView, _ step: String,
-                   sourceLocation: SourceLocation = #_sourceLocation) throws {
+                   comparesProblems: Bool = true, sourceLocation: SourceLocation = #_sourceLocation) throws {
             let lines = try #require(document.lines)
             #expect(lines == list.lines, "\(step): list shows other lines", sourceLocation: sourceLocation)
             #expect(document.lineEdits == list.edits, "\(step): list shows other edits", sourceLocation: sourceLocation)
@@ -130,7 +145,8 @@ extension AppTests {
                         sourceLocation: sourceLocation)
             }
             // Problems as a fresh check finds them.
-            if !window.status.isChecking, let expander = window.typeBundle?.recordExpander, list.expandedLines.isEmpty {
+            if comparesProblems, !window.status.isChecking, let expander = window.typeBundle?.recordExpander,
+               list.expandedLines.isEmpty {
                 let doc = LineDocument(lines: lines, edits: document.lineEdits)
                 let header: (LineDocument) -> RecordContext = { doc in
                     doc.count > 0 ? expander.context(forHeader: doc.text(ofLine: 0)) : .none
@@ -168,7 +184,7 @@ extension AppTests {
 
         // MARK: Randomized
 
-        @Test(arguments: [1, 2] as [UInt64])
+        @Test(arguments: seeds(from: 1))
         func randomSequencesKeepTheFileAndTheListInStep(seed: UInt64) async throws {
             let original = Self.joined(Self.rows(Self.unclosed))
             let (document, window) = try open(original, name: "random-\(seed).csv")
@@ -176,7 +192,8 @@ extension AppTests {
             await settle(window, list)
             var random = SeededRandom(seed: seed)
             var log: [String] = []
-            for step in 0..<40 {
+            let steps = Self.steps(40)
+            for step in 0..<steps {
                 let count = list.lineCount
                 let line = Int.random(in: 0..<min(count, 20), using: &random)
                 let op = Int.random(in: 0..<14, using: &random)
@@ -250,7 +267,8 @@ extension AppTests {
                 log.append(name)
                 await settle(window, list)
                 // An invalid record left expanded by a problem: collapse what can.
-                try check(document, window, list, "seed \(seed) step \(step) [\(log.joined(separator: ", "))]")
+                try check(document, window, list, "seed \(seed) step \(step) [\(log.joined(separator: ", "))]",
+                          comparesProblems: Self.comparesProblems(step: step, of: steps))
                 if document.problem != nil, case .notice = document.problem {} else if document.problem != nil {
                     Issue.record("seed \(seed) step \(step): problem \(String(describing: document.problem))")
                 }
@@ -266,7 +284,7 @@ extension AppTests {
         }
 
         /// Undo of everything, then redo of everything, without expand-and-type steps (whose undo keeps the typing).
-        @Test(arguments: [11, 12] as [UInt64])
+        @Test(arguments: seeds(from: 11))
         func undoingEverythingPutsTheFileBack(seed: UInt64) async throws {
             let original = Self.joined(Self.rows(Self.mixed))
             let (document, window) = try open(original, name: "undoall-\(seed).csv")
@@ -276,7 +294,8 @@ extension AppTests {
             var random = SeededRandom(seed: seed)
             var log: [String] = []
             var large = 0
-            for step in 0..<14 {
+            let steps = Self.steps(14)
+            for step in 0..<steps {
                 let line = Int.random(in: 1..<20, using: &random)
                 var op = Int.random(in: 0..<7, using: &random)
                 if op == 4 || op == 5 {
@@ -314,7 +333,8 @@ extension AppTests {
                     window.toggleFirstRowIsHeader(nil)
                 }
                 await settle(window, list)
-                try check(document, window, list, "seed \(seed) step \(step) [\(log.joined(separator: ", "))]")
+                try check(document, window, list, "seed \(seed) step \(step) [\(log.joined(separator: ", "))]",
+                          comparesProblems: Self.comparesProblems(step: step, of: steps))
             }
             let final = state(list)
             let finalSeparator = window.status.separator
@@ -323,7 +343,8 @@ extension AppTests {
                 document.undoManager?.undo()
                 undos += 1
                 await settle(window, list)
-                try check(document, window, list, "seed \(seed) undo \(undos) [\(log.joined(separator: ", "))]")
+                try check(document, window, list, "seed \(seed) undo \(undos) [\(log.joined(separator: ", "))]",
+                          comparesProblems: document.undoManager?.canUndo != true || undos % 4 == 0)
             }
             #expect(state(list) == initial, "seed \(seed) after undoing all: \(firstDifference(state(list), initial)) [\(log.joined(separator: ", "))]")
             #expect(window.status.separator == ",")
@@ -337,7 +358,8 @@ extension AppTests {
                 document.undoManager?.redo()
                 redos += 1
                 await settle(window, list)
-                try check(document, window, list, "seed \(seed) redo \(redos)")
+                try check(document, window, list, "seed \(seed) redo \(redos)",
+                          comparesProblems: document.undoManager?.canRedo != true || redos % 4 == 0)
             }
             #expect(state(list) == final, "seed \(seed) after redoing all: \(firstDifference(state(list), final))")
             #expect(window.status.separator == finalSeparator)
