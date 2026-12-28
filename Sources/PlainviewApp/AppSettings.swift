@@ -1,5 +1,6 @@
 import AppKit
 import Observation
+import PlainviewEditor
 
 /// Preferences, stored in user defaults.
 @MainActor @Observable
@@ -70,12 +71,6 @@ public final class AppSettings {
             storage.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: storage.length))
         }
 
-        scrollView.hasHorizontalScroller = !wrapsLines
-        textView.isHorizontallyResizable = !wrapsLines
-        textView.textContainer?.widthTracksTextView = wrapsLines
-        textView.textContainer?.size = NSSize(
-            width: wrapsLines ? scrollView.contentSize.width : CGFloat.greatestFiniteMagnitude,
-            height: CGFloat.greatestFiniteMagnitude)
-        if wrapsLines { textView.setFrameSize(NSSize(width: scrollView.contentSize.width, height: textView.frame.height)) }
+        setWrapping(wrapsLines, of: textView, in: scrollView)
     }
 }

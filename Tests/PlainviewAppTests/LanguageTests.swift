@@ -187,12 +187,12 @@ extension AppTests {
             let menu = MainMenu(controller: testController).menu
             let view = try #require(menu.items.first { $0.title == "View" }?.submenu)
             #expect(view.items.map(\.title)
-                == ["Command Palette…", "", "Collapse All", "Expand All", "", "Expand Record", "Collapse Record", "Add Record Below",
+                == ["Command Palette…", "", "Wrap Lines", "", "Collapse All", "Expand All", "", "Expand Record", "Collapse Record", "Add Record Below",
                     "", "Separator", "First Row Is Header", "Convert Separator To…", "", "Stop"])
             let separators = try #require(view.items.first { $0.title == "Separator" }?.submenu)
             #expect(separators.items.map(\.title) == ["Comma", "Semicolon", "Tab", "Pipe", "", "Other…"])
-            #expect(PaletteEntry.shortcut(of: view.items[2]) == "⌥⇧⌘←")
-            #expect(PaletteEntry.shortcut(of: view.items[3]) == "⌥⇧⌘→")
+            #expect(PaletteEntry.shortcut(of: view.items[4]) == "⌥⇧⌘←")
+            #expect(PaletteEntry.shortcut(of: view.items[5]) == "⌥⇧⌘→")
         }
 
         @Test func noticesStayUntilDismissed() async throws {

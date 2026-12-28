@@ -58,7 +58,8 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
         self.original = original
         self.isChanged = isChanged
         opened = isChanged ? nil : (text, original)
-        editor = EditorView(text: text, grammar: grammar, textView: RecordTextView(usingTextLayoutManager: true))
+        editor = EditorView(text: text, grammar: grammar, textView: RecordTextView(usingTextLayoutManager: true),
+                            scrollView: RecordScrollView())
         super.init(frame: NSRect(x: 0, y: 0, width: 400, height: 100))
         let textView = editor.textView
         textView.font = font
@@ -83,6 +84,8 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
         }
         editor.gutter.ruleThickness = 28
         editor.scrollView.borderType = .noBorder
+        editor.scrollView.autohidesScrollers = true
+        editor.scrollView.horizontalScrollElasticity = .none
         editor.scrollView.frame = bounds.insetBy(dx: Self.inset, dy: Self.inset)
         editor.scrollView.autoresizingMask = [.width, .height]
         addSubview(editor.scrollView)
@@ -143,7 +146,10 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
     /// laid out, so a long record costs no more than what fits: past it, the height is somewhere over `limit`.
     func contentHeight(upTo limit: CGFloat = .greatestFiniteMagnitude) -> CGFloat {
         let textView = editor.textView
-        let extra = textView.textContainerInset.height * 2 + Self.inset * 2
+        // A scroller that is always there takes its own space, under the text.
+        let scroller = !wrapsLines && editor.scrollView.scrollerStyle == .legacy
+            ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy) : 0
+        let extra = textView.textContainerInset.height * 2 + Self.inset * 2 + scroller
         guard let layoutManager = textView.textLayoutManager else { return ceil(textView.intrinsicContentSize.height + extra) }
         var bottom: CGFloat = 0
         layoutManager.enumerateTextLayoutFragments(from: layoutManager.documentRange.location,
@@ -168,6 +174,15 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
             guard scrolls != oldValue else { return }
             editor.scrollView.hasVerticalScroller = scrolls
             editor.scrollView.verticalScrollElasticity = scrolls ? .automatic : .none
+        }
+    }
+
+    /// Whether long lines wrap to the record's width, or stay whole and scroll sideways.
+    var wrapsLines = true {
+        didSet {
+            guard wrapsLines != oldValue else { return }
+            setWrapping(wrapsLines, of: editor.textView, in: editor.scrollView)
+            editor.scrollView.horizontalScrollElasticity = wrapsLines ? .none : .automatic
         }
     }
 
@@ -223,6 +238,30 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
         }
         onEscape?()
         return true
+    }
+}
+
+/// An expanded record's scroll view. A gesture the record can't scroll by, such as up and down over a record that fits
+/// its rows, scrolls the list instead, which a scroll view that scrolls the other way would keep to itself.
+final class RecordScrollView: NSScrollView {
+    /// Whether the gesture under way, and its momentum, goes to the list. Nil until it moves.
+    private var passesOn: Bool?
+
+    override func scrollWheel(with event: NSEvent) {
+        if event.phase.contains(.began) || event.phase.contains(.mayBegin) || (event.phase.isEmpty && event.momentumPhase.isEmpty) {
+            passesOn = nil
+        }
+        if passesOn == nil { passesOn = passesOn(dx: event.scrollingDeltaX, dy: event.scrollingDeltaY) }
+        if passesOn == true { nextResponder?.scrollWheel(with: event) } else { super.scrollWheel(with: event) }
+    }
+
+    /// Whether the list scrolls by a movement instead of the record, or nil when there is none.
+    func passesOn(dx: CGFloat, dy: CGFloat) -> Bool? {
+        guard dx != 0 || dy != 0 else { return nil }
+        guard abs(dx) > abs(dy) else { return !hasVerticalScroller }
+        // Text that fits leaves sideways scrolling to the list's rows.
+        let insets = contentView.contentInsets
+        return !hasHorizontalScroller || (documentView?.frame.width ?? 0) <= contentSize.width - insets.left - insets.right
     }
 }
 

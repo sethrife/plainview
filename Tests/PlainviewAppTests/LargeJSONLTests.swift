@@ -574,7 +574,7 @@ extension AppTests {
             #expect(checking.isCancelled)
         }
 
-        @Test func settingsGiveTheListOnlyTheFont() async throws {
+        @Test func settingsGiveTheListTheFontAndRecordsWrapping() async throws {
             let name = "plainview-tests-\(UUID().uuidString)"
             let defaults = try #require(UserDefaults(suiteName: name))
             defer { defaults.removePersistentDomain(forName: name) }
@@ -583,11 +583,20 @@ extension AppTests {
             let window = DocumentWindowController(document: document, settings: settings)
             defer { window.close() }
             let list = try #require(window.surface as? RecordListView)
-            settings.wrapsLines = false
+            #expect(list.wrapsLines)
+            let item = NSMenuItem(title: "Wrap Lines", action: #selector(DocumentWindowController.toggleWrapLines(_:)), keyEquivalent: "")
+            #expect(window.validateMenuItem(item))
+            #expect(item.state == .on)
+            window.toggleWrapLines(nil)
+            #expect(!settings.wrapsLines)
+            #expect(window.validateMenuItem(item))
+            #expect(item.state == .off)
             settings.fontSize = 20
             #expect(await waitUntil { list.font.pointSize == 20 })
+            #expect(!list.wrapsLines)
             #expect(window.surface === list)
-            #expect(!list.scrollView.hasHorizontalScroller)
+            // The rows never wrap, whatever the setting, so they always scroll sideways.
+            #expect(list.scrollView.hasHorizontalScroller)
             #expect(list.textView.font?.pointSize != 20)
         }
 
@@ -2815,10 +2824,15 @@ extension AppTests {
             window.window?.contentView?.layoutSubtreeIfNeeded()
             list.select(line: list.lineCount - 1)
             let row = table.selectedRow
-            #expect(table.visibleRect.contains(table.rect(ofRow: row)))
+            /// Up and down: a long row is wider than the window.
+            func isInView(_ row: Int) -> Bool {
+                let (rect, visible) = (table.rect(ofRow: row), table.visibleRect)
+                return rect.minY >= visible.minY && rect.maxY <= visible.maxY
+            }
+            #expect(isInView(row))
             document.show(notice: "Line \(list.lineCount): Expected a key in double quotes.")
             window.window?.contentView?.layoutSubtreeIfNeeded()
-            #expect(table.visibleRect.contains(table.rect(ofRow: row)))
+            #expect(isInView(row))
         }
 
         @Test func formatAndCommandsAreInTheListsMenus() async throws {

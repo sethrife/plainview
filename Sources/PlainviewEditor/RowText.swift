@@ -38,6 +38,24 @@ enum RowText {
         return result
     }
 
+    /// Every place `query` is in `text`, ignoring case, as Find finds it, without overlaps.
+    static func matches(of query: String, in text: String) -> [NSRange] {
+        guard !query.isEmpty else { return [] }
+        var found: [NSRange] = []
+        var start = text.startIndex
+        while start < text.endIndex, let match = text.range(of: query, options: .caseInsensitive, range: start..<text.endIndex),
+              !match.isEmpty {
+            found.append(NSRange(match, in: text))
+            start = match.upperBound
+        }
+        return found
+    }
+
+    /// What marks a match from Find. The find color is yellow in both appearances, so the match is black on it.
+    static var matchAttributes: [NSAttributedString.Key: Any] {
+        [.backgroundColor: NSColor.findHighlightColor, .foregroundColor: NSColor.black, .plainviewFindMatch: true]
+    }
+
     /// The text of a row as VoiceOver reads it: each line break shown (`showLineBreaks`) as a space, `\r\n` as one.
     static func spoken(_ text: NSAttributedString) -> String {
         let string = text.string as NSString

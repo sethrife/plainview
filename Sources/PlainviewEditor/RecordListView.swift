@@ -82,7 +82,14 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         didSet { for record in records.values { record.isReadOnly = isReadOnly } }
     }
     /// The query of the last search, while its matches are shown. Typing in a record finds it again there.
-    var shownQuery: String?
+    /// Every place it is in the rows and the records is highlighted.
+    var shownQuery: String? {
+        didSet {
+            guard shownQuery != oldValue else { return }
+            for record in records.values { record.editor.controller.searchText = shownQuery }
+            updateRows()
+        }
+    }
     /// Whether the last search stopped at its limit, for its count, which records' matches change.
     var shownAtLimit = false
 
@@ -115,12 +122,29 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         didSet {
             guard font != oldValue else { return }
             cache.removeAllObjects()
+            widestText = 0
             tableView.rowHeight = Self.rowHeight(for: font)
             fontChanged()
             tableView.reloadData()
             layoutRecords()
         }
     }
+
+    /// Whether long lines wrap in expanded records. The rows never wrap: they scroll sideways.
+    public var wrapsLines = true {
+        didSet {
+            guard wrapsLines != oldValue else { return }
+            for record in records.values { record.wrapsLines = wrapsLines }
+            fitRecords()
+        }
+    }
+    /// The width of the widest row text shown so far, which the column fits. It grows as rows are shown, as measuring
+    /// every line of a large file would take long.
+    private var widestText: CGFloat = 0
+    /// Whether the column is about to be fitted to `widestText`.
+    private var willFitColumn = false
+    /// The width of the part of the table in sight, when last fitted.
+    private var viewportWidth: CGFloat = 0
 
     /// The problem to show on each line: a dot, and the message for VoiceOver.
     public var problems: [Int: Diagnostic] = [:] { didSet { if !isHoldingUpdates { updateRows() } } }
@@ -189,7 +213,8 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         tableView.gridStyleMask = []
         tableView.backgroundColor = .textBackgroundColor
         tableView.allowsMultipleSelection = true
-        tableView.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+        // `fitColumn()` sizes it, to the window's width or the widest row.
+        tableView.columnAutoresizingStyle = .noColumnAutoresizing
         // Type-select would read rows until one matches, which takes long in a large file.
         tableView.allowsTypeSelect = false
         tableView.rowHeight = Self.rowHeight(for: font)
@@ -208,7 +233,14 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         scrollView.documentView = tableView
         tableView.sizeLastColumnToFit()
         scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = false
+        scrollView.hasHorizontalScroller = true
+        scrollView.autohidesScrollers = true
+        let clip = scrollView.contentView
+        clip.postsFrameChangedNotifications = true
+        clip.postsBoundsChangedNotifications = true
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(viewportResized), name: NSView.frameDidChangeNotification, object: clip)
+        center.addObserver(self, selector: #selector(scrolled), name: NSView.boundsDidChangeNotification, object: clip)
         gutter = RecordRow.gutter(forRowCount: largestLineNumber)
         startScan()
     }
@@ -513,7 +545,71 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     private func reveal(_ match: LineMatch) {
         highlight = match
         select(line: match.line)
-        if let record = records[match.line] { reveal(match.range, in: record) }
+        if let record = records[match.line] { reveal(match.range, in: record) } else { scrollSideways(to: match) }
+    }
+
+    // MARK: Scrolling sideways
+
+    /// How far the rows are scrolled sideways.
+    var scrolledX: CGFloat { max(0, scrollView.contentView.bounds.minX) }
+
+    /// Space after the widest row's text.
+    private static let trailingSpace: CGFloat = 12
+
+    /// Makes the column as wide as the window, or the widest text shown so far when that is wider.
+    func fitColumn() {
+        viewportWidth = scrollView.contentSize.width
+        let width = max(viewportWidth, ceil(RecordRow.textStart(gutter: gutter) + widestText + Self.trailingSpace))
+        guard let column = tableView.tableColumns.first, column.width != width || tableView.frame.width != width else { return }
+        tableView.fittedWidth = width
+        column.width = width
+        tableView.setFrameSize(NSSize(width: width, height: tableView.frame.height))
+    }
+
+    /// Fits the column soon to a row's text when it is the widest so far. Not at once, as the table may be making rows.
+    private func noteWidth(of shown: ShownRow) {
+        guard shown.width > widestText else { return }
+        widestText = shown.width
+        guard !willFitColumn else { return }
+        willFitColumn = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            willFitColumn = false
+            if !isClosed { fitColumn() }
+        }
+    }
+
+    @objc private func viewportResized() {
+        guard !isClosed, scrollView.contentSize.width != viewportWidth else { return }
+        fitColumn()
+        if tableView.isResizingLive { layoutRecords() } else { fitRecords() }
+    }
+
+    /// Keeps the line numbers and the records in place while the text scrolls sideways.
+    @objc private func scrolled() {
+        guard !isClosed else { return }
+        let x = scrolledX
+        tableView.enumerateAvailableRowViews { rowView, _ in
+            (rowView.view(atColumn: 0) as? RecordRow)?.scrolledX = x
+        }
+        layoutRecords()
+    }
+
+    /// Scrolls sideways so a match in a row shows: back to the start when it shows there too. One past the cut can't.
+    private func scrollSideways(to match: LineMatch) {
+        guard match.line < lineCount else { return }
+        let shown = rowText(match.line)
+        guard match.range.location < shown.length else { return }
+        widestText = max(widestText, shown.width)
+        fitColumn()
+        let (start, end) = shown.edges(of: NSIntersectionRange(match.range, NSRange(location: 0, length: shown.length)))
+        let clip = scrollView.contentView
+        let room = clip.bounds.width - RecordRow.textStart(gutter: gutter)
+        let margin = min(40, room / 4)
+        guard start < clip.bounds.minX || end > clip.bounds.minX + room else { return }
+        let x = end + margin <= room ? 0 : start < clip.bounds.minX || end - start > room - margin * 2 ? start - margin : end + margin - room
+        clip.scroll(to: NSPoint(x: max(0, min(x, tableView.frame.width - clip.bounds.width)), y: clip.bounds.minY))
+        scrollView.reflectScrolledClipView(clip)
     }
 
     // MARK: Rows
@@ -525,6 +621,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     public func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let cell = tableView.makeView(withIdentifier: RecordRow.identifier, owner: nil) as? RecordRow ?? RecordRow()
         cell.onToggle = { [weak self] line in self?.toggle(line: line) }
+        cell.scrolledX = scrolledX
         show(row: row, in: cell)
         return cell
     }
@@ -544,14 +641,16 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         let shown = rowText(row)
         var text = shown.text
         let record = records[row]
-        // A match that runs past the cut is marked up to it; never on the "…". An expanded record shows its own.
-        if let highlight, highlight.line == row, record == nil {
-            let range = NSIntersectionRange(highlight.range, NSRange(location: 0, length: shown.length))
-            if range.length > 0 {
+        // Every place the query is, and the match itself, which may run past the cut and is marked up to it; never on
+        // the "…". An expanded record shows its own.
+        if record == nil {
+            noteWidth(of: shown)
+            var found = shownQuery.map { RowText.matches(of: $0, in: text.string) } ?? []
+            if let highlight, highlight.line == row { found.append(highlight.range) }
+            found = found.map { NSIntersectionRange($0, NSRange(location: 0, length: shown.length)) }.filter { $0.length > 0 }
+            if !found.isEmpty {
                 let marked = NSMutableAttributedString(attributedString: text)
-                // The find color is yellow in both appearances, so the match is black on it.
-                marked.addAttributes([.backgroundColor: NSColor.findHighlightColor, .foregroundColor: NSColor.black,
-                                      .plainviewFindMatch: true], range: range)
+                for range in found { marked.addAttributes(RowText.matchAttributes, range: range) }
                 text = marked
             }
         }
@@ -666,6 +765,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         guard wanted != gutter else { return }
         gutter = wanted
         updateRows()
+        fitColumn()
         fitRecords()
     }
 
@@ -895,6 +995,15 @@ private final class ShownRow {
         self.text = text
         self.length = length
     }
+
+    /// How wide the text is drawn. Measured when first asked for.
+    lazy var width: CGFloat = ceil(CTLineGetTypographicBounds(CTLineCreateWithAttributedString(text), nil, nil, nil))
+
+    /// Where a part of the text starts and ends, from the text's start.
+    func edges(of range: NSRange) -> (start: CGFloat, end: CGFloat) {
+        let line = CTLineCreateWithAttributedString(text)
+        return (CTLineGetOffsetForStringIndex(line, range.location, nil), CTLineGetOffsetForStringIndex(line, NSMaxRange(range), nil))
+    }
 }
 
 /// A key the list handles in its table.
@@ -948,7 +1057,11 @@ public final class RecordTable: NSTableView, NSMenuItemValidation {
         super.keyDown(with: event)
     }
 
+    /// The column's width, which the table keeps: AppKit otherwise changes its width along with the window's.
+    var fittedWidth: CGFloat?
+
     public override func setFrameSize(_ newSize: NSSize) {
+        let newSize = NSSize(width: fittedWidth ?? newSize.width, height: newSize.height)
         let widthChanged = newSize.width != frame.width
         super.setFrameSize(newSize)
         onFrameChange?(widthChanged)
@@ -1008,7 +1121,7 @@ public final class RecordTable: NSTableView, NSMenuItemValidation {
 public final class RecordRow: NSTableCellView {
     static let identifier = NSUserInterfaceItemIdentifier("RecordRow")
     let number = NSTextField(labelWithString: "")
-    let content = NSTextField(labelWithString: "")
+    let content = RowTextView()
     let dot = ProblemDot()
     /// ▸ or ▾, as in the editor's gutter.
     let toggle = NSButton()
@@ -1021,7 +1134,15 @@ public final class RecordRow: NSTableCellView {
     /// The row's text with its token colors, shown unless the row is selected.
     private var coloredText = NSAttributedString()
     private var numberEdge: NSLayoutConstraint!
+    private var numberStart: NSLayoutConstraint!
+    private var dotStart: NSLayoutConstraint!
+    private var textStart: NSLayoutConstraint!
     private var contentStart: NSLayoutConstraint!
+    /// Holds `content`, cut off where the gutter ends, which text scrolled sideways goes under.
+    private let textArea = NSView()
+    private var gutter: CGFloat = 34
+    /// How far the list is scrolled sideways: the gutter's parts move right by it, staying in sight.
+    var scrolledX: CGFloat = 0 { didSet { if scrolledX != oldValue { place() } } }
     static let numberFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
     static let expandedImage = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)
     static let collapsedImage = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)
@@ -1043,14 +1164,14 @@ public final class RecordRow: NSTableCellView {
         number.font = Self.numberFont
         number.textColor = .tertiaryLabelColor
         number.alignment = .right
-        content.lineBreakMode = .byTruncatingTail
-        content.cell?.truncatesLastVisibleLine = true
-        content.maximumNumberOfLines = 1
+        textArea.clipsToBounds = true
+        textArea.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(textArea)
         for view in [number, content, dot] {
             view.translatesAutoresizingMaskIntoConstraints = false
             // VoiceOver reads the row as one, from its label.
             view.setAccessibilityElement(false)
-            addSubview(view)
+            (view === content ? textArea : self).addSubview(view)
         }
         toggle.translatesAutoresizingMaskIntoConstraints = false
         toggle.isBordered = false
@@ -1067,20 +1188,23 @@ public final class RecordRow: NSTableCellView {
         // The same places as in the editor's gutter: dot at 4, numbers ending at 34, text from 56.
         // The numbers end further right when they have more than three digits.
         numberEdge = number.trailingAnchor.constraint(equalTo: leadingAnchor, constant: 34)
-        contentStart = content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 56)
+        numberStart = number.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10)
+        dotStart = dot.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4)
+        textStart = textArea.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 56)
+        contentStart = content.leadingAnchor.constraint(equalTo: textArea.leadingAnchor)
         NSLayoutConstraint.activate([
-            numberEdge, contentStart, toggleStart,
+            numberEdge, numberStart, dotStart, textStart, contentStart, toggleStart,
+            textArea.trailingAnchor.constraint(equalTo: trailingAnchor),
+            textArea.topAnchor.constraint(equalTo: topAnchor),
+            textArea.bottomAnchor.constraint(equalTo: bottomAnchor),
             toggle.widthAnchor.constraint(equalToConstant: 14),
             toggle.heightAnchor.constraint(equalToConstant: 14),
             toggle.centerYAnchor.constraint(equalTo: centerYAnchor),
-            dot.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
             dot.centerYAnchor.constraint(equalTo: centerYAnchor),
             dot.widthAnchor.constraint(equalToConstant: 6),
             dot.heightAnchor.constraint(equalToConstant: 6),
-            number.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
             number.centerYAnchor.constraint(equalTo: centerYAnchor),
-            content.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            content.centerYAnchor.constraint(equalTo: centerYAnchor),
+            content.centerYAnchor.constraint(equalTo: textArea.centerYAnchor),
         ])
         setAccessibilityElement(true)
         setAccessibilityRole(.staticText)
@@ -1094,10 +1218,9 @@ public final class RecordRow: NSTableCellView {
               toggle state: Toggle = .none) {
         self.line = line
         let shown = shown ?? line + 1
-        if numberEdge.constant != gutter {
-            numberEdge.constant = gutter
-            contentStart.constant = Self.textStart(gutter: gutter)
-            toggleStart.constant = gutter + 4
+        if self.gutter != gutter {
+            self.gutter = gutter
+            place()
         }
         number.stringValue = "\(shown)"
         coloredText = text
@@ -1114,6 +1237,16 @@ public final class RecordRow: NSTableCellView {
         }
         setAccessibilityElement(true)
         setAccessibilityLabel("Line \(shown): \(RowText.spoken(text))" + (problem.map { ". \($0.message)" } ?? ""))
+    }
+
+    /// Places the gutter's parts and the text for the gutter's width and how far the list is scrolled sideways.
+    private func place() {
+        numberEdge.constant = scrolledX + gutter
+        numberStart.constant = scrolledX + 10
+        dotStart.constant = scrolledX + 4
+        toggleStart.constant = scrolledX + gutter + 4
+        textStart.constant = scrolledX + Self.textStart(gutter: gutter)
+        contentStart.constant = -scrolledX
     }
 
     /// Nothing, under an expanded record, and nothing for VoiceOver.

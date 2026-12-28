@@ -246,6 +246,8 @@ extension RecordListView {
                                         isChanged: isChanged, context: context, grammar: grammar, tokenizer: tokenizer,
                                         font: font, indentWidth: options().tabWidth)
         record.isReadOnly = isReadOnly
+        record.wrapsLines = wrapsLines
+        record.editor.controller.searchText = shownQuery
         record.onTextChange = { [weak self, weak record] in
             guard let self, let record else { return }
             textChanged(in: record)
@@ -536,7 +538,8 @@ extension RecordListView {
         layoutRecords()
     }
 
-    /// Puts each record over its rows: from where the rows' text starts to the table's edge.
+    /// Puts each record over its rows: from where the rows' text starts to the window's edge, however far the rows are
+    /// scrolled sideways, as a record scrolls its own text.
     func layoutRecords() {
         guard !records.isEmpty else { return }
         let clip = scrollView.contentView
@@ -548,7 +551,7 @@ extension RecordListView {
             guard row < count else { continue }
             let last = min(row + expansion.rows, count) - 1
             let top = tableView.rect(ofRow: row).minY
-            let frame = NSRect(x: start, y: top, width: max(0, tableView.bounds.width - start),
+            let frame = NSRect(x: scrolledX + start, y: top, width: max(0, clip.bounds.width - start),
                                height: tableView.rect(ofRow: last).maxY - top)
             let placed = clip.convert(frame, from: tableView)
             if record.frame != placed { record.frame = placed }
@@ -566,7 +569,11 @@ extension RecordListView {
     private func scrollRecordToVisible(_ record: ExpandedRecordView) {
         guard let expansion = rows.expansion(ofLine: record.line) else { return }
         let row = rows.row(ofLine: record.line)
-        tableView.scrollToVisible(tableView.rect(ofRow: row).union(tableView.rect(ofRow: row + expansion.rows - 1)))
+        var rect = tableView.rect(ofRow: row).union(tableView.rect(ofRow: row + expansion.rows - 1))
+        // Up and down only: the record is always in sight sideways.
+        rect.origin.x = tableView.visibleRect.minX
+        rect.size.width = tableView.visibleRect.width
+        tableView.scrollToVisible(rect)
     }
 
     // MARK: Find
@@ -607,12 +614,15 @@ extension RecordListView {
         }
     }
 
-    /// Selects a match in a record's text, with the record in sight.
+    /// Shows a match in a record's text, with the caret before it and the record in sight.
     func reveal(_ range: NSRange, in record: ExpandedRecordView) {
         let textView = record.editor.textView
         guard NSMaxRange(range) <= (textView.string as NSString).length else { return }
         scrollRecordToVisible(record)
+        // Selecting it opens a collapsed part it is in. Then only the caret stays, as a selection without the focus, which
+        // the find bar has, is gray, and would hide the match's highlight.
         textView.setSelectedRange(range)
+        textView.setSelectedRange(NSRange(location: range.location, length: 0))
         textView.scrollRangeToVisible(range)
         if textView.window?.isVisible == true { textView.showFindIndicator(for: range) }
     }

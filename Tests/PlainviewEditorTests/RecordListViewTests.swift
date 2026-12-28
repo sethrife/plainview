@@ -375,7 +375,7 @@ import Synchronization
         layOut(window, list)
         cell.layoutSubtreeIfNeeded()
         #expect(cell.number.frame.width >= cell.number.fittingSize.width)
-        #expect(cell.content.frame.minX > cell.number.frame.maxX)
+        #expect(cell.content.convert(cell.content.bounds, to: cell).minX > cell.number.frame.maxX)
         #expect(abs(cell.number.alignmentRect(forFrame: cell.number.frame).maxX - list.gutter) < 1)
     }
 
@@ -1015,7 +1015,8 @@ import Synchronization
         let digits = (cell.number.stringValue as NSString).size(withAttributes: [.font: RecordRow.numberFont]).width
         #expect(abs(cell.number.alignmentRect(forFrame: cell.number.frame).maxX - 34) < 0.5)
         #expect(cell.number.alignmentRect(forFrame: cell.number.frame).width >= digits)
-        #expect(abs(cell.content.alignmentRect(forFrame: cell.content.frame).minX - 56) < 0.5)
+        let text = cell.convert(cell.content.alignmentRect(forFrame: cell.content.frame), from: cell.content.superview)
+        #expect(abs(text.minX - 56) < 0.5)
     }
 
     @Test func theSameFontDoesNotReload() async throws {
