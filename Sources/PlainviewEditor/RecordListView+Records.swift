@@ -9,16 +9,18 @@ extension RecordListView {
 
     // MARK: Expanding and collapsing
 
-    /// Expands a line into an editor for its indented record, over filler rows, and selects the line. A blank line
-    /// expands as an empty record. False, with nothing changed, for a line already expanded, when ten are (with
-    /// `onNotice`), or when the line isn't valid (with `onProblem`, named "Line N: …", its range in the line).
+    /// Expands a line into an editor for its indented record, over filler rows, and selects the line, with the
+    /// line's context (`recordContext`). A blank line (`RecordExpander.isBlankRow(_:)`) expands as an empty record.
+    /// False, with nothing changed, for a line already expanded, when ten are (with `onNotice`), or when the line isn't
+    /// valid (with `onProblem`, named "Line N: …" with the file line the problem is on, its range in the line).
     @discardableResult
     public func expand(line: Int) -> Bool {
         guard !isClosed, let expander, line >= 0, line < lineCount, records[line] == nil else { return false }
         let original = edits.text(ofLine: line, in: lines)
-        if LineChecker.isBlank(original) {
+        let context = context(ofLine: line, original: original)
+        if expander.isBlankRow(original) {
             guard !rows.isFull else { onNotice?(Self.limitNotice); return false }
-            add(line: line, original: original, text: "", isChanged: false)
+            add(line: line, original: original, text: "", isChanged: false, context: context)
             return true
         }
         guard !rows.isFull else {
@@ -27,13 +29,21 @@ extension RecordListView {
         }
         let text: String
         do {
-            text = try expander.expand(original, options: options())
+            text = try expander.expand(original, context: context, options: options())
         } catch {
-            onProblem?(named(error, line: line, in: original))
+            onProblem?(named(error, line: line, in: original, isRow: true))
             return false
         }
-        add(line: line, original: original, text: text, isChanged: false)
+        add(line: line, original: original, text: text, isChanged: false, context: context)
         return true
+    }
+
+    /// The context a line's record expands with: `recordContext`'s, with the line's text and the file's line break.
+    func context(ofLine line: Int, original: String) -> RecordContext {
+        var context = recordContext?(line) ?? .none
+        context.original = original
+        context.lineBreak = String(decoding: lines.defaultEnding, as: UTF8.self)
+        return context
     }
 
     /// Collapses a record. An unchanged one gives back its original line; a changed one, the expander's collapsed
@@ -52,9 +62,9 @@ extension RecordListView {
             text = ""
         } else if let expander {
             do {
-                text = try expander.collapse(record.text)
+                text = try expander.collapse(record.text, context: record.context)
             } catch {
-                onProblem?(named(error, line: line, in: record.text))
+                onProblem?(named(error, line: line, in: record.text, isRow: false))
                 return false
             }
         } else {
@@ -68,12 +78,13 @@ extension RecordListView {
         return true
     }
 
-    /// Expands a line with exactly this text and state, without the expander, as undoing a collapse does.
-    /// False when it can't (`canRestore(line:)`).
+    /// Expands a line with exactly this text and state, without the expander, as undoing a collapse does, with the
+    /// line's context now (`recordContext`) and `original`. False when it can't (`canRestore(line:)`).
     @discardableResult
     public func restore(line: Int, original: String, text: String, isChanged: Bool) -> Bool {
         guard canRestore(line: line) else { return false }
-        add(line: line, original: original, text: text, isChanged: isChanged)
+        add(line: line, original: original, text: text, isChanged: isChanged,
+            context: context(ofLine: line, original: original))
         return true
     }
 
@@ -116,15 +127,21 @@ extension RecordListView {
         guard !isClosed else { return }
         // Read while the table's rows are those of `rows`.
         let selected = Self.lines(selectedLines, movedBy: move)
-        // Choosing rows drops a line waiting for the scan: it is put back, moved, after the selection below.
-        let waiting = pendingLine.flatMap(move.line(for:))
+        // Choosing rows drops a line waiting for the scan: it is put back, moved, after the selection below. A file
+        // line waiting stays as it is: it is found in the document as it is when scanning reaches it.
+        let waitingFileLine = pendingLineIsFileLine
+        let waiting = waitingFileLine ? pendingLine : pendingLine.flatMap(move.line(for:))
+        let header = headerSource(edits: self.edits, lines: lines)
+        let before = fileLines
+        let after = FileLineIndex(LineDocument(lines: lines, edits: edits))
         for line in records.keys where move.line(for: line) == nil {
             assert(records[line].map { !$0.isChanged || savedLine(of: $0) == $0.original } ?? true,
                    "Keep a changed record's text and remove it (removeRecord(ofLine:)) before its line goes.")
             dropRecord(ofLine: line, updatesTable: false)
         }
         let moved = records.values.map { record in
-            record.line = move.line(for: record.line)!
+            let line = move.line(for: record.line)!
+            record.move(toLine: line, fileLine: after.fileLine(ofLine: line))
             return record
         }
         records = Dictionary(uniqueKeysWithValues: moved.map { ($0.line, $0) })
@@ -132,19 +149,54 @@ extension RecordListView {
         withoutUpdates {
             problems = Dictionary(problems.compactMap { line, problem -> (Int, Diagnostic)? in
                 guard let new = move.line(for: line) else { return nil }
-                return (new, new == line ? problem : LineProblem(line: line, diagnostic: problem).moved(to: new).diagnostic)
+                return (new, LineProblem(line: line, diagnostic: problem).moved(to: new, from: before, to: after).diagnostic)
             }, uniquingKeysWith: { first, _ in first })
             highlight = highlight.flatMap { match in move.line(for: match.line).map { LineMatch(line: $0, range: match.range) } }
             self.edits = edits
         }
+        fileLineCache = after
         matches = matches.compactMap { match in move.line(for: match.line).map { LineMatch(line: $0, range: match.range) } }
         clearRowCache()
         tableView.reloadData()
-        updateGutter(rowCount: lineCount)
+        updateGutter()
         tableView.selectRowIndexes(rowsShowing(selected), byExtendingSelection: false)
         pendingLine = waiting
+        pendingLineIsFileLine = waiting != nil && waitingFileLine
         layoutRecords()
         searchAgain()
+        if header != headerSource(edits: edits, lines: lines) { onHeaderChanged?() }
+    }
+
+    /// New lines replaced the old, read into other rows, as after a save whose file a scan reads otherwise: `move` says
+    /// where each row of the old lines went among the new. The expanded records, the selection, the highlight and the
+    /// matches move with their rows, and records of rows that went are dropped: keep what was typed in them first. The
+    /// problems go, to be found again. Then as `replaceLines(_:edits:)`.
+    public func replaceLines(_ lines: LineList, edits: LineEdits, moving move: LineMove) {
+        guard !isClosed else { return }
+        let selected = Self.lines(selectedLines, movedBy: move)
+        for line in records.keys where move.line(for: line) == nil { dropRecord(ofLine: line, updatesTable: false) }
+        let moved = records.values.map { record in
+            record.move(toLine: move.line(for: record.line)!, fileLine: record.fileLine)
+            return record
+        }
+        records = Dictionary(uniqueKeysWithValues: moved.map { ($0.line, $0) })
+        rows.move(move)
+        withoutUpdates {
+            problems = [:]
+            highlight = highlight.flatMap { match in move.line(for: match.line).map { LineMatch(line: $0, range: match.range) } }
+        }
+        matches = matches.compactMap { match in move.line(for: match.line).map { LineMatch(line: $0, range: match.range) } }
+        let waiting = pendingLineIsFileLine ? pendingLine : pendingLine.flatMap(move.line(for:))
+        let waitingFileLine = waiting != nil && pendingLineIsFileLine
+        replaceLines(lines, edits: edits)
+        clearRowCache()
+        tableView.reloadData()
+        tableView.selectRowIndexes(rowsShowing(selected), byExtendingSelection: false)
+        if pendingLine != nil || waiting != nil {
+            pendingLine = waiting
+            pendingLineIsFileLine = waitingFileLine
+        }
+        layoutRecords()
     }
 
     /// Where `lines` go in a move, range by range, so a huge selection costs no more than a few.
@@ -189,9 +241,10 @@ extension RecordListView {
 
     // MARK: Helpers for expanding
 
-    private func add(line: Int, original: String, text: String, isChanged: Bool) {
-        let record = ExpandedRecordView(line: line, original: original, text: text, isChanged: isChanged,
-                                        grammar: grammar, font: font, indentWidth: options().tabWidth)
+    private func add(line: Int, original: String, text: String, isChanged: Bool, context: RecordContext) {
+        let record = ExpandedRecordView(line: line, fileLine: fileLine(ofLine: line), original: original, text: text,
+                                        isChanged: isChanged, context: context, grammar: grammar, tokenizer: tokenizer,
+                                        font: font, indentWidth: options().tabWidth)
         record.isReadOnly = isReadOnly
         record.onTextChange = { [weak self, weak record] in
             guard let self, let record else { return }
@@ -286,32 +339,38 @@ extension RecordListView {
             let saved = savedLine(of: record)
             let now = edits.text(ofLine: record.line, in: lines)
             record.original = now
+            record.context.original = now
             // An unchanged record is valid: it was expanded from its line. Only a changed one is parsed again.
-            record.isChanged = saved != now || (record.isChanged && !collapses(record.text))
+            record.isChanged = saved != now || (record.isChanged && !collapses(record.text, context: record.context))
         }
     }
 
-    private func collapses(_ text: String) -> Bool {
+    private func collapses(_ text: String, context: RecordContext) -> Bool {
         guard let expander, !Self.isEmptyRecord(text) else { return true }
-        return (try? expander.collapse(text)) != nil
+        return (try? expander.collapse(text, context: context)) != nil
     }
 
     private func savedLine(of record: ExpandedRecordView) -> String {
         if record.isChanged, let line = record.openedLineForText { return line }
+        let context = record.context
         return ExpandedRecords.savedLine(text: record.text, original: record.original, isChanged: record.isChanged) { text in
             if Self.isEmptyRecord(text) { return "" }
             guard let expander else { return ExpandedRecords.joined(text) }
-            return try expander.collapse(text)
+            return try expander.collapse(text, context: context)
         }
     }
 
-    /// A problem from the expander, named with its line as the file's problems are ("Line 4: …").
-    private func named(_ error: any Error, line: Int, in text: String) -> Diagnostic {
+    /// A problem from the expander, named with its file line as the file's problems are ("Line 4: …"). In row mode,
+    /// a problem in the line's text itself (`isRow`) names the file line it is on, past any line breaks before it in
+    /// the row; one in a record's text names the line its row starts on.
+    private func named(_ error: any Error, line: Int, in text: String, isRow: Bool) -> Diagnostic {
         guard let problem = error as? Diagnostic else {
             return Diagnostic(range: NSRange(location: 0, length: (text as NSString).length),
-                              message: "Line \(line + 1): \(error.localizedDescription)")
+                              message: "Line \(fileLine(ofLine: line) + 1): \(error.localizedDescription)")
         }
-        return Diagnostic(range: problem.range, severity: problem.severity, message: "Line \(line + 1): \(problem.message)")
+        var number = fileLine(ofLine: line) + 1
+        if isRow, lines.scanner != nil { number += LineBreakCount.before(problem.range.location, in: text) }
+        return Diagnostic(range: problem.range, severity: problem.severity, message: "Line \(number): \(problem.message)")
     }
 
     // MARK: The user's expanding and collapsing
@@ -397,7 +456,7 @@ extension RecordListView {
     private func validate(_ record: ExpandedRecordView) {
         record.validation?.cancel()
         record.validation = nil
-        show(Self.isEmptyRecord(record.text) ? [] : expander?.validate(record.text) ?? [], in: record)
+        show(Self.isEmptyRecord(record.text) ? [] : expander?.validate(record.text, context: record.context) ?? [], in: record)
     }
 
     /// Checks the record off the main thread once typing pauses, as the editor checks its text. Until then the old
@@ -407,9 +466,9 @@ extension RecordListView {
         guard let expander else { return }
         record.validation = Task { [weak self, weak record] in
             try? await Task.sleep(for: Self.validationDelay)
-            guard !Task.isCancelled, let text = record?.text else { return }
+            guard !Task.isCancelled, let text = record?.text, let context = record?.context else { return }
             let found = await Task.detached(priority: .userInitiated) {
-                Self.isEmptyRecord(text) ? [] : expander.validate(text)
+                Self.isEmptyRecord(text) ? [] : expander.validate(text, context: context)
             }.value
             // Typing since cancels this, and a result for other text is never shown.
             guard !Task.isCancelled, let self, let record, !isClosed, records[record.line] === record,
@@ -426,7 +485,9 @@ extension RecordListView {
     private func show(_ found: [Diagnostic], in record: ExpandedRecordView) {
         record.editor.controller.diagnostics = found
         let first = found.first { $0.severity == .error } ?? found.first
-        record.problem = first.map { Diagnostic(range: $0.range, severity: $0.severity, message: "Line \(record.line + 1): \($0.message)") }
+        record.problem = first.map {
+            Diagnostic(range: $0.range, severity: $0.severity, message: "Line \(record.fileLine + 1): \($0.message)")
+        }
     }
 
     // MARK: Rows and layout

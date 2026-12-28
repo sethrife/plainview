@@ -279,3 +279,48 @@ extension LineTransformTests {
         #expect(c != d)
     }
 }
+
+extension LineTransformTests {
+    /// Without a scanner, the output is what it has always been: every line that isn't blank, changed, joined by the
+    /// file's ending, or CRLF after a line ending in a carriage return, the last ending as Save would end it.
+    @Test func linesWithoutAScannerAreWrittenAsAlways() throws {
+        var random = SplitMix(state: 0x7EA5_2026_1227)
+        func pick<T>(_ items: [T]) -> T { items.randomElement(using: &random)! }
+        for round in 0..<1_000 {
+            var bytes = Bool.random(using: &random) && Bool.random(using: &random) ? "\u{FEFF}" : ""
+            let count = Int.random(in: 0..<8, using: &random)
+            for line in 0..<count {
+                bytes += pick(["", " ", "a", "b\r", "\r", "x\ry", "{}", "\r\r", "é"])
+                if line + 1 < count || Bool.random(using: &random) { bytes += pick(["\n", "\r\n"]) }
+            }
+            var edits = LineEdits()
+            var lines = LineList(file: try LineFile(data: Data(bytes.utf8)))
+            lines.scanAll()
+            for _ in 0..<Int.random(in: 0...4, using: &random) {
+                let count = edits.count(in: lines)
+                switch Int.random(in: 0..<3, using: &random) {
+                case 0 where count > 0: edits.set(line: Int.random(in: 0..<count, using: &random), to: pick(["", "s", "s\r", "\r"]))
+                case 1: edits.insert([pick(["", "n", "n\rm"])], at: Int.random(in: 0...count, using: &random))
+                case 2 where count > 0: edits.delete(Int.random(in: 0..<count, using: &random)..<count)
+                default: break
+                }
+            }
+            let document = LineDocument(lines: lines, edits: edits)
+            let suffix = pick(["", "!", "\r"])
+            let kept = (0..<document.count).map { document.text(ofLine: $0) }.filter { !LineChecker.isBlank($0) }
+                .map { $0 + suffix }
+            let ending = String(decoding: lines.defaultEnding, as: UTF8.self)
+            var expected = lines.file.bodyStart == 3 ? "\u{FEFF}" : ""
+            for (index, line) in kept.enumerated() {
+                expected += line
+                if index + 1 < kept.count || document.endsWithBreak { expected += line.hasSuffix("\r") ? "\r\n" : ending }
+            }
+            let url = FileManager.default.temporaryDirectory.appending(path: "plainview-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: url) }
+            let output = try LineTransform.write(document, to: url) { $0 + suffix }
+            let context = Comment(rawValue: "round \(round): \(bytes.debugDescription)")
+            #expect(try Data(contentsOf: url) == Data(expected.utf8), context)
+            #expect(output.spans == nil, context)
+        }
+    }
+}

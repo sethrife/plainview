@@ -53,7 +53,7 @@ extension DocumentWindowController {
         let room = max(0, ListRows.limit - (list.expandedLines.count - removed.count))
         let restored = restoring.prefix(room)
         for record in restoring.dropFirst(room) {
-            if let saved = record.saved { after.set(line: record.line, to: saved) }
+            if let saved = record.saved { after.set(line: record.line, to: saved, mayHoldLineBreaks: lines.scanner != nil) }
         }
         for record in removed { list.removeRecord(ofLine: record.line) }
         let count = after.count(in: lines)
@@ -183,9 +183,11 @@ extension DocumentWindowController {
 
     /// Sets the document's changes and moves the list, its problems and the checking with them.
     private func apply(_ edits: LineEdits, move: LineMove, in list: RecordListView) {
+        // The file lines of the rows before and after, for the problems' messages in row mode.
+        let before = list.fileLines
         source.setLineEdits(edits)
         list.move(move, edits: source.lineEdits)
-        moveProblems(move)
+        moveProblems(move, from: before, to: list.fileLines)
         if source.isPlainviewDraft { synchronizeWindowTitleWithDocumentName() }
     }
 
@@ -200,7 +202,7 @@ extension DocumentWindowController {
                 changed = changed || record.isChanged
             } else if let saved = record.saved {
                 source.replaceLine(record.line, with: saved)
-                list.edits = source.lineEdits
+                showLineEdits(in: list)
                 recheck(lines: [record.line])
                 refused = true
             }
@@ -213,11 +215,12 @@ extension DocumentWindowController {
 
     /// Moves the problems with their lines (the list moved its own), and checks again the lines added and those next to
     /// where lines went. When the problems kept aren't all the problems, a check is running, or many lines came,
-    /// everything is checked again; until it reports, the problems moved stay.
-    private func moveProblems(_ move: LineMove) {
+    /// everything is checked again; until it reports, the problems moved stay. In row mode their messages name the
+    /// file lines their rows start on after the move, from the file lines `before` and `after` it.
+    private func moveProblems(_ move: LineMove, from before: FileLineIndex, to after: FileLineIndex) {
         guard surface is RecordListView, let lines = source.lines else { return }
         let allKept = status.totalProblems == lineProblems.count
-        let moved = move.move(lineProblems)
+        let moved = move.move(lineProblems, from: before, to: after)
         lineProblems = moved.problems
         status.totalProblems = status.totalProblems.map { max(0, $0 - moved.errors - moved.warnings) }
         status.diagnostics = lineProblems.map(\.diagnostic)
@@ -278,15 +281,32 @@ extension DocumentWindowController {
             return
         }
         let line = list.selectedLine.map { $0 + 1 } ?? list.lineCount
+        // A row to type in: empty for JSONL, CSV's separators between a field for each label.
+        let empty = list.expander?.emptyRecord(context: addedRecordContext(in: list)) ?? ""
         let added = changeLines(LineMove(inserted: [line..<line + 1]), actionName: "Add Record") { edits in
             var edits = edits
-            edits.insert([""], at: line)
+            edits.insert([empty], at: line, mayHoldLineBreaks: list.lines.scanner != nil)
             return edits
         }
         // Only the line added expands, never the one that was there.
         guard added, changingRecords({ list.expand(line: line) }) else { return }
         list.select(line: line)
         if let record = list.expandedRecord(ofLine: line) { window?.makeFirstResponder(record.editor.textView) }
+    }
+}
+
+extension DocumentWindowController {
+    /// The context an added row is made with (`RecordExpander.emptyRecord(context:)`): the header's, or without a
+    /// header row, such as CSV's with First Row Is Header off, labels "1", "2"… as many as the first row has fields,
+    /// so the row has as many.
+    func addedRecordContext(in list: RecordListView) -> RecordContext {
+        guard listHeader.labels == nil, list.lineCount > 0, let choice = typeBundle?.separatorChoice,
+              !choice.firstRowIsHeader else { return listHeader }
+        // The first row's fields, read as a header would be.
+        let header = choice.configured(separator: choice.separator, firstRowIsHeader: true).recordExpander?
+            .context(forHeader: list.edits.text(ofLine: 0, in: list.lines))
+        guard let count = header?.labels?.count, count > 0 else { return listHeader }
+        return RecordContext(labels: (1...count).map(String.init))
     }
 }
 

@@ -767,8 +767,11 @@ extension AppTests {
             let all = BundleRegistry.builtIn.bundles.map(\.info.id)
             #expect(all.count > 1)
             #expect(try open("{\"a\":1}\n", name: "small.jsonl").1.status.typeChoices.map(\.id) == all)
-            #expect(try open().1.status.typeChoices.map(\.id) == ["jsonl"])
-            #expect(try open(Self.contents(clean: true), name: "big.txt").1.status.typeChoices.map(\.id) == ["jsonl"])
+            // JSONL, and since stage 2 of CSV, CSV and TSV, whose rows a scanner finds.
+            let listTypes = BundleRegistry.builtIn.bundles.filter(\.canUseRecordList).map(\.info.id)
+            #expect(Set(listTypes) == ["jsonl", "csv", "tsv"])
+            #expect(try open().1.status.typeChoices.map(\.id) == listTypes)
+            #expect(try open(Self.contents(clean: true), name: "big.txt").1.status.typeChoices.map(\.id) == listTypes)
         }
 
         @Test func choosingJSONLTurnsALargeTextFileIntoAList() async throws {

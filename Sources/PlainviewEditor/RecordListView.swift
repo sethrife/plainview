@@ -3,6 +3,10 @@ import PlainviewKit
 
 /// A large line-based file, such as JSONL, as a list with one row per line. Rows are read from the document's
 /// mapped lines, and from its changes (`edits`) for lines that were changed. The list holds no copy of the text.
+///
+/// In row mode (`LineList.scanner`), such as for CSV, a row may span several file lines: rows show the file line they
+/// start on, line breaks inside them show as arrows, and Go to Line goes by file line (`select(fileLine:)`). The `line`
+/// of the list's API is still the row.
 @MainActor
 public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource, NSTableViewDelegate {
     /// Holds the table, and the find bar over it.
@@ -16,6 +20,17 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     /// The lines found so far. Complete once scanning ends, when `onScanned` is called.
     public private(set) var lines: LineList
     let grammar: Grammar?
+    /// Colors the rows for a type without a grammar, such as CSV. Setting it shows every row again.
+    public var tokenizer: (any Tokenizer)? {
+        didSet {
+            cache.removeAllObjects()
+            for record in records.values where grammar == nil { record.editor.controller.tokenizer = tokenizer }
+            updateRows()
+        }
+    }
+    /// The file lines of the document's rows, for this version of `lines` and `edits`, made when first asked for.
+    /// Dropped whenever either changes, and before `lines` grows, so it never holds a copy of `lines` being changed.
+    var fileLineCache: FileLineIndex?
     private let cache = NSCache<NSNumber, ShownRow>()
     private var scanTask: Task<Void, Never>?
     /// Whether `onScanned` has been called, for this list or lines that replaced it.
@@ -29,6 +44,14 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     public var expander: (any RecordExpander)?
     /// Options for expanding, read each time.
     public var options: () -> FormatOptions = { FormatOptions() }
+    /// What a line's record needs from the rest of the file to expand, such as CSV's header labels for rows after the
+    /// first, asked on expanding. The list adds the line's text (`RecordContext.original`) and the file's line break
+    /// (`RecordContext.lineBreak`). Nil gives no labels (`RecordContext.none`).
+    public var recordContext: ((Int) -> RecordContext)?
+    /// Called after the first line's text may have changed: scanning found it, it was replaced, deleted, or lines came
+    /// before it, or new lines replaced the list's (`replaceLines(_:edits:)`), such as after a save. A CSV header gives
+    /// the labels.
+    public var onHeaderChanged: (() -> Void)?
     /// Which lines are expanded, and the table rows they cover.
     public internal(set) var rows = ListRows()
     /// The expanded records, by line.
@@ -65,15 +88,25 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
 
     /// Changes to `lines` not yet saved: the document's lines. Rows, copying and Find read through them. Setting it
     /// shows lines replaced; lines deleted or added go through `move(_:edits:)`, which moves what hangs off them.
+    /// In row mode, a replaced row may span more or fewer file lines than before: the problems, the records and the
+    /// gutter follow the file lines of the rows after it.
     public var edits = LineEdits() {
         didSet {
             guard edits != oldValue else { return }
+            // The file lines before, for the problems' messages, while the cache, if any, still holds them.
+            let before = lines.scanner != nil && !isHoldingUpdates && !problems.isEmpty
+                ? fileLineCache ?? FileLineIndex(LineDocument(lines: lines, edits: oldValue)) : nil
+            fileLineCache = nil
             for line in Set(oldValue.changedLines).union(edits.changedLines) where oldValue.replacement(ofLine: line) != edits.replacement(ofLine: line) {
                 cache.removeObject(forKey: line as NSNumber)
             }
             guard !isHoldingUpdates else { return }
+            if let before { renumberProblems(from: before) }
+            renumberRecords()
+            updateGutter()
             updateRows()
             searchAgain()
+            if headerSource(edits: oldValue, lines: lines) != headerSource(edits: edits, lines: lines) { onHeaderChanged?() }
         }
     }
 
@@ -116,10 +149,16 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
 
     /// The first selected line, zero-based, or nil when none is.
     public var selectedLine: Int? { tableView.selectedRow >= 0 ? rows.place(ofRow: tableView.selectedRow).line : nil }
-    /// A line, zero-based, to select once scanning reaches it, or ends. Nil when no line is waiting.
+    /// A line, zero-based, to select once scanning reaches it, or ends. Nil when no line is waiting. A file line
+    /// from `select(fileLine:)` in row mode (`pendingLineIsFileLine`).
     public internal(set) var pendingLine: Int? {
-        didSet { if pendingLine != oldValue { onPendingLineChange?(pendingLine) } }
+        didSet {
+            if pendingLine == nil { pendingLineIsFileLine = false }
+            if pendingLine != oldValue { onPendingLineChange?(pendingLine) }
+        }
     }
+    /// Whether `pendingLine` is a file line, which stays when lines move, rather than a line.
+    var pendingLineIsFileLine = false
     /// Called when a line starts waiting for the scan, from `select(line:)`, and with nil once it is selected,
     /// a row is chosen instead, or the list closes.
     public var onPendingLineChange: ((Int?) -> Void)?
@@ -170,7 +209,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         tableView.sizeLastColumnToFit()
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false
-        gutter = RecordRow.gutter(forRowCount: lineCount)
+        gutter = RecordRow.gutter(forRowCount: largestLineNumber)
         startScan()
     }
 
@@ -190,23 +229,40 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     // MARK: Scanning
 
     /// Scans the rest of `lines` in the background, then reports them with `onScanned`, even when they were complete.
+    /// In row mode, each chunk is whole rows found by the scanner from the last row's start, read past the chunk's end
+    /// to the end of the last row starting in it.
     private func startScan() {
         let file = lines.file
         let scanned = lines.scanned
+        let scanner = lines.scanner
         scanTask = Task { [weak self] in
             var offset = scanned
             while offset < file.data.count {
                 let start = offset
                 let end = min(start + LineFile.chunkSize, file.data.count)
-                let (breaks, endings) = await Task.detached(priority: .userInitiated) {
-                    file.lineBreaksAndEndings(in: start..<end)
-                }.value
-                guard let self, !Task.isCancelled else { return }
-                lines.add(breaks, endings: endings, through: end)
+                let hadRows = (self?.lineCount ?? 0) > 0
+                if let scanner {
+                    let scan = await Task.detached(priority: .userInitiated) {
+                        file.data.withUnsafeBytes { scanner.scanRows(in: $0, from: start, until: end) }
+                    }.value
+                    guard let self, !Task.isCancelled else { return }
+                    fileLineCache = nil
+                    lines.add(scan)
+                    offset = lines.scanned
+                } else {
+                    let (breaks, endings) = await Task.detached(priority: .userInitiated) {
+                        file.lineBreaksAndEndings(in: start..<end)
+                    }.value
+                    guard let self, !Task.isCancelled else { return }
+                    lines.add(breaks, endings: endings, through: end)
+                    offset = end
+                }
+                guard let self else { return }
                 tableView.noteNumberOfRowsChanged()
-                updateGutter(rowCount: lineCount)
+                updateGutter()
                 selectPendingLine()
-                offset = end
+                // The first row, the header, was just found.
+                if !hadRows, lineCount > 0 { onHeaderChanged?() }
             }
             guard let self, !Task.isCancelled else { return }
             await scanEnded()
@@ -216,7 +272,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     /// Once every line is known: shows them, selects a line that waited, reports them, and searches them all.
     private func scanEnded() async {
         tableView.noteNumberOfRowsChanged()
-        updateGutter(rowCount: lineCount)
+        updateGutter()
         selectPendingLine()
         hasReportedScan = true
         onScanned?(lines)
@@ -236,6 +292,8 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         guard !isClosed else { return }
         scanTask?.cancel()
         scanTask = nil
+        let header = headerSource(edits: self.edits, lines: self.lines)
+        fileLineCache = nil
         self.lines = lines
         cache.removeAllObjects()
         // Set without its own updates: every row is shown again below.
@@ -248,10 +306,12 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         if problems.keys.contains(where: { $0 >= count }) { withoutUpdates { problems = problems.filter { $0.key < count } } }
         if let highlight, highlight.line >= count { withoutUpdates { self.highlight = nil } }
         matches.removeAll { $0.line >= count }
+        renumberRecords()
         tableView.noteNumberOfRowsChanged()
-        updateGutter(rowCount: count)
+        updateGutter()
         updateRows()
         layoutRecords()
+        if header != headerSource(edits: edits, lines: lines) { onHeaderChanged?() }
         if !lines.isComplete {
             startScan()
         } else if !hasReportedScan {
@@ -495,11 +555,13 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
                 text = marked
             }
         }
-        let toggle: RecordRow.Toggle = record != nil ? .expanded
-            : expander == nil || LineChecker.isBlank(shown.text.string) ? .none : .collapsed
+        let toggle: RecordRow.Toggle = if record != nil { .expanded }
+            else if let expander, !expander.isBlankRow(shown.text.string) { .collapsed }
+            else { .none }
         // An expanded record's own problems, as it is now, replace the line's.
         let problem = record != nil ? record?.problem : problems[row]
-        cell.show(line: row, text: text, problem: problem, gutter: gutter, toggle: toggle)
+        cell.show(line: row, number: fileLines.fileLine(ofLine: row) + 1, text: text, problem: problem, gutter: gutter,
+                  toggle: toggle)
     }
 
     /// The type of the event being handled, if any.
@@ -537,7 +599,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     private func rowText(_ row: Int) -> ShownRow {
         if let cached = cache.object(forKey: row as NSNumber) { return cached }
         if let changed = edits.replacement(ofLine: row) {
-            let made = ShownRow(text: RowText.attributed(changed, grammar: grammar, font: font),
+            let made = ShownRow(text: attributed(changed, row: row),
                                 length: min(changed.utf16.count, RowText.maxLength))
             cache.setObject(made, forKey: row as NSNumber, cost: made.text.length)
             return made
@@ -550,10 +612,15 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         let start = String(decoding: list.file.data[bytes], as: UTF8.self)
         let length = start.utf16.count
         let isCut = bytes != range || length > RowText.maxLength
-        let made = ShownRow(text: RowText.attributed(start, isCut: isCut, grammar: grammar, font: font),
+        let made = ShownRow(text: attributed(start, isCut: isCut, row: row),
                             length: min(length, RowText.maxLength))
         cache.setObject(made, forKey: row as NSNumber, cost: made.text.length)
         return made
+    }
+
+    private func attributed(_ text: String, isCut: Bool = false, row: Int) -> NSAttributedString {
+        RowText.attributed(text, isCut: isCut, grammar: grammar, tokenizer: tokenizer, isFirstRow: row == 0,
+                           showsLineBreaks: lines.scanner != nil, font: font)
     }
 
     /// The text a row of a line shows, cut as it is cut there.
@@ -580,10 +647,20 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     }
 
     private func selectPendingLine() {
-        if let pendingLine { select(line: pendingLine) }
+        guard let pendingLine else { return }
+        if pendingLineIsFileLine { select(fileLine: pendingLine) } else { select(line: pendingLine) }
     }
 
-    /// Widens the gutter when the row count gains a digit.
+    /// The number the last row shows: the file line it starts on, counted from 1, or 0 with no rows.
+    private var largestLineNumber: Int {
+        let count = lineCount
+        return count == 0 ? 0 : fileLines.fileLine(ofLine: count - 1) + 1
+    }
+
+    /// Fits the gutter to the number the last row shows.
+    func updateGutter() { updateGutter(rowCount: largestLineNumber) }
+
+    /// Widens the gutter when the largest line number, the row count without a scanner, gains a digit.
     func updateGutter(rowCount: Int) {
         let wanted = RecordRow.gutter(forRowCount: rowCount)
         guard wanted != gutter else { return }
@@ -598,6 +675,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         let count = lineCount
         guard line < count || lines.isComplete else {
             pendingLine = line
+            pendingLineIsFileLine = false
             aLineWaitedForTheScan = true
             return
         }
@@ -606,6 +684,74 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
         let row = rows.row(ofLine: min(max(0, line), count - 1))
         tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         tableView.scrollRowToVisible(row)
+    }
+
+    /// Selects the line holding a file line, zero-based, and scrolls to it, as for Go to Line: the line itself without a
+    /// scanner. Past the end, the last row. A file line that scanning hasn't reached yet is selected once it does, or
+    /// once scanning ends, waiting as `pendingLine`.
+    public func select(fileLine: Int) {
+        guard lines.scanner != nil else { return select(line: fileLine) }
+        let line = fileLines.line(containingFileLine: max(0, fileLine))
+        guard line < lineCount || lines.isComplete else {
+            pendingLine = fileLine
+            pendingLineIsFileLine = true
+            aLineWaitedForTheScan = true
+            return
+        }
+        select(line: line)
+    }
+
+    // MARK: File lines
+
+    /// The file lines of the document's rows as they are now (`FileLineIndex`), made once per version of `lines` and
+    /// `edits`, so the gutter, Go to Line and moving problems look rows up quickly.
+    public var fileLines: FileLineIndex {
+        if let fileLineCache { return fileLineCache }
+        let index = FileLineIndex(LineDocument(lines: lines, edits: edits))
+        fileLineCache = index
+        return index
+    }
+
+    /// The file line, zero-based, where a line's row starts: the line itself without a scanner.
+    public func fileLine(ofLine line: Int) -> Int { fileLines.fileLine(ofLine: line) }
+
+    /// The line whose row holds a file line, zero-based: the file line itself without a scanner.
+    public func line(containingFileLine fileLine: Int) -> Int { fileLines.line(containingFileLine: fileLine) }
+
+    /// Where the first line's text comes from, which tells when it may have changed (`onHeaderChanged`): its new text,
+    /// or the file and line it is read from. Nil with no lines.
+    struct HeaderSource: Equatable {
+        var text: String?
+        var file: UUID?
+        var line: Int?
+    }
+
+    func headerSource(edits: LineEdits, lines: LineList) -> HeaderSource? {
+        guard edits.count(in: lines) > 0 else { return nil }
+        if let text = edits.replacement(ofLine: 0) { return HeaderSource(text: text) }
+        guard let (list, line) = edits.place(ofLine: 0, in: lines) else { return nil }
+        return HeaderSource(file: list.file.id, line: line)
+    }
+
+    /// After file lines may have changed, such as when a row before a problem's gains a line break: each problem's
+    /// message names the file line it named, moved as far as its row's first file line moved since `before`.
+    private func renumberProblems(from before: FileLineIndex) {
+        let after = fileLines
+        withoutUpdates {
+            problems = Dictionary(uniqueKeysWithValues: problems.map { line, problem in
+                (line, LineProblem(line: line, diagnostic: problem).moved(to: line, from: before, to: after).diagnostic)
+            })
+        }
+    }
+
+    /// After file lines may have changed, such as when rows before a record gain a line break: each record's row
+    /// starts where it does now, which its label and problem name.
+    func renumberRecords() {
+        guard lines.scanner != nil else { return }
+        for record in records.values {
+            let fileLine = fileLines.fileLine(ofLine: record.line)
+            if fileLine != record.fileLine { record.move(toLine: record.line, fileLine: fileLine) }
+        }
     }
 
     /// Whether the selected row, the first of several, shows at least in part.
@@ -943,14 +1089,17 @@ public final class RecordRow: NSTableCellView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("not supported") }
 
-    func show(line: Int, text: NSAttributedString, problem: Diagnostic?, gutter: CGFloat, toggle state: Toggle = .none) {
+    /// Shows a line: `number` is the line number shown, and named for VoiceOver, `line + 1` when nil.
+    func show(line: Int, number shown: Int? = nil, text: NSAttributedString, problem: Diagnostic?, gutter: CGFloat,
+              toggle state: Toggle = .none) {
         self.line = line
+        let shown = shown ?? line + 1
         if numberEdge.constant != gutter {
             numberEdge.constant = gutter
             contentStart.constant = Self.textStart(gutter: gutter)
             toggleStart.constant = gutter + 4
         }
-        number.stringValue = "\(line + 1)"
+        number.stringValue = "\(shown)"
         coloredText = text
         showText()
         dot.isHidden = problem == nil
@@ -958,13 +1107,13 @@ public final class RecordRow: NSTableCellView {
         toggle.isHidden = state == .none
         if state != .none {
             let isExpanded = state == .expanded
-            let label = "\(isExpanded ? "Collapse" : "Expand") record on line \(line + 1)"
+            let label = "\(isExpanded ? "Collapse" : "Expand") record on line \(shown)"
             // The button's label names the line; the images are shared.
             toggle.image = isExpanded ? Self.expandedImage : Self.collapsedImage
             toggle.setAccessibilityLabel(label)
         }
         setAccessibilityElement(true)
-        setAccessibilityLabel("Line \(line + 1): \(text.string)" + (problem.map { ". \($0.message)" } ?? ""))
+        setAccessibilityLabel("Line \(shown): \(RowText.spoken(text))" + (problem.map { ". \($0.message)" } ?? ""))
     }
 
     /// Nothing, under an expanded record, and nothing for VoiceOver.

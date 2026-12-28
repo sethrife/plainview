@@ -36,6 +36,37 @@ struct CSVRecordExpander: RecordExpander {
     /// Problems in a row as written in the file.
     func validate(_ text: String) -> [Diagnostic] { parser.firstRow(in: text).problems }
 
+    /// Problems in a row as written in the file, and a warning when its fields aren't the header's, as
+    /// `CSVValidator` finds them in a small file.
+    func checkRow(_ row: String, context: RecordContext) -> [Diagnostic] {
+        let read = parser.firstRow(in: row)
+        var problems = read.problems
+        if let labels = context.labels, read.fields.count != labels.count {
+            problems.append(Diagnostic(range: read.range, severity: .warning,
+                                       message: Self.fieldCountMessage(read.fields.count, header: labels.count)))
+        }
+        return problems
+    }
+
+    /// Only an empty row is blank: one of spaces is a record of one field.
+    func isBlankRow(_ text: String) -> Bool { text.isEmpty }
+
+    /// The row with quotes only where needed, as Format writes it in a small file.
+    func formatRow(_ row: String) throws -> String {
+        try CSVRewriter.rewrite(row, reading: parser, writing: parser, keepsBlankRows: true, namesLines: false)
+    }
+
+    /// A row of empty fields, one per label, written so that one field doesn't make a blank row.
+    func emptyRecord(context: RecordContext) -> String {
+        guard let labels = context.labels, !labels.isEmpty else { return "" }
+        return CSVParser.joined(Array(repeating: "", count: labels.count), separator: parser.separator)
+    }
+
+    /// The warning for a row with `count` fields under a header with `header`.
+    static func fieldCountMessage(_ count: Int, header: Int) -> String {
+        "Row has \(count) field\(count == 1 ? "" : "s"); the header has \(header)."
+    }
+
     func validate(_ text: String, context: RecordContext) -> [Diagnostic] {
         do {
             _ = try collapse(text, context: context)
@@ -183,7 +214,9 @@ struct CSVRecordExpander: RecordExpander {
                Self.normalizedBreaks(originalFields[index].value).utf16.elementsEqual(read.utf16) {
                 return originalFields[index].value
             }
-            return read
+            // A changed one gets the context's line break, such as the file's own.
+            guard context.lineBreak != "\n" else { return read }
+            return read.replacingOccurrences(of: "\n", with: context.lineBreak, options: .literal)
         }
         let fields = parser.fields(values: read, original: context.original)
         if let index = fields.firstIndex(where: { !parser.fitsInOneField($0) }) {

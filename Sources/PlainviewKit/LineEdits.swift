@@ -27,6 +27,11 @@ public enum LineOrigin: Sendable, Equatable {
 /// "Line" here is the document's line as it is now; "file line" or "base line" is a line of the list passed in.
 /// After the runs, the document goes on with the file's lines from `tail` to its end, so it grows while the file is
 /// still being scanned. Deleting and adding lines at the end should wait for the scan: lines found later would follow.
+///
+/// In row mode, runs of another list's rows are only rows here when that list was scanned alike
+/// (`LineList.scansAlike(_:)`). After a separator change, which rescans the file with another scanner, don't keep
+/// changes holding rows of the old list: saving them says to scan again, but file lines (`LineDocument`,
+/// `FileLineIndex`) still read the old rows' spans. Undo of such a change should restore the old list and its changes.
 public struct LineEdits: Sendable, Equatable {
     public enum Run: Sendable, Equatable {
         /// Lines of the document's file, read from whichever list of it is passed in.
@@ -220,26 +225,29 @@ public struct LineEdits: Sendable, Equatable {
     /// Replaces a line, which must exist: one before `count(in:)`. Text equal to `original`, the text of the line it
     /// reads or replaced (`original(ofLine:in:)`), puts that line back; nil when there is none, for a line added as new
     /// text.
-    /// The text can't hold a line feed. It can't end in a carriage return either, which before an LF ending would join
+    /// The text can't hold a line feed, unless `mayHoldLineBreaks`, for a row of a list in row mode (`LineList.scanner`),
+    /// which the scanner reads as one row. It can't end in a carriage return either, which before an LF ending would join
     /// it, unless `mayEndInCR`, for a line whose ending is CRLF or that has none (`LineList.keepsCarriageReturn(ofLine:)`),
     /// such as undo putting back `x\r` from `x\r\r\n`.
-    public mutating func replace(line: Int, with text: String, original: String?, mayEndInCR: Bool = false) {
+    public mutating func replace(line: Int, with text: String, original: String?, mayEndInCR: Bool = false,
+                                 mayHoldLineBreaks: Bool = false) {
         precondition(line >= 0, "Lines start at 0.")
         let origin = origin(ofLine: line)
         if text == original, let origin {
             splice(line..<line + 1, with: [Self.run(of: origin)])
             return
         }
-        Self.checkLine(text, mayEndInCR: mayEndInCR)
+        Self.checkLine(text, mayEndInCR: mayEndInCR, mayHoldLineBreaks: mayHoldLineBreaks)
         splice(line..<line + 1, with: [.text(text, origin: origin)])
     }
 
     /// Sets a line's text even when it equals the file's, such as the saved line of an expanded record in a save's
-    /// snapshot, so it wins over the file. The line must exist. The text can't hold a line feed; it may end in a
+    /// snapshot, so it wins over the file. The line must exist. The text can't hold a line feed, unless
+    /// `mayHoldLineBreaks`, as for `replace(line:with:original:mayEndInCR:mayHoldLineBreaks:)`; it may end in a
     /// carriage return.
-    public mutating func set(line: Int, to text: String) {
+    public mutating func set(line: Int, to text: String, mayHoldLineBreaks: Bool = false) {
         precondition(line >= 0, "Lines start at 0.")
-        Self.checkLine(text, mayEndInCR: true)
+        Self.checkLine(text, mayEndInCR: true, mayHoldLineBreaks: mayHoldLineBreaks)
         splice(line..<line + 1, with: [.text(text, origin: origin(ofLine: line))])
     }
 
@@ -249,10 +257,11 @@ public struct LineEdits: Sendable, Equatable {
         splice(range, with: [])
     }
 
-    /// Adds lines of new text before `line`, which may be the line after the last.
-    public mutating func insert(_ texts: [String], at line: Int) {
+    /// Adds lines of new text before `line`, which may be the line after the last. They can hold line feeds only when
+    /// `mayHoldLineBreaks`, as for `replace(line:with:original:mayEndInCR:mayHoldLineBreaks:)`.
+    public mutating func insert(_ texts: [String], at line: Int, mayHoldLineBreaks: Bool = false) {
         precondition(line >= 0, "Lines start at 0.")
-        for text in texts { Self.checkLine(text, mayEndInCR: false) }
+        for text in texts { Self.checkLine(text, mayEndInCR: false, mayHoldLineBreaks: mayHoldLineBreaks) }
         splice(line..<line, with: texts.map { .text($0, origin: nil) })
     }
 
@@ -445,9 +454,15 @@ public struct LineEdits: Sendable, Equatable {
         for line in Set(changedLines).union(written.changedLines).sorted() where line < new.count {
             let now = text(ofLine: line, in: old)
             guard now != written.text(ofLine: line, in: old) else { continue }
-            if now != new.text(ofLine: line) { left.set(line: line, to: now) }
+            if now != new.text(ofLine: line) { left.set(line: line, to: now, mayHoldLineBreaks: new.scanner != nil) }
         }
         return left
+    }
+
+    /// Whether `other`, also over `lines`, has the same lines in the same places, whatever text replaced them: no line
+    /// was deleted, added or read from another file between them.
+    public func hasSameRows(as other: LineEdits, over lines: LineList) -> Bool {
+        pieces(over: lines) == other.pieces(over: lines)
     }
 
     /// Whether every line is the file's line of the same number, or new text replacing it: lines only replaced, none
@@ -578,8 +593,8 @@ public struct LineEdits: Sendable, Equatable {
         self.starts = starts
     }
 
-    private static func checkLine(_ text: String, mayEndInCR: Bool) {
-        precondition(!text.utf8.contains(0x0A), "A line can't hold a line break.")
+    private static func checkLine(_ text: String, mayEndInCR: Bool, mayHoldLineBreaks: Bool) {
+        precondition(mayHoldLineBreaks || !text.utf8.contains(0x0A), "A line can't hold a line break.")
         precondition(mayEndInCR || text.utf8.last != 0x0D, "A line can't end in a carriage return.")
     }
 }

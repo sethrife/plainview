@@ -44,7 +44,7 @@ private struct Generator {
         #expect(CSVLanguage.csv.recordFinder != nil)
         #expect(CSVLanguage.csv.tokenizer != nil)
         #expect(CSVLanguage.csv.separatorChoice != nil)
-        #expect(!CSVLanguage.csv.canUseRecordList)
+        #expect(CSVLanguage.csv.canUseRecordList)
     }
 
     @Test func onlyCSVGuessesItsSeparator() {
@@ -297,4 +297,67 @@ private struct Generator {
         for number in ["0", "-12", "3.5", "+1e10", "2E-3"] { #expect(CSVTokenizer.isNumber(number), "\(number)") }
         for text in ["", "-", "1.", ".5", "1e", "12a", "1,000"] { #expect(!CSVTokenizer.isNumber(text), "\(text)") }
     }
+}
+
+extension CSVLanguageTests {
+    /// The record list's checker, over rows the CSV scanner finds in the file's bytes, reports what the small-file
+    /// validator reports for the same text: the same messages, naming the same lines, with the same severities, at the
+    /// same places in the text (but for blank rows, whose ranges differ). (Texts without U+2028, U+2029 or U+0085,
+    /// which only small files count as line breaks.)
+    @Test func largeFilesReportWhatSmallFilesReport() throws {
+        var generator = SeededGenerator(seed: 2026)
+        let pieces = ["a", "1", ",", ";", "\t", "§", "\"", "\"\"", "\n", "\n", "\r\n", "\r", " ", "é", "😀", "\u{301}"]
+        let bundles = [CSVLanguage.csv, CSVLanguage.tsv,
+                       CSVLanguage.csv.configured(separator: ";", firstRowIsHeader: false) as! CSVLanguage,
+                       CSVLanguage.tsv.configured(separator: "\t", firstRowIsHeader: false) as! CSVLanguage,
+                       CSVLanguage.csv.configured(separator: "§", firstRowIsHeader: true) as! CSVLanguage]
+        for _ in 0..<1_200 {
+            let text = (0..<Int.random(in: 0...40, using: &generator))
+                .map { _ in pieces.randomElement(using: &generator)! }.joined()
+            for bundle in bundles {
+                let blankStarts = Set(bundle.parser.rows(in: text).filter(\.isBlank).map(\.range.location))
+                let small = (bundle.validator?.validate(text) ?? []).map { problem in
+                    let blank = problem.message.hasSuffix("Blank row.") && blankStarts.contains(problem.range.location)
+                    return "\(problem.severity) @\(blank ? "-" : String(problem.range.location)): \(problem.message)"
+                }
+                let data = Data(text.utf8)
+                var list = LineList(file: try LineFile(data: data), scanner: bundle.parser.rowScanner)
+                list.scanAll()
+                let expander = try #require(bundle.recordExpander)
+                let large = LineChecker(expander: expander).check(list, header: { document in
+                    document.count > 0 ? expander.context(forHeader: document.text(ofLine: 0)) : .none
+                }).problems.map { problem in
+                    let rowStart = String(decoding: data[..<list.byteRange(ofLine: problem.line).lowerBound], as: UTF8.self)
+                        .utf16.count
+                    let blank = expander.isBlankRow(list.text(ofLine: problem.line))
+                    let location = blank ? "-" : String(rowStart + problem.diagnostic.range.location)
+                    return "\(problem.diagnostic.severity) @\(location): \(problem.diagnostic.message)"
+                }
+                #expect(large == small, "\(text.debugDescription) in \(bundle.info.name), separator \(bundle.separator)")
+            }
+        }
+    }
+}
+
+@Test func onlyTheFirstRowOfAListIsColoredAsTheHeader() throws {
+    let tokenizer = try #require(CSVLanguage.csv.tokenizer)
+    #expect(tokenizer.tokens(inRow: "name,age", isFirst: true).first?.kind == .key)
+    let row = tokenizer.tokens(inRow: "Ada,36", isFirst: false)
+    #expect(!row.contains { $0.kind == .key })
+    #expect(row.contains { $0.kind == .number && $0.range == NSRange(location: 4, length: 2) })
+    // Without a header, the first row is a row like any other.
+    let plain = try #require(CSVLanguage.csv.configured(separator: ",", firstRowIsHeader: false).tokenizer)
+    #expect(plain.tokens(inRow: "1,2", isFirst: true).allSatisfy { $0.kind != .key })
+}
+
+@Test func oneRowIsFormattedAndConvertedForTheList() throws {
+    let expander = try #require(CSVLanguage.csv.recordExpander)
+    #expect(try expander.formatRow("\"1\",\"a\nb\",\" c\"") == "1,\"a\nb\",\" c\"")
+    #expect(try expander.formatRow("\"x\"\"\"") == "\"x\"\"\"")
+    #expect(throws: Diagnostic(range: NSRange(location: 2, length: 1), message: "This quote is never closed.")) {
+        try expander.formatRow("1,\"never")
+    }
+    #expect(try CSVLanguage.csv.convertingRow("a,\"b;c\",\"d\ne\"", to: ";") == "a;\"b;c\";\"d\ne\"")
+    #expect(try CSVLanguage.csv.convertingRow("", to: ";") == "")
+    #expect(throws: Diagnostic.self) { try CSVLanguage.csv.convertingRow("a,b", to: "\"") }
 }

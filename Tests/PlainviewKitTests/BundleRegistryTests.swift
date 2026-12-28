@@ -37,7 +37,18 @@ private struct LineExpander: RecordExpander {
 }
 
 private struct AnyLineFinder: RecordFinder {
+    var scans = false
     func recordStarts(in text: NSString, range: NSRange, limit: Int) -> [Int] { [range.location] }
+    var rowScanner: (any RowScanner)? { scans ? WholeFileScanner() : nil }
+}
+
+/// Reads the whole file as one row.
+private struct WholeFileScanner: RowScanner {
+    func scanRows(in bytes: UnsafeRawBufferPointer, from start: Int, until stop: Int) -> RowScan {
+        var scan = RowScan(start: start)
+        scan.end = bytes.count
+        return scan
+    }
 }
 
 private struct RecordBundle: LanguageBundle {
@@ -48,7 +59,8 @@ private struct RecordBundle: LanguageBundle {
     let commands: [BundleCommand] = []
     var recordExpander: (any RecordExpander)? { LineExpander() }
     var finds: Bool
-    var recordFinder: (any RecordFinder)? { finds ? AnyLineFinder() : nil }
+    var scans = false
+    var recordFinder: (any RecordFinder)? { finds ? AnyLineFinder(scans: scans) : nil }
 }
 
 @Suite struct BundleDefaultsTests {
@@ -65,6 +77,10 @@ private struct RecordBundle: LanguageBundle {
         #expect(!RecordBundle(finds: true).canUseRecordList)
     }
 
+    @Test func recordsAcrossLinesCanUseTheListWithARowScanner() {
+        #expect(RecordBundle(finds: true, scans: true).canUseRecordList)
+    }
+
     @Test func expandersWithoutContextIgnoreIt() throws {
         let expander = LineExpander()
         let context = RecordContext(labels: ["a"], original: "x")
@@ -72,6 +88,10 @@ private struct RecordBundle: LanguageBundle {
         #expect(try expander.expand("x", context: context, options: FormatOptions()) == "[x]")
         #expect(try expander.collapse("[x]", context: context) == "x")
         #expect(expander.validate("", context: context).count == 1)
+    }
+
+    @Test func aRowIsFormattedByCollapsingItUnlessTheBundleSaysOtherwise() throws {
+        #expect(try LineExpander().formatRow("[x]") == "x")
     }
 
     @Test func tokensCanBeMadeOutsideTheKit() {

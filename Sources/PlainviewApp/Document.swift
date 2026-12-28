@@ -135,6 +135,10 @@ public final class Document: NSDocument {
     /// hold the save there. Debug builds only, so a release save takes no lock for it.
     func beforeNextLineWriteForTesting(_ hook: @escaping @Sendable () -> Void) { writeHook.withLock { $0 = hook } }
     private nonisolated let writeHook = Mutex<(@Sendable () -> Void)?>(nil)
+
+    /// For each scan of a written file whose rows may read otherwise, whether it ran on the main thread. For tests.
+    var rescanThreadsForTesting: [Bool] { rescanThreads.withLock { $0 } }
+    private nonisolated let rescanThreads = Mutex<[Bool]>([])
     #endif
 
     public override class var autosavesInPlace: Bool { true }
@@ -189,8 +193,9 @@ public final class Document: NSDocument {
     /// The type chosen in the status bar. Nil follows the file extension.
     private var chosenType: String?
     var onTypeChange: (() -> Void)?
-    /// Asked before the user's choice of type, with the bundle it would give, or nil for plain text. False refuses it.
-    var mayChooseType: (((any LanguageBundle)?) -> Bool)?
+    /// Asked before the user's choice of type, with its id and the bundle it would give, or nil for plain text. False
+    /// refuses it.
+    var mayChooseType: ((_ id: String, _ bundle: (any LanguageBundle)?) -> Bool)?
 
     /// The bundle for this document, or nil for plain text. A type with a separator reads with this file's settings.
     public var bundle: (any LanguageBundle)? { bundle(choosing: chosenType) }
@@ -209,12 +214,18 @@ public final class Document: NSDocument {
     /// setting. The window's undo of a change of type puts back the settings with the type.
     public func chooseType(_ id: String) {
         var settings = separatorSettingsValue
-        if bundle(choosing: id)?.info.id != bundle?.info.id { settings.separator = nil }
-        if let mayChooseType, !mayChooseType(bundle(choosing: id, settings: settings)) { return }
+        let current = bundle?.info.id
+        // Bundles built to ask about the type guess its separator, which mustn't replace the guess of the type in use
+        // when the type is refused, or isn't chosen yet: a guess made again later reads whatever file is mapped then.
+        let guess = guessedSeparator
+        if bundle(choosing: id)?.info.id != current { settings.separator = nil }
+        let candidate = bundle(choosing: id, settings: settings)
+        guessedSeparator = guess
+        if let mayChooseType, !mayChooseType(id, candidate) { return }
         chosenType = id
         if settings != separatorSettingsValue {
             separatorSettings.withLock { $0 = settings }
-            if let fileURL { Self.writeSeparatorSettings(settings, to: fileURL) }
+            writeSettingsNow(settings)
         }
         if isPlainviewDraft, let fileURL { try? drafts.setType(id, of: fileURL) }
         isChoosingType = true
@@ -265,16 +276,21 @@ public final class Document: NSDocument {
     /// Puts back an earlier type choice and settings, such as for undo, and applies them once. When the type then
     /// isn't `bundleID`, such as after the file's extension changed, `bundleID` is chosen instead. A type turned off
     /// in Settings is never chosen: plain text is, unless the choice follows the extension. Drafts remember it.
-    func restoreTypeChoice(_ choice: TypeChoice, bundleID: String?) {
+    /// `writingAttribute` false leaves the settings kept on the file for the next save to write, for a change that
+    /// puts back another file's text along with them, such as undoing Convert Separator in the record list.
+    func restoreTypeChoice(_ choice: TypeChoice, bundleID: String?, writingAttribute: Bool = true) {
         let disabled = AppSettings.shared.disabledBundles
         let target = bundleID.flatMap { disabled.contains($0) ? nil : $0 }
         chosenType = choice.type
-        separatorSettings.withLock { $0 = choice.settings }
+        let before = separatorSettings.withLock { settings in
+            defer { settings = choice.settings }
+            return settings
+        }
         if bundle?.info.id != target || chosenType.map(disabled.contains) == true {
             chosenType = target ?? Self.plainTextID
         }
         if isPlainviewDraft, let fileURL { try? drafts.setType(chosenType, of: fileURL) }
-        if let fileURL { Self.writeSeparatorSettings(choice.settings, to: fileURL) }
+        if writingAttribute { writeSettingsNow(choice.settings) } else { awaitSave(changingFrom: before) }
         onTypeChange?()
     }
 
@@ -283,14 +299,50 @@ public final class Document: NSDocument {
 
     /// Behind a lock: saves, which write the settings to the file, may run away from the main thread.
     private nonisolated let separatorSettings = Mutex(SeparatorSettings())
+
+    /// Settings changed for text not saved yet, such as Convert Separator's in the record list, which the next save
+    /// writes to the file with that text, even the defaults, which it then writes by removing any kept there.
+    struct AwaitedSettings: Sendable {
+        /// Whether settings wait for a save.
+        var isAwaiting = false
+        /// Meanwhile, the separator of the text on disk, which settings written at once, such as the header's, keep.
+        var diskSeparator: String?
+        /// Counts changes that wait, so a save can tell whether one came after it started.
+        var version = 0
+    }
+    /// Behind a lock: saves read and clear it away from the main thread.
+    private nonisolated let awaitedSettings = Mutex(AwaitedSettings())
+
+    /// The separator the file's text suggests for one type.
+    struct SeparatorGuess: Hashable, Sendable {
+        let typeID: String
+        let value: Character?
+    }
     /// The separator the file's text suggests, for one type, worked out once each time the file is read (see
-    /// `loadedText`), so it doesn't change while the user types.
-    private var guessedSeparator: (typeID: String, value: Character?)?
+    /// `loadedText`), so it doesn't change while the user types, nor in line mode when a save maps another file.
+    private var guessedSeparator: SeparatorGuess?
+
+    /// The guess the type in use reads with, worked out now if it wasn't; nil for a type without a separator. The
+    /// record list keeps it with the rows found, for undo to put back with them (`restoreSeparatorGuess(_:)`).
+    var separatorGuess: SeparatorGuess? {
+        guard let bundle, bundle.separatorChoice != nil else { return nil }
+        return guessedSeparator?.typeID == bundle.info.id ? guessedSeparator : nil
+    }
+
+    /// Puts back a guess kept with rows found from it, such as by undo bringing back another file's rows: a guess
+    /// made again would read the file mapped now. Nil guesses again when next asked. Before the type and settings.
+    func restoreSeparatorGuess(_ guess: SeparatorGuess?) { guessedSeparator = guess }
+    /// A file about to be mapped in line mode, whose start the separator is guessed from while its list is made.
+    private var fileBeingMapped: LineFile?
 
     var separatorSettingsValue: SeparatorSettings { separatorSettings.withLock { $0 } }
 
-    /// Chooses how fields are separated. Remembered with the file.
-    func setSeparator(_ separator: Character) { changeSeparatorSettings { $0.separator = String(separator) } }
+    /// Chooses how fields are separated. Remembered with the file: at once, or with `writingAttribute` false, by the
+    /// next save, for a change saved with new text, such as Convert Separator's in the record list, so the file never
+    /// holds the old text with the new separator's settings.
+    func setSeparator(_ separator: Character, writingAttribute: Bool = true) {
+        changeSeparatorSettings(writingAttribute: writingAttribute) { $0.separator = String(separator) }
+    }
 
     /// Chooses whether the first row names the fields. Remembered with the file.
     func setFirstRowIsHeader(_ isHeader: Bool) { changeSeparatorSettings { $0.firstRowIsHeader = isHeader } }
@@ -298,13 +350,34 @@ public final class Document: NSDocument {
     /// Puts back earlier settings, such as for undo.
     func restoreSeparatorSettings(_ settings: SeparatorSettings) { changeSeparatorSettings { $0 = settings } }
 
-    private func changeSeparatorSettings(_ change: (inout SeparatorSettings) -> Void) {
-        let settings = separatorSettings.withLock { settings in
+    private func changeSeparatorSettings(writingAttribute: Bool = true, _ change: (inout SeparatorSettings) -> Void) {
+        let (before, settings) = separatorSettings.withLock { settings in
+            let before = settings
             change(&settings)
-            return settings
+            return (before, settings)
         }
-        if let fileURL { Self.writeSeparatorSettings(settings, to: fileURL) }
+        if writingAttribute { writeSettingsNow(settings) } else { awaitSave(changingFrom: before) }
         onTypeChange?()
+    }
+
+    /// Writes `settings` to the file at once, but while settings wait for a save, with the separator of the text on
+    /// disk: the file never holds text with another text's separator.
+    private func writeSettingsNow(_ settings: SeparatorSettings) {
+        guard let fileURL else { return }
+        var written = settings
+        awaitedSettings.withLock { if $0.isAwaiting { written.separator = $0.diskSeparator } }
+        Self.writeSeparatorSettings(written, to: fileURL)
+    }
+
+    /// Leaves settings changed from `before` for the next save to write with its text.
+    private func awaitSave(changingFrom before: SeparatorSettings) {
+        awaitedSettings.withLock { awaited in
+            if !awaited.isAwaiting {
+                awaited.isAwaiting = true
+                awaited.diskSeparator = before.separator
+            }
+            awaited.version += 1
+        }
     }
 
     /// The bundle's separator for this file: chosen, guessed from the text as read, or the type's default.
@@ -314,11 +387,36 @@ public final class Document: NSDocument {
         if let cached = guessedSeparator, cached.typeID == bundle.info.id {
             guessed = cached.value
         } else {
-            guessed = choice.guessedSeparator(in: String(loadedText.prefix(65_536)))
-            guessedSeparator = (bundle.info.id, guessed)
+            guessed = choice.guessedSeparator(in: separatorSample)
+            guessedSeparator = SeparatorGuess(typeID: bundle.info.id, value: guessed)
         }
         return choice.configured(separator: settings.separator?.first ?? guessed ?? choice.defaultSeparator,
                                  firstRowIsHeader: settings.firstRowIsHeader)
+    }
+
+    /// The start of the text the separator is guessed from: in line mode, the first 64 KB of the mapped file, read as
+    /// UTF-8 up to its last whole character; otherwise the first 64K characters of the text as read.
+    private var separatorSample: String {
+        guard let file = fileBeingMapped ?? lines?.file else { return String(loadedText.prefix(65_536)) }
+        var end = min(file.data.count, file.bodyStart + 65_536)
+        if end < file.data.count {
+            // Back to the start of a character cut at the end.
+            while end > file.bodyStart, file.data[end] & 0xC0 == 0x80 { end -= 1 }
+        }
+        return String(decoding: file.data[file.bodyStart..<end], as: UTF8.self)
+    }
+
+    /// The row scanner of this document's type, with its separator, for its lines in line mode: nil for a type whose
+    /// records are lines, such as JSONL.
+    var rowScanner: (any RowScanner)? { bundle?.recordFinder?.rowScanner }
+
+    /// A new list of `file` to scan, with the row scanner its type and settings give, the separator guessed from the
+    /// file's start when not chosen. Forgets an earlier guess, as reading a file does.
+    private func newList(of file: LineFile) -> LineList {
+        guessedSeparator = nil
+        fileBeingMapped = file
+        defer { fileBeingMapped = nil }
+        return LineList(file: file, scanner: rowScanner)
     }
 
     nonisolated static func readSeparatorSettings(from url: URL) -> SeparatorSettings? {
@@ -388,10 +486,10 @@ public final class Document: NSDocument {
             return
         }
         MainActor.assumeIsolated {
-            self.lines = LineList(file: file)
+            self.loadedText = ""
+            self.lines = self.newList(of: file)
             self.lineEdits = LineEdits()
             self.contentVersion += 1
-            self.loadedText = ""
             self.format = format
             self.counts.withLock { $0.saved = $0.edits }
             self.diskText = nil
@@ -446,10 +544,10 @@ public final class Document: NSDocument {
         guard !isLineMode, let url = fileURL, !hasUnautosavedChanges, problem != .changedOnDisk,
               mayUseLineMode(at: url, size: Self.fileSize(of: url)),
               let file = try? LineFile(cloneOf: url), let format = lineFormat(for: file, at: url) else { return false }
-        lines = LineList(file: file)
+        loadedText = ""
+        lines = newList(of: file)
         lineEdits = LineEdits()
         contentVersion += 1
-        loadedText = ""
         self.format = format
         diskText = nil
         isDiskUnknown = false
@@ -476,8 +574,44 @@ public final class Document: NSDocument {
 
     /// The window's scan of `lines` has finished: keep the complete list, which saving needs.
     func linesScanned(_ scanned: LineList) {
-        guard let lines, scanned.file.id == lines.file.id, scanned.isComplete, !lines.isComplete else { return }
+        guard let lines, scanned.file.id == lines.file.id, scanned.scansAlike(lines), scanned.isComplete,
+              !lines.isComplete else { return }
         self.lines = scanned
+    }
+
+    /// Finds the rows of the mapped file again with the row scanner the type and settings give now, such as after a
+    /// change of separator, which moves where CSV rows end. Only with nothing to save: the changes, and any save under
+    /// way, would read rows of the old list. False, changing nothing, otherwise, or when the rows are already found
+    /// that way. The window scans the new list.
+    @discardableResult
+    func rescanLines() -> Bool {
+        guard let lines, !linesMatchScanner, !hasUnautosavedChanges, lineEdits.isEmpty, !isWritingLines else { return false }
+        self.lines = LineList(file: lines.file, scanner: rowScanner)
+        lineMoves += 1
+        contentVersion += 1
+        return true
+    }
+
+    /// Whether the document's rows are found as its type and settings say now (`rowScanner`).
+    var linesMatchScanner: Bool {
+        guard let lines else { return true }
+        return lines.scansAlike(LineList(file: lines.file, scanner: rowScanner))
+    }
+
+    /// Puts back lines and changes kept from before, or new lines read another way, such as undo of a separator
+    /// change, which brings back the rows as the old separator found them, with the changes that read them: lists
+    /// scanned two ways never mix. With `lines` of the file mapped now and no changes, the document matches it as it
+    /// did; lines of another file, such as one written by Convert Separator or mapped before a save since, are saved.
+    func restoreLines(_ lines: LineList, edits: LineEdits) {
+        guard self.lines != nil else { return }
+        precondition(lines.isComplete || edits.isAligned, "Delete or add lines once the file is scanned.")
+        let sameFile = lines.file.id == self.lines?.file.id
+        self.lines = lines
+        lineEdits = edits
+        lineMoves += 1
+        // The disk holds another file: whatever it holds, these lines are written over it.
+        if !sameFile { isDiskUnknown = true }
+        lineEditsDidChange()
     }
 
     // MARK: Line mode changes
@@ -514,7 +648,8 @@ public final class Document: NSDocument {
             return list.keepsCarriageReturn(ofLine: at)
         } ?? false
         if !keepsCR { while text.utf8.last == 0x0D { text.removeLast() } }
-        lineEdits.replace(line: line, with: text, original: lineEdits.original(ofLine: line, in: lines), mayEndInCR: keepsCR)
+        lineEdits.replace(line: line, with: text, original: lineEdits.original(ofLine: line, in: lines), mayEndInCR: keepsCR,
+                          mayHoldLineBreaks: lines.scanner != nil)
         lineEditsDidChange()
     }
 
@@ -577,6 +712,10 @@ public final class Document: NSDocument {
         let written: Int
         /// The count of changes that moved lines when the save started (`Document.lineMoves`).
         let lineMoves: Int
+        /// The settings the lines are read with, which the save keeps on the file with them.
+        let settings: SeparatorSettings
+        /// When settings waited for a save as it started, the count of those changes (`AwaitedSettings.version`).
+        let awaitedVersion: Int?
     }
     /// A save in line mode that has started and not yet finished.
     private struct LineSave: Sendable {
@@ -589,13 +728,45 @@ public final class Document: NSDocument {
         /// What the writer wrote, once written, and the written file's modification date.
         var output: LineFileWriter.Output?
         var writtenDate: Date?
+        /// The rows of the written file as its scanner finds them, when the writer said they may not be those it
+        /// wrote (`LineFileWriter.Output.needsRescan`): scanned while writing, away from the main thread.
+        var rescan: Rescan?
+    }
+    /// A written file's rows as a scan found them (`LineList`'s own values).
+    private struct Rescan: Sendable {
+        let starts: ContiguousArray<UInt32>
+        let endings: LineEndings?
+        let spans: RowSpans
+        let readsPastEnds: Bool
+
+        init(_ lines: LineList) {
+            starts = lines.starts
+            endings = lines.endings
+            spans = lines.spans
+            readsPastEnds = lines.readsPastEnds
+        }
+
+        /// The list of `file`, the file scanned, mapped again.
+        func list(of file: LineFile, scanner: (any RowScanner)?) -> LineList {
+            LineList(file: file, starts: starts, endings: endings, spans: spans, scanner: scanner,
+                     readsPastEnds: readsPastEnds)
+        }
     }
     /// Saves in line mode under way, in the order they started. Usually one, but AppKit can start a save, such as a
     /// Save To, while an autosave is writing: AppKit then writes them one at a time, each in its own call to
     /// `writeSafely(to:ofType:for:)` on its own thread, which finds the save it writes here.
     private nonisolated let lineSaves = Mutex([LineSave]())
     /// Whether a save in line mode has started and not yet finished.
-    private nonisolated var isWritingLines: Bool { lineSaves.withLock { !$0.isEmpty } }
+    nonisolated var isWritingLines: Bool { lineSaves.withLock { !$0.isEmpty } }
+    /// Work waiting for the saves in line mode under way to end (`afterLineSaves(_:)`).
+    private var afterSaves: [() -> Void] = []
+
+    /// Runs `work` once no save in line mode is under way: now, or when the last one under way ends, whether it worked
+    /// or not, such as a change of separator, which can't find rows again while a save reads the old ones.
+    func afterLineSaves(_ work: @escaping () -> Void) {
+        guard isWritingLines else { return work() }
+        afterSaves.append(work)
+    }
     /// Completions of saves waiting for the window's scan to finish.
     private var savesAfterScan: [(() -> Void)?] = []
 
@@ -605,7 +776,7 @@ public final class Document: NSDocument {
         // Expanded records are on document lines, which deleted and added lines make other than the file's.
         let count = lineEdits.count(in: lines)
         let expanded = (expandedLinesSource?() ?? [:]).filter { line, _ in line < count }
-        for (line, text) in expanded { edits.set(line: line, to: text) }
+        for (line, text) in expanded { edits.set(line: line, to: text, mayHoldLineBreaks: lines.scanner != nil) }
         return (edits, expanded)
     }
 
@@ -653,9 +824,35 @@ public final class Document: NSDocument {
                 try super.writeSafely(to: url, ofType: typeName, for: saveOperation)
             }
         }
-        // A save replaces the file, and with it the settings kept on it.
-        let settings = separatorSettings.withLock { $0 }
-        if settings != SeparatorSettings() { Self.writeSeparatorSettings(settings, to: url) }
+        // A save replaces the file, and with it the settings kept on it. Settings changed for the text it writes,
+        // such as by Convert Separator, are written now, defaults included.
+        guard let snapshot else {
+            let settings = separatorSettings.withLock { $0 }
+            let awaited = saveOperation != .saveToOperation && awaitedSettings.withLock { awaited in
+                defer { awaited.isAwaiting = false }
+                return awaited.isAwaiting
+            }
+            if settings != SeparatorSettings() || awaited { Self.writeSeparatorSettings(settings, to: url) }
+            return
+        }
+        // In line mode, the separator the snapshot's text was read with, whatever changed while it was written: a
+        // separator chosen since reads other text, which a later save writes. The header row reads any text: as it is
+        // now, which may have been written at once to the file this save replaced.
+        let header = separatorSettings.withLock { $0.firstRowIsHeader }
+        let written = SeparatorSettings(separator: snapshot.settings.separator, firstRowIsHeader: header)
+        if written != SeparatorSettings() || written != snapshot.settings || snapshot.awaitedVersion != nil {
+            Self.writeSeparatorSettings(written, to: url)
+        }
+        guard saveOperation != .saveToOperation else { return }
+        awaitedSettings.withLock { awaited in
+            guard awaited.isAwaiting else { return }
+            if awaited.version == snapshot.awaitedVersion {
+                awaited.isAwaiting = false
+            } else {
+                // Changed again while it wrote: the disk now holds the snapshot's text.
+                awaited.diskSeparator = snapshot.settings.separator
+            }
+        }
     }
 
     /// In line mode, writes the snapshot taken when the save started, copying unchanged bytes. May run away from the
@@ -671,10 +868,23 @@ public final class Document: NSDocument {
         #endif
         let output = try LineFileWriter.write(snapshot.lines, edits: snapshot.edits, to: url)
         let date = Self.modificationDate(of: url)
+        // Rows that may read otherwise are found here, on the save's thread, rather than on the main thread once it
+        // ends: a scan of a large file takes seconds. A copy (Save To) isn't read back.
+        var rescan: Rescan?
+        if output.needsRescan, !LineSaveWriting.isCopy,
+           let file = try? LineFile(data: Data(contentsOf: url, options: .alwaysMapped)), file.data.count == output.size {
+            #if DEBUG
+            rescanThreads.withLock { $0.append(Thread.isMainThread) }
+            #endif
+            var scanned = LineList(file: file, scanner: snapshot.lines.scanner)
+            scanned.scanAll()
+            rescan = Rescan(scanned)
+        }
         lineSaves.withLock { saves in
             guard let index = saves.firstIndex(where: { $0.snapshot.id == snapshot.id }) else { return }
             saves[index].output = output
             saves[index].writtenDate = date
+            saves[index].rescan = rescan
         }
     }
 
@@ -685,10 +895,12 @@ public final class Document: NSDocument {
         return try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
     }
 
-    /// After a save in line mode: maps the file written, with the line starts the writer found, and keeps the changes
-    /// made since the snapshot. The file is taken as the one written when its size and modification date are those
-    /// written; the date is read after the copy is made, so a change made before the copy shows as another date.
-    private func linesSaved(_ snapshot: LineSnapshot, output: LineFileWriter.Output, writtenDate: Date?, at url: URL) {
+    /// After a save in line mode: maps the file written, with the line starts the writer found, or in row mode where
+    /// rows may read otherwise, those the save's own scan found (`LineSave.rescan`), and keeps the changes made since
+    /// the snapshot. The file is taken as the one written when its size and modification date are those written; the
+    /// date is read after the copy is made, so a change made before the copy shows as another date.
+    private func linesSaved(_ snapshot: LineSnapshot, output: LineFileWriter.Output, rescan: Rescan?, writtenDate: Date?,
+                            at url: URL) {
         guard let file = try? LineFile(cloneOf: url) else {
             // The old file stays mapped, with every change relative to it: save them all again. The disk now
             // holds what was written, not the mapped file, so nothing may mark the document clean until then.
@@ -698,22 +910,53 @@ public final class Document: NSDocument {
         }
         let date = Self.modificationDate(of: url)
         var saved: LineList
-        if file.data.count == output.size, Int(output.starts[0]) == file.bodyStart,
-           writtenDate == nil || date == nil || writtenDate == date {
-            saved = LineList(file: file, starts: output.starts, endings: output.endings)
+        // The rows are found as the list written found them.
+        let scanner = snapshot.lines.scanner
+        let isAsWritten = file.data.count == output.size && Int(output.starts[0]) == file.bodyStart
+            && (writtenDate == nil || date == nil || writtenDate == date)
+        // The file as the writer listed it, when its rows may read otherwise.
+        var written: LineList?
+        if isAsWritten, !output.needsRescan {
+            saved = LineList(file: file, starts: output.starts, endings: output.endings, spans: output.spans ?? [],
+                             scanner: scanner)
+        } else if isAsWritten, let rescan {
+            saved = rescan.list(of: file, scanner: scanner)
+            written = LineList(file: file, starts: output.starts, endings: output.endings, spans: output.spans ?? [],
+                               scanner: scanner)
         } else {
-            // Changed again since it was written: scan it.
-            saved = LineList(file: file)
+            // Changed again since it was written, or in row mode written where rows may read otherwise without a scan
+            // of its own (it couldn't map what it wrote): scan it.
+            saved = LineList(file: file, scanner: scanner)
             saved.scanAll()
+            if isAsWritten {
+                written = LineList(file: file, starts: output.starts, endings: output.endings, spans: output.spans ?? [],
+                                   scanner: scanner)
+            }
         }
         let left: LineEdits
         let recordLines: [Int]
-        // Lines not changed since the snapshot are as the save wrote them, expanded records' lines included; a line
-        // changed back to the old file's text during the save becomes a change again. The file written has every line
-        // of the document; lines past the end are dropped only when another program changed it since the write. Only
-        // while every line is where the save wrote it: nil otherwise.
-        if lineMoves == snapshot.lineMoves,
-           let aligned = lineEdits.left(afterWriting: snapshot.lineEdits, over: snapshot.lines, to: saved) {
+        var moved: LineMove?
+        let rowsAlign = lineMoves == snapshot.lineMoves && lineEdits.hasSameRows(as: snapshot.lineEdits, over: snapshot.lines)
+        if rowsAlign, let written, let regroup = RowRegroup(written: written, found: saved) {
+            // Rows the save wrote read into other rows, such as two joined by a quote one of them now closes: every row
+            // is matched by the byte it starts at. Changes made during the save stay on their rows, or keep their
+            // group of rows as the user has it now, as one row of new text, which the next save writes.
+            let expanded = expandedLinesSource?() ?? [:]
+            let lineEdits = lineEdits
+            let result = regroup.changesLeft(
+                now: lineEdits, written: snapshot.lineEdits, over: snapshot.lines, writtenList: written, found: saved,
+                writtenText: { snapshot.edits.text(ofLine: $0, in: snapshot.lines) },
+                current: { expanded[$0] ?? lineEdits.text(ofLine: $0, in: snapshot.lines) })
+            left = result.edits
+            moved = result.move
+            // The window checks every row again.
+            recordLines = []
+            if result.hasChanges { markEdited() }
+        } else if rowsAlign, let aligned = lineEdits.left(afterWriting: snapshot.lineEdits, over: snapshot.lines, to: saved) {
+            // Lines not changed since the snapshot are as the save wrote them, expanded records' lines included; a
+            // line changed back to the old file's text during the save becomes a change again. The file written has
+            // every line of the document; lines past the end are dropped only when another program changed it since
+            // the write. Only while every line is where the save wrote it: nil otherwise.
             left = aligned
             recordLines = snapshot.expanded.keys.filter { $0 < left.count(in: saved) }.sorted()
         } else {
@@ -729,8 +972,15 @@ public final class Document: NSDocument {
         }
         lines = saved
         lineEdits = left
+        rowsMovedBySave = moved
+        defer { rowsMovedBySave = nil }
         onLinesSaved?(recordLines)
     }
+
+    /// While `onLinesSaved` runs, after a save whose file reads into other rows than the document had, where each row
+    /// went (`RowRegroup.changesLeft`): whatever is kept by row moves with it, and undo kept from before can't be
+    /// trusted. Nil otherwise.
+    private(set) var rowsMovedBySave: LineMove?
 
     public override func data(ofType typeName: String) throws -> Data {
         if let lines = completeLines() {
@@ -813,8 +1063,10 @@ public final class Document: NSDocument {
                 lineMoves = self.lineMoves
                 (edits, expanded) = (lineEdits, [:])
             }
+            let awaited = awaitedSettings.withLock { $0 }
             let taken = LineSnapshot(lines: lines, edits: edits, lineEdits: lineEdits, expanded: expanded, written: written,
-                                     lineMoves: lineMoves)
+                                     lineMoves: lineMoves, settings: separatorSettingsValue,
+                                     awaitedVersion: awaited.isAwaiting ? awaited.version : nil)
             lineSaves.withLock { $0.append(LineSave(snapshot: taken, url: url, operation: operation)) }
             snapshot = taken
         }
@@ -830,9 +1082,11 @@ public final class Document: NSDocument {
                 // undone while it was written may leave nothing to save.
                 if snapshot != nil { self.linesMayMatchDisk() }
             } else {
-                if let snapshot, let lines = self.lines, lines.file.id != snapshot.lines.file.id {
+                if let snapshot, let lines = self.lines,
+                   lines.file.id != snapshot.lines.file.id || !lines.scansAlike(snapshot.lines) {
                     // Another save replaced the mapped file after this one started, such as an autosave under way when
-                    // a Save As began: the changes left are relative to that file, not this one. Save them again here.
+                    // a Save As began, or undo put back another list (`restoreLines(_:edits:)`): the changes left are
+                    // relative to that list, not this one. Save them again here.
                     self.markEdited()
                     self.saveNow()
                 } else {
@@ -844,7 +1098,8 @@ public final class Document: NSDocument {
                     // records. Leaving needs every change saved, so the text it decoded, now `diskText`, is what was written.
                     if snapshot == nil || self.isLineMode { self.diskText = self.writtenText }
                     if let snapshot, let output = finished?.output, self.isLineMode {
-                        self.linesSaved(snapshot, output: output, writtenDate: finished?.writtenDate, at: url)
+                        self.linesSaved(snapshot, output: output, rescan: finished?.rescan,
+                                        writtenDate: finished?.writtenDate, at: url)
                         // Changes made during the save may have been undone since.
                         self.linesMayMatchDisk()
                     }
@@ -862,6 +1117,11 @@ public final class Document: NSDocument {
             completionHandler(error)
             // After AppKit's own count for the save, which may still count changes made while it was written.
             if error == nil { self.showSavedState() }
+            if !self.isWritingLines, !self.afterSaves.isEmpty {
+                let waiting = self.afterSaves
+                self.afterSaves = []
+                for work in waiting { work() }
+            }
         }
     }
 

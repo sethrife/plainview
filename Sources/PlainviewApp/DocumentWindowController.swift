@@ -26,7 +26,7 @@ public final class DocumentWindowController: NSWindowController {
     private let stack = NSStackView()
     private var isReloading = false
     var editCount = 0
-    private var validation: Task<Void, Never>?
+    var validation: Task<Void, Never>?
     private var toolbar: WindowToolbar?
     /// Expanded records in the editor. Nil for the record list and the simplified view.
     private(set) var recordEditor: RecordEditor?
@@ -38,6 +38,19 @@ public final class DocumentWindowController: NSWindowController {
     private var observedDisabledBundles: Set<String> = []
     /// The record list's problems, in line order.
     var lineProblems: [LineProblem] = []
+    /// In the record list, the context rows after the first are checked and expanded with, such as CSV's header labels:
+    /// read from the first row when the list finds it and whenever it changes (`RecordListView.onHeaderChanged`).
+    var listHeader = RecordContext.none
+    /// Whether the list's changes are being saved so its rows can be found again, as after a change of separator.
+    var isSavingToRescan = false
+    /// While the user's change of separator or type finds the list's rows again, which registers its own undo step:
+    /// rows found again otherwise clear undo (`rescanList(_:)`).
+    var isChangingListRows = false
+    /// The list as it was before the user chose a type that finds its rows otherwise, for that change's undo step,
+    /// from when the choice is allowed until it is applied (`mayChooseListType`).
+    var listStateBeforeType: ListState?
+    /// The attempt a change of type that waited for saves is on (`waitsForSave`), while it is chosen again.
+    var rescanAttempt = 0
     /// The file, as it was, that couldn't be mapped for the record list, so the list isn't tried again until it changes.
     private var unmappableFile: FileVersion?
     /// Whether unsaved edits are being saved so the record list can show.
@@ -138,7 +151,7 @@ public final class DocumentWindowController: NSWindowController {
             if let separator { setSeparator(separator) } else { chooseOtherSeparator(nil) }
         }
         document.onTypeChange = { [weak self] in self?.applyType() }
-        document.mayChooseType = { [weak self] in self?.mayChooseType(giving: $0) ?? true }
+        document.mayChooseType = { [weak self] id, bundle in self?.mayChooseType(id, giving: bundle) ?? true }
         document.onStateChange = { [weak self] in self?.stateChanged() }
         document.onReload = { [weak self] in self?.reload() }
         connectSurface()
@@ -373,7 +386,7 @@ public final class DocumentWindowController: NSWindowController {
     /// Expanding and collapsing in the list go through the window, as undo steps; the document saves the changed
     /// records' lines.
     private func connectRecords(of list: RecordListView) {
-        list.expander = typeBundle?.recordExpander
+        configureList(list)
         list.options = { [settings] in FormatOptions(tabWidth: settings.tabWidth) }
         list.edits = source.lineEdits
         list.onProblem = { [weak self] in self?.showRecordProblem($0) }
@@ -389,6 +402,43 @@ public final class DocumentWindowController: NSWindowController {
             return true
         }
         source.expandedLinesSource = { [weak list] in list?.expandedSavedLines() ?? [:] }
+    }
+
+    /// Gives the list what the type and its settings say: the expander, the colors and, for a type whose rows a
+    /// scanner finds, such as CSV, the header row's context for the rows after it, read again when the header changes.
+    /// JSONL's rows need no context.
+    func configureList(_ list: RecordListView) {
+        let bundle = typeBundle
+        list.expander = bundle?.recordExpander
+        if list.tokenizer != nil || bundle?.tokenizer != nil { list.tokenizer = bundle?.tokenizer }
+        guard bundle?.recordFinder?.rowScanner != nil else {
+            list.recordContext = nil
+            list.onHeaderChanged = nil
+            listHeader = .none
+            return
+        }
+        list.recordContext = { [weak self] line in line == 0 ? .none : self?.listHeader ?? .none }
+        list.onHeaderChanged = { [weak self, weak list] in
+            guard let self, let list else { return }
+            headerChanged(in: list)
+        }
+        listHeader = header(of: list)
+    }
+
+    /// The context of the rows after the first, from the first row as the document has it now, read by the list's
+    /// expander, which keeps the type its rows were found with until they are found again (`applyType(to:)`).
+    func header(of list: RecordListView) -> RecordContext {
+        guard typeBundle?.recordExpander != nil, let expander = list.expander, list.lineCount > 0 else { return .none }
+        return expander.context(forHeader: list.edits.text(ofLine: 0, in: list.lines))
+    }
+
+    /// The header row may have changed: its context is read again, and once every row is found, every row is checked
+    /// again, as the field counts they are checked against may have changed.
+    private func headerChanged(in list: RecordListView) {
+        let header = header(of: list)
+        guard header != listHeader else { return }
+        listHeader = header
+        if let lines = source.lines, lines.isComplete, list.lines.isComplete { checkLines(lines) }
     }
 
     /// Replaces the text after the file was reloaded, keeping the caret where possible.
@@ -459,6 +509,11 @@ public final class DocumentWindowController: NSWindowController {
         refreshStatus()
         guard !isClosed else { return }
         if wantsList() || (wantsToLeaveList && !source.hasUnautosavedChanges && !isSavingToLeaveList) { applyType() }
+        // Rows waiting to be found again with another separator, once a save left nothing to save.
+        if let list = surface as? RecordListView, source.bundle?.canUseRecordList == true, !source.linesMatchScanner,
+           !source.hasUnautosavedChanges, !isSavingToRescan {
+            rescanList(list)
+        }
     }
 
     private func applyType() {
@@ -478,7 +533,10 @@ public final class DocumentWindowController: NSWindowController {
         status.typeID = typeBundle?.info.id ?? Document.plainTextID
         status.canChooseType = !(surface is LargeTextView) || Self.canUseList(source)
         status.onlyListTypes = currentKind != .editor
-        status.separator = bundle?.separatorChoice?.separator
+        status.separator = separatorChoice?.separator
+        // Not while the list waits to give way to a type without records, whose records it still saves.
+        if let list = surface as? RecordListView, source.bundle?.canUseRecordList == true { applyType(to: list) }
+        listStateBeforeType = nil
         window?.toolbar?.validateVisibleItems()
         guard let editor = surface as? EditorView else {
             NotificationCenter.default.post(name: Self.typeDidChange, object: self)
@@ -525,7 +583,8 @@ public final class DocumentWindowController: NSWindowController {
 
     /// Whether the user may choose a type giving `bundle`. Not when that would collapse expanded records and one is
     /// invalid: its problem is shown and selected, and nothing changes, as for a change of separator.
-    private func mayChooseType(giving bundle: (any LanguageBundle)?) -> Bool {
+    private func mayChooseType(_ id: String, giving bundle: (any LanguageBundle)?) -> Bool {
+        if let list = surface as? RecordListView { return mayChooseListType(id, giving: bundle, in: list) }
         guard let recordEditor, !recordEditor.records.isEmpty,
               bundle?.recordExpander == nil || Self.recordKey(bundle) != appliedType?.key,
               let problem = recordEditor.firstProblem else { return true }
@@ -647,8 +706,21 @@ public final class DocumentWindowController: NSWindowController {
     /// fewer, whose problems go; after a save during which lines moved, its lines may go past the new file's end. The
     /// lines the save wrote from expanded records (`written`), such as an invalid one's joined line, are checked again;
     /// the other lines changed were checked when they changed.
+    ///
+    /// After a save whose file reads into other rows than the document had (`Document.rowsMovedBySave`), such as when
+    /// a quote typed in one row closes one left open before it: expanded records move with their rows, those of rows
+    /// joined or split go (what they held was saved, or is in the document's new row), every row is checked again, and
+    /// undo, whose steps name rows by number, is cleared with a notice.
     private func linesSaved(writtenFromRecords written: [Int]) {
         guard !isClosed, let list = surface as? RecordListView, let lines = source.lines else { return }
+        if let move = source.rowsMovedBySave {
+            list.replaceLines(lines, edits: source.lineEdits, moving: move)
+            clearListUndo(notice: "Undo isn't available because saving changed where rows end, as a quote now opens "
+                          + "or closes elsewhere.")
+            checkEveryRow(in: list)
+            if source.isPlainviewDraft { synchronizeWindowTitleWithDocumentName() }
+            return
+        }
         list.replaceLines(lines, edits: source.lineEdits)
         let count = source.lineEdits.count(in: lines)
         let removed = lineProblems.count { $0.line >= count }
@@ -698,7 +770,8 @@ public final class DocumentWindowController: NSWindowController {
     /// Checks every line of the record list in the background, showing problems as they are found.
     func checkLines(_ lines: LineList) {
         validation?.cancel()
-        guard let expander = typeBundle?.recordExpander, let list = surface as? RecordListView else {
+        // With the list's expander, which keeps the type its rows were found with until they are found again.
+        guard typeBundle?.recordExpander != nil, let list = surface as? RecordListView, let expander = list.expander else {
             status.isChecking = false
             return
         }
@@ -706,12 +779,20 @@ public final class DocumentWindowController: NSWindowController {
         let checker = LineChecker(expander: expander)
         // The document as it is now: lines changed later are checked again as they change (`recheck(lines:)`).
         let edits = source.lineEdits
+        let document = LineDocument(lines: lines, edits: edits)
+        // Rows after the first are checked against the header's context, such as CSV's field count; JSONL has none.
+        let hasHeader = list.recordContext != nil
+        let header: @Sendable (LineDocument) -> RecordContext = { document in
+            guard hasHeader, document.count > 0 else { return RecordContext.none }
+            return expander.context(forHeader: document.text(ofLine: 0))
+        }
         validation = Task { [weak self, weak list] in
             // Only the newest result matters. The final one is yielded last, so it is never dropped.
             let results = AsyncStream<(LineChecker.Result, isFinal: Bool)>(bufferingPolicy: .bufferingNewest(1)) { continuation in
                 let work = Task.detached(priority: .utility) {
-                    let document = LineDocument(lines: lines, edits: edits)
-                    let final = checker.check(document, isCancelled: { Task.isCancelled }) { continuation.yield(($0, false)) }
+                    let final = checker.check(document, header: header, isCancelled: { Task.isCancelled }) {
+                        continuation.yield(($0, false))
+                    }
                     if !Task.isCancelled { continuation.yield((final, true)) }
                     continuation.finish()
                 }
@@ -719,7 +800,7 @@ public final class DocumentWindowController: NSWindowController {
             }
             for await (result, isFinal) in results {
                 guard let self, let list, !Task.isCancelled, surface === list else { return }
-                show(result, in: list)
+                show(result, in: list, checked: document)
                 if isFinal { status.isChecking = false }
             }
         }
@@ -728,16 +809,22 @@ public final class DocumentWindowController: NSWindowController {
     /// The record list's checking, while it is the surface.
     var checkingForTesting: Task<Void, Never>? { surface is RecordListView ? validation : nil }
 
-    /// Shows a result of checking the record list's lines, as if it had just arrived.
-    func showForTesting(_ result: LineChecker.Result) {
-        if let list = surface as? RecordListView { show(result, in: list) }
+    /// Shows a result of checking the record list's lines, as if it had just arrived, from a check of `checked`.
+    func showForTesting(_ result: LineChecker.Result, checked: LineDocument? = nil) {
+        if let list = surface as? RecordListView { show(result, in: list, checked: checked) }
     }
 
     /// Shows problems found, without those on lines the list no longer has, as after a save of a file another program
-    /// changed while the check ran.
-    func show(_ result: LineChecker.Result, in list: RecordListView) {
+    /// changed while the check ran. In row mode, problems found in `checked`, the document as it was when the check
+    /// started, name its file lines: they are moved to the file lines their rows start on now, as a row changed since
+    /// may hold more or fewer line breaks. Rows don't move while a check runs: deleting or adding rows starts another.
+    func show(_ result: LineChecker.Result, in list: RecordListView, checked: LineDocument? = nil) {
         let count = source.lineEdits.count(in: list.lines)
         var result = result
+        if let checked, checked.lines.scanner != nil, list.lines.scanner != nil,
+           checked.lines != list.lines || checked.edits != list.edits {
+            result.problems = LineMove().move(result.problems, from: FileLineIndex(checked), to: list.fileLines).problems
+        }
         if let last = result.problems.last, last.line >= count {
             for problem in result.problems where problem.line >= count {
                 if problem.diagnostic.severity == .error { result.errors -= 1 } else { result.warnings -= 1 }
@@ -761,7 +848,8 @@ public final class DocumentWindowController: NSWindowController {
     /// A blank line gets the blank line warning when a record follows it, as in the check of the file. Only the changed
     /// lines are checked: blank lines before one that became blank or stopped being so keep what the check found.
     func recheck(lines changed: [Int]) {
-        guard !changed.isEmpty, let expander = typeBundle?.recordExpander, let list = surface as? RecordListView,
+        guard !changed.isEmpty, typeBundle?.recordExpander != nil, let list = surface as? RecordListView,
+              let expander = list.expander,
               let lines = source.lines else { return }
         recheckedLines.formUnion(changed)
         // Until the check has counted, its result brings these in (`show(_:in:)`).
@@ -770,18 +858,14 @@ public final class DocumentWindowController: NSWindowController {
         var count = total
         var byLine = list.problems
         let lineCount = min(source.lineEdits.count(in: lines), source.lineEdits.count(in: list.lines))
+        let checker = LineChecker(expander: expander)
+        let document = LineDocument(lines: lines, edits: source.lineEdits)
+        // The list's file lines, when it shows this document, as it does but while a save or a scan catches up.
+        let index = list.lines == lines && list.edits == source.lineEdits ? list.fileLines : nil
         for line in changed where line < lineCount {
-            let text = source.lineEdits.text(ofLine: line, in: lines)
-            let diagnostics = if LineChecker.isBlank(text) {
-                expander.blankLineWarning.flatMap { warning in
-                    recordFollows(line, in: lines) ? [LineChecker.blankLineProblem(text, warning: warning)] : nil
-                } ?? []
-            } else {
-                expander.validate(text)
-            }
-            let found = diagnostics.map {
-                LineProblem(line: line, diagnostic: Diagnostic(range: $0.range, severity: $0.severity,
-                                                               message: "Line \(line + 1): \($0.message)"))
+            // As the check of the file finds them, against the header's context.
+            let found = checker.problems(inLine: line, of: document, header: listHeader, index: index) {
+                recordFollows(line, in: document, checker: checker)
             }
             // The problems are in line order.
             var start = 0, end = problems.count
@@ -800,16 +884,16 @@ public final class DocumentWindowController: NSWindowController {
         status.totalProblems = max(0, count)
     }
 
-    /// Whether a line that isn't blank comes after `line`, as the document has them now, or the lines found so far end
-    /// before the file does.
-    private func recordFollows(_ line: Int, in lines: LineList) -> Bool {
+    /// Whether a line that isn't blank, as the bundle says, comes after `line` in `document`, or the lines found so far
+    /// end before the file does.
+    private func recordFollows(_ line: Int, in document: LineDocument, checker: LineChecker) -> Bool {
         var next = line + 1
-        let count = source.lineEdits.count(in: lines)
+        let count = document.count
         while next < count {
-            if !LineChecker.isBlank(source.lineEdits.text(ofLine: next, in: lines)) { return true }
+            if !checker.isBlank(line: next, of: document) { return true }
             next += 1
         }
-        return !lines.isComplete
+        return !document.lines.isComplete
     }
 
     func show(_ diagnostics: [Diagnostic]) {
@@ -845,7 +929,9 @@ public final class DocumentWindowController: NSWindowController {
     func format() async {
         if surface is RecordListView {
             guard let expander = typeBundle?.recordExpander else { return }
-            await changeEveryLine(actionName: "Format") { try expander.collapse($0) }
+            // Rows as the bundle formats them, such as CSV's with quotes only where needed; JSONL's are collapsed.
+            await changeEveryLine(actionName: "Format", isBlank: { expander.isBlankRow($0) },
+                                  change: { try expander.formatRow($0) })
             return
         }
         guard let formatter = bundle?.formatter else { return }
@@ -931,9 +1017,11 @@ public final class DocumentWindowController: NSWindowController {
             return canChangeLines(in: list) && list.expander != nil && window?.attachedSheet == nil
                 && (window?.firstResponder as? NSTextView)?.isFieldEditor != true
         case #selector(goToLine(_:)): return window?.attachedSheet == nil
-        case #selector(chooseSeparator(_:)), #selector(chooseOtherSeparator(_:)), #selector(toggleFirstRowIsHeader(_:)),
-             #selector(convertSeparator(_:)):
-            return false
+        // A separator finds rows again, and Convert rewrites them, once every row is found; the header only relabels.
+        case #selector(chooseSeparator(_:)), #selector(chooseOtherSeparator(_:)), #selector(convertSeparator(_:)):
+            return separatorChoice != nil && canChangeLines(in: list) && !isSavingToRescan && window?.attachedSheet == nil
+        case #selector(toggleFirstRowIsHeader(_:)):
+            return separatorChoice != nil && lineWork == nil && window?.attachedSheet == nil
         default: return true
         }
     }
@@ -951,7 +1039,8 @@ public final class DocumentWindowController: NSWindowController {
     /// where expanded records take more than one line. Past the end, the last line.
     func go(toLine number: Int) {
         if let list = surface as? RecordListView {
-            list.select(line: number - 1)
+            // The row holding the line, for rows that span lines, such as CSV's.
+            list.select(fileLine: number - 1)
             window?.makeFirstResponder(list.focusView)
             return
         }
@@ -990,7 +1079,8 @@ public final class DocumentWindowController: NSWindowController {
     private func refreshPosition() {
         if let list = surface as? RecordListView {
             status.position = nil
-            status.line = list.selectedLine.map { $0 + 1 }
+            // The file line the row starts on: the row itself without a scanner.
+            status.line = list.selectedLine.map { list.fileLine(ofLine: $0) + 1 }
             return
         }
         status.line = nil

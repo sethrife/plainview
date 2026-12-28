@@ -36,6 +36,12 @@ struct CSVTokenizer: Tokenizer {
         return tokens
     }
 
+    /// A row of the record list: colored as the header only when it is the first row and the first row is the header.
+    func tokens(inRow row: String, isFirst: Bool) -> [Token] {
+        guard firstRowIsHeader, !isFirst else { return tokens(in: row, expanded: []) }
+        return CSVTokenizer(parser: parser, firstRowIsHeader: false).tokens(in: row, expanded: [])
+    }
+
     private func rowTokens(_ row: CSVParser.Row, _ units: [UInt16], isHeader: Bool) -> [Token] {
         guard !row.isBlank else { return [] }
         let unclosed = Set(row.problems.filter { $0.severity == .error }.map(\.range.location))

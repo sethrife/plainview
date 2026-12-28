@@ -82,8 +82,8 @@ func reportsTheFirstError(text: String, location: Int) throws {
     let pieces = ["{", "}", "[", "]", ",", ":", "\"a\"", "\"b\"", "1", "-2.5e3", "true", "null", " ", "\n"]
     for _ in 0..<20000 {
         let text = (0..<Int.random(in: 1...9)).map { _ in pieces.randomElement()! }.joined()
-        // Foundation accepts a trailing comma in arrays. Strict JSON does not.
-        if text.contains(/,\s*\]/) { continue }
+        // Foundation accepts a trailing comma in arrays and objects. Strict JSON does not.
+        if text.contains(/,\s*[\]\}]/) { continue }
         let valid = (try? JSONSerialization.jsonObject(with: Data(text.utf8), options: .fragmentsAllowed)) != nil
         let ours = (try? JSONReader.read(text)) != nil
         #expect(ours == valid, "\(text)")

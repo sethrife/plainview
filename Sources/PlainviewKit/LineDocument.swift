@@ -1,4 +1,7 @@
 /// A document's lines as they are now: the file's lines read through its changes.
+///
+/// File lines read the spans of the lists rows come from, as those lists' scanners found them: keep rows of a list
+/// scanned with another scanner out of `edits`, such as after a separator change (see `LineEdits`).
 public struct LineDocument: Sendable {
     public let lines: LineList
     public let edits: LineEdits
@@ -48,6 +51,62 @@ public struct LineDocument: Sendable {
             }
         }
         return digest
+    }
+
+    /// The file line, from 0, where a row starts in the document as it would be saved: the rows before it, and the line
+    /// breaks inside them, from the spans of the lists they read (`LineList.extraLines(inRows:)`) or counted in new text
+    /// (`LineBreakCount`). Past the last row, where it would start. Without a scanner, the row itself.
+    ///
+    /// Walks every change, and the text of those before the row: for one lookup. For many, such as every problem of
+    /// a check, the gutter or Go to Line, make a `FileLineIndex` once per version of the document and ask it.
+    public func fileLine(ofLine line: Int) -> Int {
+        guard lines.scanner != nil else { return line }   // a lone CR in a JSONL line doesn't end it
+        var rows = 0
+        var extra = 0
+        for segment in edits.segments(in: lines) {
+            switch segment {
+            case .lines(let list, let range):
+                if line < rows + range.count {
+                    return line + extra + list.extraLines(inRows: range.lowerBound..<range.lowerBound + (line - rows))
+                }
+                extra += list.extraLines(inRows: range)
+                rows += range.count
+            case .text(let text, _):
+                if line == rows { return line + extra }
+                extra += LineBreakCount.in(text)
+                rows += 1
+            }
+        }
+        return line + extra
+    }
+
+    /// The row holding a file line, from 0, in the document as it would be saved; past the end, the row it would be.
+    /// Without a scanner, the line itself.
+    ///
+    /// The slow reference: it walks every change on each call (O(changes)), and tests check `FileLineIndex` against
+    /// it. App code should use a `FileLineIndex`.
+    public func line(containingFileLine fileLine: Int) -> Int {
+        guard lines.scanner != nil else { return fileLine }
+        var rows = 0
+        var lineAtRows = 0   // the file line where row `rows` starts
+        for segment in edits.segments(in: lines) {
+            switch segment {
+            case .lines(let list, let range):
+                let first = list.fileLine(ofRow: range.lowerBound)
+                let after = list.fileLine(ofRow: range.upperBound)   // where the next segment starts, in `list`
+                if fileLine < lineAtRows + (after - first) {
+                    return rows + list.row(containingFileLine: first + (fileLine - lineAtRows)) - range.lowerBound
+                }
+                lineAtRows += after - first
+                rows += range.count
+            case .text(let text, _):
+                let lines = LineBreakCount.in(text) + 1
+                if fileLine < lineAtRows + lines { return rows }
+                lineAtRows += lines
+                rows += 1
+            }
+        }
+        return rows + (fileLine - lineAtRows)
     }
 
     /// Whether the document written out ends with a line break, as `LineFileWriter` writes it, for a complete list:

@@ -6,14 +6,14 @@ import PlainviewKit
 @MainActor
 public final class ExpandedRecordView: NSView, NSTextViewDelegate {
     /// The record's line, zero-based: the document's line, which moves when lines before it are deleted or added
-    /// (`RecordListView.move(_:edits:)`). Its VoiceOver label and its problem name it.
-    public internal(set) var line: Int {
-        didSet {
-            guard line != oldValue else { return }
-            setAccessibilityLabel("Record on line \(line + 1)")
-            problem = problem.map { LineProblem(line: oldValue, diagnostic: $0).moved(to: line).diagnostic }
-        }
-    }
+    /// (`RecordListView.move(_:edits:)`, through `move(toLine:fileLine:)`).
+    public private(set) var line: Int
+    /// The file line, zero-based, where the record's row starts: its line, except in row mode, where rows before it
+    /// may span several file lines. Its VoiceOver label and its problem name it.
+    public private(set) var fileLine: Int
+    /// What the record was expanded with, from the rest of the file, such as CSV's header labels, with its original
+    /// row: collapsing and checking it use this.
+    public internal(set) var context: RecordContext
     /// The line as it was when the record was expanded: its text in the file, or its change. After a save, the
     /// line as saved (`RecordListView.replaceLines(_:edits:)`).
     public internal(set) var original: String
@@ -25,7 +25,7 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
     /// The text the record was expanded with, and the line it was expanded from, kept across saves. Nil for a record
     /// that came back changed, as from undo, whose line before is not known.
     public private(set) var opened: (text: String, line: String)?
-    /// The record's first problem, named with its line ("Line 4: …"), or nil when it has none.
+    /// The record's first problem, named with the file line its row starts on ("Line 4: …"), or nil when it has none.
     public internal(set) var problem: Diagnostic?
     private let ownUndo = BlockableUndoManager()
     private var focusObservation: NSKeyValueObservation?
@@ -50,8 +50,11 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
         set { (editor.textView as? RecordTextView)?.onFind = newValue }
     }
 
-    init(line: Int, original: String, text: String, isChanged: Bool, grammar: Grammar?, font: NSFont, indentWidth: Int?) {
+    init(line: Int, fileLine: Int? = nil, original: String, text: String, isChanged: Bool, context: RecordContext = .none,
+         grammar: Grammar?, tokenizer: (any Tokenizer)? = nil, font: NSFont, indentWidth: Int?) {
         self.line = line
+        self.fileLine = fileLine ?? line
+        self.context = context
         self.original = original
         self.isChanged = isChanged
         opened = isChanged ? nil : (text, original)
@@ -64,6 +67,14 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
         editor.controller.indentWidth = indentWidth
         // The gutter keeps its collapse controls and problem dots, without numbers: the list's row has the line's.
         editor.controller.lineLabel = { _ in nil }
+        // Colored as one expanded record by a tokenizer, for a type without a grammar, such as CSV, now or once the
+        // list gets one.
+        if grammar == nil {
+            editor.controller.expandedRanges = { [weak textView] in
+                [NSRange(location: 0, length: (textView?.string as NSString?)?.length ?? 0)]
+            }
+            if let tokenizer { editor.controller.tokenizer = tokenizer }
+        }
         // The gutter redraws on the controller's changes; collapsing a part also changes the record's height.
         let redrawGutter = editor.controller.onChange
         editor.controller.onChange = { [weak self] in
@@ -79,7 +90,20 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
         layer?.borderWidth = 1
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
-        setAccessibilityLabel("Record on line \(line + 1)")
+        setAccessibilityLabel("Record on line \(self.fileLine + 1)")
+    }
+
+    /// Moves the record to another line, whose row starts on `fileLine`, as when lines before it are deleted or added,
+    /// or change how many file lines they span. Its problem's file line moves as far as its row's start did.
+    func move(toLine line: Int, fileLine: Int) {
+        guard line != self.line || fileLine != self.fileLine else { return }
+        let old = (line: self.line, fileLine: self.fileLine)
+        self.line = line
+        self.fileLine = fileLine
+        if fileLine != old.fileLine { setAccessibilityLabel("Record on line \(fileLine + 1)") }
+        problem = problem.map {
+            LineProblem(line: old.line, diagnostic: $0).moved(to: line, fileLine: old.fileLine, newFileLine: fileLine).diagnostic
+        }
     }
 
     @available(*, unavailable)

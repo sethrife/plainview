@@ -52,6 +52,14 @@ public struct CSVLanguage: LanguageBundle, SeparatorChoice {
         }
         return try CSVRewriter.rewrite(text, reading: parser, writing: CSVParser(separator: separator), keepsBlankRows: true)
     }
+
+    public func convertingRow(_ row: String, to separator: Character) throws -> String {
+        guard CSVParser.isUsableSeparator(separator) else {
+            throw Diagnostic(range: NSRange(location: 0, length: 0), message: Self.unusableSeparator)
+        }
+        return try CSVRewriter.rewrite(row, reading: parser, writing: CSVParser(separator: separator),
+                                       keepsBlankRows: true, namesLines: false)
+    }
 }
 
 /// Problems in every row: unclosed quotes, stray quotes, rows whose field count isn't the header's, blank rows before
@@ -93,7 +101,7 @@ struct CSVValidator: TextValidator {
             if let headerCount, index > 0, row.fields.count != headerCount {
                 let count = row.fields.count
                 add(Diagnostic(range: row.range, severity: .warning,
-                               message: "Row has \(count) field\(count == 1 ? "" : "s"); the header has \(headerCount)."))
+                               message: CSVRecordExpander.fieldCountMessage(count, header: headerCount)))
             }
         }
         return found
@@ -114,12 +122,15 @@ enum CSVRewriter {
     /// its own line ending, such as CRLF between rows of a file whose quoted values hold LF, so a last row without one
     /// gets none; a blank row left out takes its ending with it. Throws the first unclosed quote, or the first value
     /// whose written form would read back as an unclosed quote, naming its line.
-    static func rewrite(_ text: String, reading: CSVParser, writing: CSVParser, keepsBlankRows: Bool) throws -> String {
+    /// `namesLines` false leaves the line out of a problem's message, for one row of the record list, which names it.
+    static func rewrite(_ text: String, reading: CSVParser, writing: CSVParser, keepsBlankRows: Bool,
+                        namesLines: Bool = true) throws -> String {
         let rows = reading.rows(in: text)
         let string = text as NSString
-        let lineIndex = LineIndex(text)
+        let lineIndex = namesLines ? LineIndex(text) : nil
         func problem(at range: NSRange, _ message: String) -> Diagnostic {
-            Diagnostic(range: range, message: "Line \(lineIndex.line(at: range.location) + 1): \(message)")
+            guard let lineIndex else { return Diagnostic(range: range, message: message) }
+            return Diagnostic(range: range, message: "Line \(lineIndex.line(at: range.location) + 1): \(message)")
         }
         func ending(of row: CSVParser.Row) -> String {
             let end = NSMaxRange(row.range)

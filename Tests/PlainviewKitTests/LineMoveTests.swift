@@ -75,3 +75,77 @@ struct LineMoveTests {
         }
     }
 }
+
+/// Moving problems in row mode (`LineMove.move(_:from:to:)`) against file lines worked out again from the documents.
+struct RowModeMoveFuzzTests {
+    /// A seeded generator, so a failure repeats.
+    struct Generator {
+        var state: UInt64
+        mutating func next(_ bound: Int) -> Int {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return Int((state >> 33) % UInt64(bound))
+        }
+    }
+
+    /// A row for `BackslashScanner`: up to two line breaks, `\n` or `\r\n`, each after a backslash.
+    func row(_ generator: inout Generator) -> String {
+        var text = "r\(generator.next(100))"
+        for _ in 0..<generator.next(3) { text += "\\" + (generator.next(2) == 0 ? "\n" : "\r\n") + "x\(generator.next(10))" }
+        return text
+    }
+
+    @Test func movedProblemsNameTheFileLinesOfTheDocumentAfter() throws {
+        var generator = Generator(state: 12345)
+        for _ in 0..<400 {
+            let count = 1 + generator.next(12)
+            let text = (0..<count).map { _ in row(&generator) }.joined(separator: "\n") + (generator.next(2) == 0 ? "\n" : "")
+            var list = LineList(file: try LineFile(data: Data(text.utf8)), scanner: BackslashScanner())
+            list.scanAll()
+            var edits = LineEdits()
+            for _ in 0..<generator.next(3) where list.count > 0 {
+                edits.set(line: generator.next(list.count), to: row(&generator), mayHoldLineBreaks: true)
+            }
+            let beforeDocument = LineDocument(lines: list, edits: edits)
+            let before = FileLineIndex(beforeDocument)
+            let rows = edits.count(in: list)
+            // One problem per row, `offsets[row]` line breaks into it.
+            var offsets: [Int] = []
+            var problems: [LineProblem] = []
+            for row in 0..<rows {
+                let offset = generator.next(LineBreakCount.in(beforeDocument.text(ofLine: row)) + 1)
+                offsets.append(offset)
+                #expect(before.fileLine(ofLine: row) == beforeDocument.fileLine(ofLine: row))
+                problems.append(LineProblem(line: row, diagnostic: Diagnostic(range: NSRange(), severity: .warning,
+                    message: "Line \(before.fileLine(ofLine: row) + offset + 1): P\(row)")))
+            }
+            // One range removed and one added.
+            var removed: [Range<Int>] = []
+            if rows > 0, generator.next(3) > 0 {
+                let start = generator.next(rows)
+                removed = [start..<start + 1 + generator.next(rows - start)]
+            }
+            var after = edits
+            for range in removed.reversed() { after.delete(range) }
+            var inserted: [Range<Int>] = []
+            if generator.next(3) > 0 {
+                let at = generator.next(after.count(in: list) + 1)
+                let added = 1 + generator.next(3)
+                inserted = [at..<at + added]
+                after.insert((0..<added).map { _ in row(&generator) }, at: at, mayHoldLineBreaks: true)
+            }
+            let afterDocument = LineDocument(lines: list, edits: after)
+            let afterIndex = FileLineIndex(afterDocument)
+            let move = LineMove(removed: removed, inserted: inserted)
+            for problem in move.move(problems, from: before, to: afterIndex).problems {
+                let name = try #require(problem.diagnostic.message.split(separator: "P").last)
+                let old = try #require(Int(name))
+                #expect(move.line(for: old) == problem.line)
+                let fileLine = afterDocument.fileLine(ofLine: problem.line)
+                #expect(afterIndex.fileLine(ofLine: problem.line) == fileLine)
+                #expect(problem.diagnostic.message == "Line \(fileLine + offsets[old] + 1): P\(old)",
+                        "\(text.debugDescription) removed \(removed) inserted \(inserted)")
+                #expect(afterIndex.line(containingFileLine: fileLine + offsets[old]) == problem.line)
+            }
+        }
+    }
+}

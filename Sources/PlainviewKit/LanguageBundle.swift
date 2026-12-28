@@ -24,9 +24,11 @@ extension LanguageBundle {
     public var tokenizer: (any Tokenizer)? { nil }
     public var separatorChoice: (any SeparatorChoice)? { nil }
 
-    /// Whether large files of this type open as a record list. Records that can span lines, such as CSV rows, need a
-    /// scan that follows quotes, which the list doesn't have yet.
-    public var canUseRecordList: Bool { recordExpander != nil && recordFinder == nil }
+    /// Whether large files of this type open as a record list: records on one line each, or records that can span
+    /// lines, such as CSV rows, found in the file's bytes by the finder's row scanner (`RecordFinder.rowScanner`).
+    public var canUseRecordList: Bool {
+        recordExpander != nil && (recordFinder == nil || recordFinder?.rowScanner != nil)
+    }
 }
 
 public struct BundleInfo: Sendable, Hashable, Identifiable {
@@ -98,6 +100,17 @@ public protocol RecordExpander: Sendable {
     /// How many spaces at the start of a line right after an expanded record mark it as continuing the record, such as
     /// CSV's value column. `record` is the expanded text. Nil: no line continues a record.
     func continuationIndent(context: RecordContext, record: String) -> Int?
+    /// Problems in one collapsed row, as the record list checks it, with the header's context (`.none` for the header
+    /// itself, or when there is no header). Ranges are in `row`.
+    func checkRow(_ row: String, context: RecordContext) -> [Diagnostic]
+    /// Whether a row holds no record: it isn't checked, has no ▸, and Format drops it.
+    func isBlankRow(_ text: String) -> Bool
+    /// The text of a row added to type a record in, such as CSV's empty fields under each label.
+    func emptyRecord(context: RecordContext) -> String
+    /// A row as the record list's Format writes it, such as CSV's with quotes only where needed. Throws a `Diagnostic`
+    /// with a range in `row`, its message naming no line. The default collapses the row (`collapse(_:)`), which for
+    /// JSONL writes it compactly.
+    func formatRow(_ row: String) throws -> String
 }
 
 extension RecordExpander {
@@ -110,6 +123,10 @@ extension RecordExpander {
     public func validate(_ text: String, context: RecordContext) -> [Diagnostic] { validate(text) }
     public var editsAtEdgesJoin: Bool { false }
     public func continuationIndent(context: RecordContext, record: String) -> Int? { nil }
+    public func checkRow(_ row: String, context: RecordContext) -> [Diagnostic] { validate(row) }
+    public func isBlankRow(_ text: String) -> Bool { LineChecker.isBlank(text) }
+    public func emptyRecord(context: RecordContext) -> String { "" }
+    public func formatRow(_ row: String) throws -> String { try collapse(row) }
 }
 
 /// What a record needs from the rest of the file, kept with it while it is expanded.
@@ -118,10 +135,14 @@ public struct RecordContext: Sendable, Equatable {
     public var labels: [String]?
     /// The record as it was before expanding, so parts left unchanged can be kept as written.
     public var original: String?
+    /// The line break to write inside a changed value that holds one, such as the file's own CRLF in the record list.
+    /// Values left unchanged keep the breaks they had.
+    public var lineBreak: String
 
-    public init(labels: [String]? = nil, original: String? = nil) {
+    public init(labels: [String]? = nil, original: String? = nil, lineBreak: String = "\n") {
         self.labels = labels
         self.original = original
+        self.lineBreak = lineBreak
     }
 
     public static let none = RecordContext()
@@ -139,6 +160,8 @@ public protocol RecordFinder: Sendable {
     /// quote that's never closed, which an edit further on could close. Without that, an edit can't move a start
     /// before it, so starts can be found again from the last one before an edit.
     func scanRecordStarts(in text: NSString, range: NSRange, limit: Int) -> RecordScan
+    /// Finds rows in a file's bytes for the record list, or nil when the list can't show this format.
+    var rowScanner: (any RowScanner)? { get }
 }
 
 extension RecordFinder {
@@ -146,6 +169,8 @@ extension RecordFinder {
     public func scanRecordStarts(in text: NSString, range: NSRange, limit: Int) -> RecordScan {
         RecordScan(starts: recordStarts(in: text, range: range, limit: limit), readsPastEnds: true)
     }
+
+    public var rowScanner: (any RowScanner)? { nil }
 }
 
 /// Where records start, from `RecordFinder.scanRecordStarts(in:range:limit:)`.
@@ -165,6 +190,13 @@ public protocol Tokenizer: Sendable {
     /// Tokens for the whole of `text`, sorted by location and never overlapping. `expanded` are the ranges of
     /// expanded records, sorted, colored as expanded records.
     func tokens(in text: String, expanded: [NSRange]) -> [Token]
+    /// Tokens for one row of a record list, on its own: `isFirst` when it is the document's first row, such as a CSV
+    /// header, which may be colored otherwise. The default colors it as `tokens(in:expanded:)` colors a whole text.
+    func tokens(inRow row: String, isFirst: Bool) -> [Token]
+}
+
+extension Tokenizer {
+    public func tokens(inRow row: String, isFirst: Bool) -> [Token] { tokens(in: row, expanded: []) }
 }
 
 /// A file type whose fields are split by a separator the user can choose, such as CSV.
@@ -183,6 +215,9 @@ public protocol SeparatorChoice: Sendable {
     /// `text` with every row written with `separator` instead, quoting only what needs it.
     /// Throws a `Diagnostic` for the first quote that's never closed, or for a separator that can't split fields.
     func converting(_ text: String, to separator: Character) throws -> String
+    /// One row, as the record list holds it, written with `separator` instead, as `converting(_:to:)` writes it: an
+    /// empty row stays empty. Throws a `Diagnostic` with a range in `row` whose message names no line.
+    func convertingRow(_ row: String, to separator: Character) throws -> String
 }
 
 /// An action such as Minify. `run` throws a `Diagnostic` when the text is invalid.
