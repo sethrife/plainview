@@ -336,19 +336,19 @@ extension AppTests {
             #expect(text(list, 2) == "3;\"a\nb\"")
             #expect(list.lineCount == Self.rowCount - 1)
             // The new separator is kept on the file with the rows written with it, not before.
-            #expect(Document.readSeparatorSettings(from: try #require(document.fileURL))?.separator == nil)
+            #expect(SeparatorSettings.read(from: try #require(document.fileURL))?.separator == nil)
             await saved(document)
             #expect(try fileText(document) == formatted.replacingOccurrences(of: ",", with: ";"))
-            #expect(Document.readSeparatorSettings(from: try #require(document.fileURL))?.separator == ";")
+            #expect(SeparatorSettings.read(from: try #require(document.fileURL))?.separator == ";")
             document.undoManager?.undo()
             endEvent()
             #expect(window.status.separator == ",")
             #expect(text(list, 1) == "1,one")
             #expect(list.lineCount == Self.rowCount - 1)
-            #expect(Document.readSeparatorSettings(from: try #require(document.fileURL))?.separator == ";")
+            #expect(SeparatorSettings.read(from: try #require(document.fileURL))?.separator == ";")
             await saved(document)
             #expect(try fileText(document) == formatted)
-            #expect(Document.readSeparatorSettings(from: try #require(document.fileURL))?.separator == nil)
+            #expect(SeparatorSettings.read(from: try #require(document.fileURL))?.separator == nil)
             document.undoManager?.redo()
             endEvent()
             #expect(window.status.separator == ";")
@@ -377,7 +377,7 @@ extension AppTests {
             #expect(document.lineEdits.isEmpty)
             #expect(list.selectedLine == 7)
             #expect(document.problem == .notice("Line 9: This quote is never closed."))
-            #expect(Document.readSeparatorSettings(from: try #require(document.fileURL)) == nil)
+            #expect(SeparatorSettings.read(from: try #require(document.fileURL)) == nil)
         }
 
         @Test func convertKeepsUnsavedChangesAndExpandedRecords() async throws {

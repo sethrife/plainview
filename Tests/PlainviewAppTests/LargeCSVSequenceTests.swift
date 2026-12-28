@@ -526,14 +526,14 @@ extension AppTests.LargeCSVSequenceTests {
         _ = await waitUntil { !document.hasUnautosavedChanges }
         await settle(window, list)
         #expect(try String(contentsOf: try #require(document.fileURL), encoding: .utf8) == original)
-        #expect(Document.readSeparatorSettings(from: try #require(document.fileURL))?.separator != ";")
+        #expect(SeparatorSettings.read(from: try #require(document.fileURL))?.separator != ";")
         try check(document, window, list, "after convert undo during save")
         document.undoManager?.redo()
         await settle(window, list)
         await saved(document)
         await settle(window, list)
         try check(document, window, list, "after redo")
-        #expect(Document.readSeparatorSettings(from: try #require(document.fileURL))?.separator == ";")
+        #expect(SeparatorSettings.read(from: try #require(document.fileURL))?.separator == ";")
     }
 }
 
@@ -761,7 +761,7 @@ extension AppTests.LargeCSVSequenceTests {
         document.close()
         await running.value
         #expect(try String(contentsOf: try #require(document.fileURL), encoding: .utf8) == original)
-        #expect(Document.readSeparatorSettings(from: try #require(document.fileURL))?.separator != ";")
+        #expect(SeparatorSettings.read(from: try #require(document.fileURL))?.separator != ";")
     }
 
     @Test func aSeparatorChangeAndItsUndoLeaveNoEditedMark() async throws {

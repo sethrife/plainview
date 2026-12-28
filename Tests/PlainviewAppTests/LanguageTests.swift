@@ -279,7 +279,7 @@ extension AppTests {
             window.setSeparator("|")
             #expect(window.status.separator == "|")
             let url = try #require(document.fileURL)
-            #expect(Document.readSeparatorSettings(from: url)?.separator == "|")
+            #expect(SeparatorSettings.read(from: url)?.separator == "|")
             let reopened = try Document(contentsOf: url, ofType: "public.data")
             #expect(reopened.bundle?.separatorChoice?.separator == "|")
         }
@@ -288,7 +288,7 @@ extension AppTests {
             let (document, window) = try open("a,b\n1,2\n", name: "header.csv")
             window.toggleFirstRowIsHeader(nil)
             #expect(document.bundle?.separatorChoice?.firstRowIsHeader == false)
-            #expect(Document.readSeparatorSettings(from: try #require(document.fileURL))?.firstRowIsHeader == false)
+            #expect(SeparatorSettings.read(from: try #require(document.fileURL))?.firstRowIsHeader == false)
             window.surface.textView.undoManager?.undo()
             #expect(document.bundle?.separatorChoice?.firstRowIsHeader == true)
         }
@@ -335,7 +335,7 @@ extension AppTests {
             await withCheckedContinuation { done in document.saveNow { done.resume() } }
             let url = try #require(document.fileURL)
             #expect(try String(contentsOf: url, encoding: .utf8) == "xa,b\n1,2\n")
-            #expect(Document.readSeparatorSettings(from: url)?.separator == ";")
+            #expect(SeparatorSettings.read(from: url)?.separator == ";")
         }
 
         @Test func formatRewritesCSV() async throws {
@@ -402,13 +402,13 @@ extension AppTests {
             endEvent()
             #expect(window.surface.textView.string == "a;b\n1;2\n3;4\n")
             #expect(window.status.separator == ";")
-            #expect(Document.readSeparatorSettings(from: try #require(document.fileURL))?.separator == ";")
+            #expect(SeparatorSettings.read(from: try #require(document.fileURL))?.separator == ";")
             let undo = try #require(window.surface.textView.undoManager)
             undo.undo()
             endEvent()
             #expect(window.surface.textView.string == "a,b\na: 1\nb: 2\n3,4\n")
             #expect(window.status.separator == ",")
-            #expect(Document.readSeparatorSettings(from: try #require(document.fileURL)) == nil)
+            #expect(SeparatorSettings.read(from: try #require(document.fileURL)) == nil)
             undo.redo()
             endEvent()
             #expect(window.surface.textView.string == "a;b\n1;2\n3;4\n")
@@ -463,13 +463,13 @@ extension AppTests {
             let url = folder.appending(path: "rv5.csv")
             try Data("a;b\n1;2\n".utf8).write(to: url)
             let junk = Data(#"{"separator":"\"","firstRowIsHeader":true}"#.utf8)
-            _ = junk.withUnsafeBytes { setxattr(url.path, Document.separatorAttribute, $0.baseAddress, junk.count, 0, 0) }
+            _ = junk.withUnsafeBytes { setxattr(url.path, SeparatorSettings.attribute, $0.baseAddress, junk.count, 0, 0) }
             let document = try Document(contentsOf: url, ofType: "public.data")
             documents.append(document)
             // An unusable chosen separator: is the guess (;) used, or the default (,)?
             #expect(document.bundle?.separatorChoice?.separator == ";", "unusable chosen separator overrides the guess")
             let partial = Data(#"{"separator":"|"}"#.utf8)
-            _ = partial.withUnsafeBytes { setxattr(url.path, Document.separatorAttribute, $0.baseAddress, partial.count, 0, 0) }
+            _ = partial.withUnsafeBytes { setxattr(url.path, SeparatorSettings.attribute, $0.baseAddress, partial.count, 0, 0) }
             let second = try Document(contentsOf: url, ofType: "public.data")
             documents.append(second)
             #expect(second.bundle?.separatorChoice?.separator == "|", "attribute without firstRowIsHeader is ignored")
@@ -484,7 +484,7 @@ extension AppTests {
                 document.save(to: target, ofType: "public.data", for: .saveAsOperation) { _ in done.resume() }
             }
             #expect(document.fileURL == target)
-            #expect(Document.readSeparatorSettings(from: target) == Document.SeparatorSettings(separator: ";", firstRowIsHeader: false))
+            #expect(SeparatorSettings.read(from: target) == SeparatorSettings(separator: ";", firstRowIsHeader: false))
             try document.revert(toContentsOf: target, ofType: "public.data")
             #expect(window.status.separator == ";")
             #expect(document.bundle?.separatorChoice?.firstRowIsHeader == false)
@@ -520,7 +520,7 @@ extension AppTests {
             #expect(window.status.separator == ";")
             window.setSeparator(",")
             let url = try #require(document.fileURL)
-            #expect(Document.readSeparatorSettings(from: url)?.separator == ",")
+            #expect(SeparatorSettings.read(from: url)?.separator == ",")
             let reopened = try Document(contentsOf: url, ofType: "public.data")
             #expect(reopened.bundle?.separatorChoice?.separator == ",")
         }
@@ -603,9 +603,9 @@ extension AppTests {
             let (document, window) = try open("a;b\n1;2\n", name: "rv15.csv")
             window.toggleFirstRowIsHeader(nil)
             #expect(window.status.separator == ";")
-            #expect(Document.readSeparatorSettings(from: try #require(document.fileURL)) == Document.SeparatorSettings(separator: nil, firstRowIsHeader: false))
+            #expect(SeparatorSettings.read(from: try #require(document.fileURL)) == SeparatorSettings(separator: nil, firstRowIsHeader: false))
             window.toggleFirstRowIsHeader(nil)
-            #expect(Document.readSeparatorSettings(from: try #require(document.fileURL)) == nil)
+            #expect(SeparatorSettings.read(from: try #require(document.fileURL)) == nil)
         }
 
         @Test func undoAcrossATypeChangeNeverReexpandsUnderTheOtherType() throws {
@@ -864,12 +864,12 @@ extension AppTests {
             let url = try #require(document.fileURL)
             // Another program replaces the file, dropping its extended attributes.
             try Data("a,b\n3,4\n".utf8).write(to: url, options: .atomic)
-            #expect(Document.readSeparatorSettings(from: url) == nil)
+            #expect(SeparatorSettings.read(from: url) == nil)
             try document.revert(toContentsOf: url, ofType: "public.data")
             #expect(window.surface.textView.string == "a,b\n3,4\n")
             #expect(window.status.separator == ";")
             // A file with settings brings its own.
-            Document.writeSeparatorSettings(Document.SeparatorSettings(separator: "|"), to: url)
+            SeparatorSettings(separator: "|").write(to: url)
             try document.revert(toContentsOf: url, ofType: "public.data")
             #expect(window.status.separator == "|")
         }
@@ -921,7 +921,7 @@ extension AppTests {
             #expect(window.separatorChoice?.separator == "\t")
             #expect(window.status.separator == "\t")
             #expect(window.separatorChoice?.firstRowIsHeader == false)
-            #expect(Document.readSeparatorSettings(from: url) == Document.SeparatorSettings(separator: nil, firstRowIsHeader: false))
+            #expect(SeparatorSettings.read(from: url) == SeparatorSettings(separator: nil, firstRowIsHeader: false))
             document.chooseType("csv")
             #expect(window.separatorChoice?.separator == ",")
         }
@@ -942,7 +942,7 @@ extension AppTests {
             #expect(textView.string == expanded)
             #expect(window.status.typeID == "csv")
             #expect(window.separatorChoice?.separator == ";")
-            #expect(Document.readSeparatorSettings(from: try #require(document.fileURL))?.separator == ";")
+            #expect(SeparatorSettings.read(from: try #require(document.fileURL))?.separator == ";")
         }
 
         /// Even with no row expanded, so choosing a type by mistake doesn't lose the separator chosen.
@@ -1258,7 +1258,7 @@ extension AppTests {
             let (document, window) = try open("a,b\n1,2\n", name: "settings.csv")
             endEvent()
             window.toggleFirstRowIsHeader(nil)
-            #expect(Document.readSeparatorSettings(from: try #require(document.fileURL))?.firstRowIsHeader == false)
+            #expect(SeparatorSettings.read(from: try #require(document.fileURL))?.firstRowIsHeader == false)
             try await expectUneditedAfterEvent(document, window, .changeDone, "header")
             document.undoManager?.undo()
             try await expectUneditedAfterEvent(document, window, .changeUndone, "header undone")

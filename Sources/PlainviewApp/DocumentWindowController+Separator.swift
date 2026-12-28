@@ -79,7 +79,7 @@ extension DocumentWindowController {
     }
 
     /// Registers undo that puts back `settings`, and redo that puts back the settings as they are now.
-    private func registerSeparatorUndo(restoring settings: Document.SeparatorSettings, actionName: String) {
+    private func registerSeparatorUndo(restoring settings: SeparatorSettings, actionName: String) {
         let undo = surface is RecordListView ? source.undoManager : surface.textView.undoManager
         let current = source.separatorSettingsValue
         undo?.registerUndo(withTarget: self) { controller in
