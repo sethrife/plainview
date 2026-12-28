@@ -35,7 +35,7 @@ trap '[ -z "$mounted" ] || hdiutil detach -quiet "$mounted" || true; rm -rf "$wo
 rm -rf "$folder"
 mkdir -p "$folder"
 
-swift test
+scripts/test.sh
 OUTPUT="$work/image" VERSION="$version" SIGN_IDENTITY="$identity" scripts/build-app.sh --arch arm64 --arch x86_64
 app="$work/image/Plainview.app"
 if [ -n "$profile" ]; then

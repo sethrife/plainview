@@ -42,7 +42,7 @@ Plainview isn't notarized by Apple yet, so macOS blocks it the first time. Open 
 You need Xcode with Swift 6.2 or later. The first build downloads a few open source packages.
 
 ```bash
-swift test             # run the tests
+scripts/test.sh        # run the tests
 scripts/build-app.sh   # build build/Plainview.app
 ```
 
