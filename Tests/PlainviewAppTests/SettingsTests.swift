@@ -4,9 +4,7 @@ import PlainviewEditor
 @testable import PlainviewApp
 
 @MainActor @Test func settingsApplyAndPersist() throws {
-    let name = "plainview-tests-\(UUID().uuidString)"
-    let defaults = try #require(UserDefaults(suiteName: name))
-    defer { defaults.removePersistentDomain(forName: name) }
+    let defaults = TestDefaults()
     let settings = AppSettings(defaults: defaults)
     settings.fontSize = 20
     settings.wrapsLines = false
@@ -21,20 +19,17 @@ import PlainviewEditor
 }
 
 @MainActor @Suite(.serialized) final class WindowSizeTests {
-    let name = "plainview-tests-\(UUID().uuidString)"
-    let defaults: UserDefaults
+    let defaults = TestDefaults()
     let settings: AppSettings
     private var windows: [DocumentWindowController] = []
 
-    init() throws {
+    init() {
         _ = testController
-        defaults = try #require(UserDefaults(suiteName: name))
         settings = AppSettings(defaults: defaults)
     }
 
     isolated deinit {
         for window in windows { window.close() }
-        defaults.removePersistentDomain(forName: name)
     }
 
     func open() -> DocumentWindowController {
