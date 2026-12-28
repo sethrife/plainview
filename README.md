@@ -23,7 +23,7 @@ Plainview needs macOS 26 or later, on Apple silicon or Intel.
 
 Download the disk image from [Releases](../../releases), open it, and drag Plainview to Applications.
 
-Plainview isn't notarized by Apple yet, so macOS blocks it the first time. Open it once and close the warning, then go to System Settings > Privacy & Security and click Open Anyway.
+Plainview is notarized by Apple. The first time you open it, macOS asks whether to open an app downloaded from the internet: click Open.
 
 ## Shortcuts
 
