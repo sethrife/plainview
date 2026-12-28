@@ -34,14 +34,6 @@ extension AppTests {
             return (document, window)
         }
 
-        func waitUntil(_ condition: () -> Bool) async -> Bool {
-            for _ in 0..<400 {
-                if condition() { return true }
-                try? await Task.sleep(for: .milliseconds(5))
-            }
-            return false
-        }
-
         func command(_ id: String, _ window: DocumentWindowController) throws -> BundleCommand {
             try #require(window.bundle?.commands.first { $0.id == id })
         }

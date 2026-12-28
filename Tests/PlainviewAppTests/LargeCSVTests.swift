@@ -68,14 +68,6 @@ extension AppTests {
             try open(Data(text.utf8), name: name)
         }
 
-        func waitUntil(_ condition: () -> Bool) async -> Bool {
-            for _ in 0..<1000 {
-                if condition() { return true }
-                try? await Task.sleep(for: .milliseconds(10))
-            }
-            return false
-        }
-
         func list(_ window: DocumentWindowController) async throws -> RecordListView {
             let list = try #require(window.surface as? RecordListView)
             #expect(await waitUntil { list.lines.isComplete })

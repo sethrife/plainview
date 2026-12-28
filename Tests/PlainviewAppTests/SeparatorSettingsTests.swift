@@ -73,3 +73,15 @@ import Testing
         #expect(kept == nil)
     }
 }
+
+@MainActor @Test func otherInTheSeparatorSheetTakesOneCharacter() {
+    let sheet = SeparatorSheet(title: "Convert", button: "Convert", offersChoices: true, current: ",")
+    #expect(sheet.chosen == ";")
+    #expect(!sheet.field.isEnabled)
+    sheet.popUp.selectItem(withTitle: "Other")
+    sheet.popUp.sendAction(sheet.popUp.action, to: sheet.popUp.target)
+    #expect(sheet.field.isEnabled)
+    #expect(sheet.chosen == nil)
+    sheet.field.stringValue = "#"
+    #expect(sheet.chosen == "#")
+}
