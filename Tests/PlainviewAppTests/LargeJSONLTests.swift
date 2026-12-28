@@ -133,7 +133,7 @@ extension AppTests {
             let (_, window) = try open()
             let list = try #require(window.surface as? RecordListView)
             #expect(await waitUntil { window.status.totalProblems == 2 })
-            window.showFirstProblemForTesting()
+            window.showFirstProblem()
             #expect(list.selectedLine == 4)
             #expect(window.status.line == 5)
             #expect(window.window?.firstResponder === list.tableView)

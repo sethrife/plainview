@@ -217,7 +217,7 @@ extension AppTests {
             endEvent()
             #expect(list.problems[9]?.message == "Line 10: Row has 1 field; the header has 2.")
             #expect(window.status.diagnostics?.map(\.message) == ["Line 10: Row has 1 field; the header has 2."])
-            window.showFirstProblemForTesting()
+            window.showFirstProblem()
             #expect(list.selectedLine == 9)
         }
 
