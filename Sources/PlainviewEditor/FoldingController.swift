@@ -85,6 +85,15 @@ public final class FoldingController: NSObject {
         }
     }
 
+    /// What Find looks for: every place it is in a paragraph is highlighted, ignoring case. Nil or empty for nothing.
+    public var searchText: String? {
+        didSet {
+            guard searchText != oldValue else { return }
+            // At once, so scrolling to a match after this isn't undone by a later layout.
+            relayout(from: 0, to: textView.textStorage?.length ?? 0)
+        }
+    }
+
     private var tree: SyntaxTree?
     private var editCount = 0
     private var parseTask: Task<Void, Never>?
@@ -326,9 +335,11 @@ extension FoldingController: @MainActor NSTextContentStorageDelegate {
         guard let storage = textContentStorage.textStorage, range.length > 0 else { return nil }
         let tokens = tree?.tokens(in: range) ?? plainTokens(in: range)
         let problems = diagnostics.filter { NSIntersectionRange($0.range, range).length > 0 }
-        guard !tokens.isEmpty || !problems.isEmpty else { return nil }
+        let plain = storage.attributedSubstring(from: range)
+        let matches = searchText.map { RowText.matches(of: $0, in: plain.string) } ?? []
+        guard !tokens.isEmpty || !problems.isEmpty || !matches.isEmpty else { return nil }
 
-        let text = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: range))
+        let text = NSMutableAttributedString(attributedString: plain)
         func add(_ attributes: [NSAttributedString.Key: Any], _ target: NSRange) {
             let visible = NSIntersectionRange(target, range)
             guard visible.length > 0 else { return }
@@ -339,6 +350,7 @@ extension FoldingController: @MainActor NSTextContentStorageDelegate {
             add([.underlineStyle: NSUnderlineStyle([.thick, .patternDot]).rawValue,
                  .underlineColor: problem.severity == .error ? NSColor.systemRed : NSColor.systemOrange], problem.range)
         }
+        for match in matches { text.addAttributes(RowText.matchAttributes, range: match) }
         return NSTextParagraph(attributedString: text)
     }
 

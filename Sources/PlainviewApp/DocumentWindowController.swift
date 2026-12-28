@@ -293,11 +293,12 @@ public final class DocumentWindowController: NSWindowController {
         status.goingToLine = nil
     }
 
-    /// Settings for the text view, or just the font for the record list, whose rows never wrap
-    /// and whose hidden text view is never shown.
+    /// Settings for the text view, or for the record list the font and whether its expanded records wrap; its rows never
+    /// do, and its hidden text view is never shown.
     private func applySettings() {
         if let list = surface as? RecordListView {
             list.font = settings.font
+            list.wrapsLines = settings.wrapsLines
         } else {
             settings.apply(to: surface.textView, in: surface.scrollView)
         }
@@ -1120,6 +1121,9 @@ public final class DocumentWindowController: NSWindowController {
         }
     }
 
+    /// View > Wrap Lines, the same setting as in Settings, for every window.
+    @objc func toggleWrapLines(_ sender: Any?) { settings.wrapsLines.toggle() }
+
     /// The + button in the tab bar.
     public override func newWindowForTab(_ sender: Any?) {
         NSDocumentController.shared.newDocument(sender)
@@ -1131,6 +1135,7 @@ extension DocumentWindowController: NSToolbarItemValidation, NSMenuItemValidatio
 
     public func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(stopLineWork(_:)) { item.title = status.stopTitle }
+        if item.action == #selector(toggleWrapLines(_:)) { item.state = settings.wrapsLines ? .on : .off }
         if item.action == #selector(chooseSeparator(_:)) {
             item.state = (item.representedObject as? String)?.first.map(status.isChosen) == true ? .on : .off
         }

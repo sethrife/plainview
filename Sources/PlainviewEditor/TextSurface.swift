@@ -38,9 +38,10 @@ func makeScrollingTextView(text: String, textKit2: Bool) -> (NSScrollView, NSTex
 @MainActor public var writingToolsOffForTesting = false
 #endif
 
-/// The same, with a text view made by the caller, such as a subclass.
+/// The same, with a text view, and maybe a scroll view, made by the caller, such as subclasses.
 @MainActor
-func makeScrollingTextView(text: String, textView: NSTextView) -> (NSScrollView, NSTextView) {
+func makeScrollingTextView(text: String, textView: NSTextView,
+                           scrollView: NSScrollView = NSScrollView()) -> (NSScrollView, NSTextView) {
     #if DEBUG
     if writingToolsOffForTesting { textView.writingToolsBehavior = .none }
     #endif
@@ -58,7 +59,7 @@ func makeScrollingTextView(text: String, textView: NSTextView) -> (NSScrollView,
     textView.isVerticallyResizable = true
     textView.autoresizingMask = [.width]
     textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-    let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 700, height: 500))
+    scrollView.frame = NSRect(x: 0, y: 0, width: 700, height: 500)
     scrollView.hasVerticalScroller = true
     scrollView.documentView = textView
     textView.frame = NSRect(origin: .zero, size: scrollView.contentSize)
@@ -67,4 +68,18 @@ func makeScrollingTextView(text: String, textView: NSTextView) -> (NSScrollView,
     textView.string = text
     textView.setSelectedRange(NSRange(location: 0, length: 0))
     return (scrollView, textView)
+}
+
+/// Wraps the text's lines to the view, or leaves them whole, to scroll sideways.
+@MainActor
+public func setWrapping(_ wraps: Bool, of textView: NSTextView, in scrollView: NSScrollView) {
+    // Without what a gutter covers.
+    let insets = scrollView.contentView.contentInsets
+    let width = max(0, scrollView.contentSize.width - insets.left - insets.right)
+    scrollView.hasHorizontalScroller = !wraps
+    textView.isHorizontallyResizable = !wraps
+    textView.textContainer?.widthTracksTextView = wraps
+    textView.textContainer?.size = NSSize(width: wraps ? width : CGFloat.greatestFiniteMagnitude,
+                                          height: CGFloat.greatestFiniteMagnitude)
+    if wraps { textView.setFrameSize(NSSize(width: width, height: textView.frame.height)) }
 }

@@ -13,9 +13,9 @@ public final class EditorView: TextSurface {
         self.init(text: text, grammar: grammar, textView: NSTextView(usingTextLayoutManager: true))
     }
 
-    /// With a TextKit 2 text view made by the caller, such as a subclass.
-    init(text: String, grammar: Grammar?, textView: NSTextView) {
-        let (scrollView, textView) = makeScrollingTextView(text: text, textView: textView)
+    /// With a TextKit 2 text view, and maybe a scroll view, made by the caller, such as subclasses.
+    init(text: String, grammar: Grammar?, textView: NSTextView, scrollView: NSScrollView = NSScrollView()) {
+        let (scrollView, textView) = makeScrollingTextView(text: text, textView: textView, scrollView: scrollView)
 
         self.scrollView = scrollView
         controller = FoldingController(textView: textView, grammar: grammar)

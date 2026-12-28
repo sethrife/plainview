@@ -386,7 +386,8 @@ import PlainviewKit
         #expect(list.findBar.count.stringValue == "1 line")
         #expect(list.highlight?.line == 0)
         let range = (record.text as NSString).range(of: "\"a\": 1")
-        #expect(record.editor.textView.selectedRange() == range)
+        // The caret, not a selection, which would hide the match's highlight.
+        #expect(record.editor.textView.selectedRange() == NSRange(location: range.location, length: 0))
         // A match only on the record's line as it was in the file isn't one.
         await list.find("{\"a\":1")
         #expect(list.findBar.count.stringValue == "Not found")
@@ -686,10 +687,9 @@ import PlainviewKit
         list.tableView.viewWillStartLiveResize()
         window.setContentSize(NSSize(width: 300, height: 600))
         layOut(list)
-        #expect(list.tableView.bounds.width <= 300)
         // While resizing, the record follows the width, keeping its rows.
         #expect(list.rows.expansion(ofLine: 0)!.rows == before)
-        #expect(try frameInTable(record, list).maxX == list.tableView.bounds.maxX)
+        #expect(try frameInTable(record, list).maxX == 300)
         list.tableView.viewDidEndLiveResize()
         #expect(list.rows.expansion(ofLine: 0)!.rows > before)
         #expect(try isAligned(record, list))

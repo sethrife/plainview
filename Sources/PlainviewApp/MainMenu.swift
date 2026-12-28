@@ -118,6 +118,8 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
         let menu = NSMenu(title: "View")
         item(menu, "Command Palette…", #selector(showPalette(_:)), "P", target: self)
         menu.addItem(.separator())
+        item(menu, "Wrap Lines", #selector(DocumentWindowController.toggleWrapLines(_:)))
+        menu.addItem(.separator())
         item(menu, "Collapse All", #selector(DocumentWindowController.collapseAll(_:)), "\u{F702}", [.command, .option, .shift])
         item(menu, "Expand All", #selector(DocumentWindowController.expandAll(_:)), "\u{F703}", [.command, .option, .shift])
         menu.addItem(.separator())
