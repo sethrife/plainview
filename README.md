@@ -42,11 +42,11 @@ Plainview isn't notarized by Apple yet, so macOS blocks it the first time. Open 
 You need Xcode with Swift 6.2 or later. The first build downloads a few open source packages.
 
 ```bash
-swift test             # run the tests
+scripts/test.sh        # run the tests
 scripts/build-app.sh   # build build/Plainview.app
 ```
 
-Each file type is a bundle that implements [`LanguageBundle`](Sources/PlainviewKit/LanguageBundle.swift). [`JSONBundle`](Sources/JSONBundle) is a good example to start from. The design is described in [docs](docs/superpowers/specs/2026-12-19-plainview-design.md).
+Each file type is a bundle that implements [`LanguageBundle`](Sources/PlainviewKit/LanguageBundle.swift). [`JSONBundle`](Sources/JSONBundle) is a good example to start from. How the app is put together is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## License
 

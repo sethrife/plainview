@@ -67,14 +67,6 @@ extension AppTests {
             return (document, window)
         }
 
-        func waitUntil(_ condition: () -> Bool) async -> Bool {
-            for _ in 0..<2000 {
-                if condition() { return true }
-                try? await Task.sleep(for: .milliseconds(10))
-            }
-            return false
-        }
-
         func endEvent() { RunLoop.current.run(until: Date()) }
 
         func saved(_ document: Document) async {
@@ -526,14 +518,14 @@ extension AppTests.LargeCSVSequenceTests {
         _ = await waitUntil { !document.hasUnautosavedChanges }
         await settle(window, list)
         #expect(try String(contentsOf: try #require(document.fileURL), encoding: .utf8) == original)
-        #expect(Document.readSeparatorSettings(from: try #require(document.fileURL))?.separator != ";")
+        #expect(SeparatorSettings.read(from: try #require(document.fileURL))?.separator != ";")
         try check(document, window, list, "after convert undo during save")
         document.undoManager?.redo()
         await settle(window, list)
         await saved(document)
         await settle(window, list)
         try check(document, window, list, "after redo")
-        #expect(Document.readSeparatorSettings(from: try #require(document.fileURL))?.separator == ";")
+        #expect(SeparatorSettings.read(from: try #require(document.fileURL))?.separator == ";")
     }
 }
 
@@ -761,7 +753,7 @@ extension AppTests.LargeCSVSequenceTests {
         document.close()
         await running.value
         #expect(try String(contentsOf: try #require(document.fileURL), encoding: .utf8) == original)
-        #expect(Document.readSeparatorSettings(from: try #require(document.fileURL))?.separator != ";")
+        #expect(SeparatorSettings.read(from: try #require(document.fileURL))?.separator != ";")
     }
 
     @Test func aSeparatorChangeAndItsUndoLeaveNoEditedMark() async throws {

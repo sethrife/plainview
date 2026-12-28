@@ -12,13 +12,14 @@ export GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@example.com GIT_COMMITTER_NAME
 mkdir "$work/bin"
 stub() { printf '#!/bin/bash\n%s\n' "$2" > "$work/bin/$1"; chmod +x "$work/bin/$1"; }
 stub gh 'echo "gh $*" >> "$CALLS"'
-stub swift '[ "$1" != test ] || { echo "swift test" >> "$CALLS"; exit "${TESTS_FAIL:-0}"; }; exec "$REAL_SWIFT" "$@"'
+# With TESTS_VANISH, one test target ends early and says nothing, as `swift test` lets it.
+stub swift 'if [ "$1" = test ]; then echo "swift test" >> "$CALLS"; for t in Tests/*/; do [ "$t" = "${TESTS_VANISH:-}" ] || echo "✔ Test run with 1 test in 1 suite passed after 0.1 seconds."; done; exit "${TESTS_FAIL:-0}"; fi; exec "$REAL_SWIFT" "$@"'
 stub xcrun 'case "$1" in notarytool) echo "notarize $(basename "$3")" >> "$CALLS"; echo "  status: ${NOTARY_STATUS:-Accepted}";; stapler) echo "staple $(basename "$3")" >> "$CALLS";; *) exec /usr/bin/xcrun "$@";; esac'
 # Signs ad hoc whatever the identity, and records how it was asked to sign.
 stub codesign 'echo "codesign $*" >> "$CALLS"; args=(); while [ $# -gt 0 ]; do case "$1" in --timestamp) ;; --sign) args+=(--sign -); shift;; *) args+=("$1");; esac; shift; done; exec /usr/bin/codesign "${args[@]}"'
 export PATH="$work/bin:$PATH"
 
-git clone -q . "$work/repo"
+git clone -q --no-tags . "$work/repo" # Tags of real releases would look like ones made here.
 cp -R scripts docs Icon LICENSE "$work/repo/" # Includes changes that are not committed yet.
 cd "$work/repo"
 git remote remove origin
@@ -48,6 +49,7 @@ refuses "run scripts/release.sh" scripts/publish.sh 9.9.9
 touch stray; refuses "commit or remove" scripts/release.sh 9.9.9; rm stray
 git tag v9.9.9; refuses "already tagged" scripts/release.sh 9.9.9; git tag -d v9.9.9 > /dev/null
 check "stops when tests fail" '! TESTS_FAIL=1 scripts/release.sh 9.9.9 > /dev/null 2>&1 && [ ! -e $image ]'
+check "stops when a test target ends early" '! TESTS_VANISH=Tests/PlainviewKitTests/ scripts/release.sh 9.9.9 > /dev/null 2>&1 && [ ! -e $image ]'
 
 : > "$CALLS"
 scripts/release.sh 9.9.9 > "$work/log" 2>&1 || { tail -20 "$work/log"; exit 1; }

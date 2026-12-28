@@ -88,7 +88,7 @@ extension AppTests.LargeCSVSequenceTests {
         await saved(document)
         await settle(window, list)
         let converted = try fileText(document)
-        #expect(Document.readSeparatorSettings(from: url)?.separator == ";")
+        #expect(SeparatorSettings.read(from: url)?.separator == ";")
         document.chooseType("tsv")
         await settle(window, list)
         #expect(window.status.typeID == "tsv")
@@ -96,7 +96,7 @@ extension AppTests.LargeCSVSequenceTests {
         await settle(window, list)
         #expect(window.status.typeID == "csv")
         #expect(window.status.separator == ";")
-        #expect(Document.readSeparatorSettings(from: url)?.separator == ";")
+        #expect(SeparatorSettings.read(from: url)?.separator == ";")
         document.undoManager?.undo()   // convert
         await settle(window, list)
         #expect(window.status.separator == ",")
@@ -104,14 +104,14 @@ extension AppTests.LargeCSVSequenceTests {
         await saved(document)
         await settle(window, list)
         #expect(try fileText(document) == original)
-        #expect(Document.readSeparatorSettings(from: url)?.separator != ";")
+        #expect(SeparatorSettings.read(from: url)?.separator != ";")
         try check(document, window, list, "undone")
         document.undoManager?.redo()   // convert
         await settle(window, list)
         await saved(document)
         await settle(window, list)
         #expect(try fileText(document) == converted)
-        #expect(Document.readSeparatorSettings(from: url)?.separator == ";")
+        #expect(SeparatorSettings.read(from: url)?.separator == ";")
         document.undoManager?.redo()   // type
         await settle(window, list)
         #expect(window.status.typeID == "tsv")
@@ -139,12 +139,12 @@ extension AppTests.LargeCSVSequenceTests {
         await saving.value
         #expect(await waitUntil { startedB.wait(timeout: .now()) == .success })
         #expect(try fileText(document) != original, "the first save didn't write the converted text")
-        #expect(Document.readSeparatorSettings(from: url)?.separator == ";")
+        #expect(SeparatorSettings.read(from: url)?.separator == ";")
         releaseB.signal()
         _ = await waitUntil { !document.hasUnautosavedChanges && !document.isWritingLines }
         await settle(window, list)
         #expect(try fileText(document) == original)
-        #expect(Document.readSeparatorSettings(from: url)?.separator != ";")
+        #expect(SeparatorSettings.read(from: url)?.separator != ";")
         try check(document, window, list, "saved")
     }
 
@@ -161,17 +161,17 @@ extension AppTests.LargeCSVSequenceTests {
         window.toggleFirstRowIsHeader(nil)
         endEvent()
         #expect(try fileText(document) == original)
-        #expect(Document.readSeparatorSettings(from: url)?.separator != ";", "comma text on disk kept with ';'")
-        #expect(Document.readSeparatorSettings(from: url)?.firstRowIsHeader == false)
+        #expect(SeparatorSettings.read(from: url)?.separator != ";", "comma text on disk kept with ';'")
+        #expect(SeparatorSettings.read(from: url)?.firstRowIsHeader == false)
         await saved(document)
         await settle(window, list)
         #expect(try fileText(document) != original)
-        #expect(Document.readSeparatorSettings(from: url) == Document.SeparatorSettings(separator: ";",
+        #expect(SeparatorSettings.read(from: url) == SeparatorSettings(separator: ";",
                                                                                          firstRowIsHeader: false))
         // Undo of the header turns it on again at once; the separator stays ';' with the converted text.
         document.undoManager?.undo()
         await settle(window, list)
-        #expect(Document.readSeparatorSettings(from: url) == Document.SeparatorSettings(separator: ";"))
+        #expect(SeparatorSettings.read(from: url) == SeparatorSettings(separator: ";"))
         try check(document, window, list, "header undone")
     }
 

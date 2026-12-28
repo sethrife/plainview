@@ -61,14 +61,6 @@ extension AppTests {
             try open(Data(text.utf8), name: name)
         }
 
-        func waitUntil(_ condition: () -> Bool) async -> Bool {
-            for _ in 0..<1000 {
-                if condition() { return true }
-                try? await Task.sleep(for: .milliseconds(10))
-            }
-            return false
-        }
-
         @Test func largeJSONLOpensAsAList() async throws {
             let (_, window) = try open()
             let list = try #require(window.surface as? RecordListView)
@@ -133,7 +125,7 @@ extension AppTests {
             let (_, window) = try open()
             let list = try #require(window.surface as? RecordListView)
             #expect(await waitUntil { window.status.totalProblems == 2 })
-            window.showFirstProblemForTesting()
+            window.showFirstProblem()
             #expect(list.selectedLine == 4)
             #expect(window.status.line == 5)
             #expect(window.window?.firstResponder === list.tableView)
@@ -235,9 +227,7 @@ extension AppTests {
         }
 
         @Test func aFileThatCannotBeDecodedStaysAListAndSaysSoOnce() async throws {
-            let name = "plainview-tests-\(UUID().uuidString)"
-            let defaults = try #require(UserDefaults(suiteName: name))
-            defer { defaults.removePersistentDomain(forName: name) }
+            let defaults = TestDefaults()
             let settings = AppSettings(defaults: defaults)
             // A NUL byte past the sample `LineFile.listFormat` reads: a list, but not text Plainview can decode.
             let document = try write(Data((Self.contents(clean: true) + "[\"\u{0}\"]\n").utf8), name: "big.jsonl")
@@ -575,9 +565,7 @@ extension AppTests {
         }
 
         @Test func settingsGiveTheListTheFontAndRecordsWrapping() async throws {
-            let name = "plainview-tests-\(UUID().uuidString)"
-            let defaults = try #require(UserDefaults(suiteName: name))
-            defer { defaults.removePersistentDomain(forName: name) }
+            let defaults = TestDefaults()
             let settings = AppSettings(defaults: defaults)
             let document = try write(Data(Self.contents().utf8), name: "settings.jsonl")
             let window = DocumentWindowController(document: document, settings: settings)
@@ -709,9 +697,7 @@ extension AppTests {
         }
 
         @Test func aSettingsChangeWhileWaitingForTheListChangesOnlyTheSettings() async throws {
-            let name = "plainview-tests-\(UUID().uuidString)"
-            let defaults = try #require(UserDefaults(suiteName: name))
-            defer { defaults.removePersistentDomain(forName: name) }
+            let defaults = TestDefaults()
             let settings = AppSettings(defaults: defaults)
             let (document, window) = try await chooseJSONLOverAChangeOnDisk(settings: settings)
             let simplified = try #require(window.surface as? LargeTextView)

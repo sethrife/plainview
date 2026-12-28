@@ -29,7 +29,7 @@ extension AppTests {
             }
             let done = Mutex(false)
             document.saveNow { done.withLock { $0 = true } }
-            #expect(await helper.waitUntil { writing.wait(timeout: .now()) == .success })
+            #expect(await waitUntil { writing.wait(timeout: .now()) == .success })
             let start = ContinuousClock.now
             editDuringSave(window)
             let afterEdit = ContinuousClock.now
@@ -37,8 +37,8 @@ extension AppTests {
             Self.spin(0.3)
             helper.endEvent()
             let afterEvent = ContinuousClock.now
-            #expect(await helper.waitUntil { done.withLock { $0 } })
-            _ = await helper.waitUntil { !document.hasUnautosavedChanges }
+            #expect(await waitUntil { done.withLock { $0 } })
+            _ = await waitUntil { !document.hasUnautosavedChanges }
             return Self.seconds(afterEvent - start)
         }
 
