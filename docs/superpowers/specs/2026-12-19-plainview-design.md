@@ -77,6 +77,7 @@ Invalid JSON or YAML is saved like any other text. A program watching the file m
 - A new document is a draft, autosaved in `~/Library/Application Support/Plainview/Drafts/`.
 - Its displayed name comes from its first non-empty line, or "Untitled".
 - Closing a draft's tab keeps the draft and asks nothing. Empty drafts are discarded on close.
+- When a draft with text is all that is open, its tab has an X too, and closing it (the X or Cmd-W) opens a new draft in its place. Deleting the only draft open does the same. The red button closes the window.
 - At launch, every draft opens as a tab, including drafts whose tabs were closed earlier. With no drafts, one empty tab opens. If the app is launched by opening a file, that file is the selected tab.
 - File > Drafts lists all drafts and reopens closed ones.
 - Delete Draft is in the File menu. It moves the draft to the Trash. File > Restore Deleted Draft brings back the last one, so it does not mix with text undo in other tabs.

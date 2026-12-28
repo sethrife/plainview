@@ -76,7 +76,7 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
         item(menu, "Open…", #selector(NSDocumentController.openDocument(_:)), "o")
         submenu(menu, draftsMenu)
         menu.addItem(.separator())
-        item(menu, "Close", #selector(NSWindow.performClose(_:)), "w")
+        item(menu, "Close", #selector(closeWindow(_:)), "w", target: self)
         item(menu, "Save…", #selector(NSDocument.save(_:)), "s")
         item(menu, "Save As…", #selector(NSDocument.saveAs(_:)), "S")
         item(menu, "Rename…", #selector(NSDocument.rename(_:)))
@@ -213,6 +213,7 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
         case #selector(deleteDraft(_:)): currentDraft != nil
+        case #selector(closeWindow(_:)): (NSApp.keyWindow ?? NSApp.mainWindow)?.styleMask.contains(.closable) == true
         case #selector(format(_:)): currentWindow?.isAvailable(#selector(DocumentWindowController.formatDocument(_:))) == true
         case #selector(runCommand(_:)):
             // The palette, which lists only the items on, leaves out commands that can't run now too.
@@ -227,6 +228,16 @@ final class MainMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
     @objc private func openDraft(_ item: NSMenuItem) {
         guard let url = item.representedObject as? URL else { return }
         do { controller.replaceLaunchDraft(with: try controller.openDraft(url)) } catch { controller.presentError(error) }
+    }
+
+    /// Closes the window in use, whichever kind it is.
+    @objc private func closeWindow(_ sender: Any?) {
+        guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { return }
+        if let document = window.windowController as? DocumentWindowController {
+            document.closeTab(sender)
+        } else {
+            window.performClose(sender)
+        }
     }
 
     @objc private func deleteDraft(_ sender: Any?) {
