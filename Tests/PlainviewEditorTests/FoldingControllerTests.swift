@@ -22,6 +22,7 @@ private final class Fixture {
     var textView: NSTextView { editor.textView }
 
     init(_ text: String = sample) {
+        writingToolsOffForTesting = true
         editor = EditorView(text: text, grammar: JSONLanguage().grammar)
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 500),
                           styleMask: [.titled], backing: .buffered, defer: false)

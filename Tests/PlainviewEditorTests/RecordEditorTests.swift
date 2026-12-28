@@ -19,6 +19,7 @@ private final class Fixture {
     var undo: UndoManager { textView.undoManager! }
 
     init(_ text: String = sample) {
+        writingToolsOffForTesting = true
         editor = EditorView(text: text, grammar: JSONLLanguage().grammar)
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 500),
                           styleMask: [.titled], backing: .buffered, defer: false)

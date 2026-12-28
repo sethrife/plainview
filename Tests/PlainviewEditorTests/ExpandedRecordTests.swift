@@ -15,6 +15,7 @@ import PlainviewKit
     }
 
     func makeList(_ text: String? = nil) async throws -> RecordListView {
+        writingToolsOffForTesting = true
         var lines = LineList(file: try LineFile(data: Data((text ?? sample).utf8)))
         lines.scanAll()
         let list = RecordListView(lines: lines, grammar: JSONLLanguage().grammar,
@@ -641,6 +642,7 @@ import PlainviewKit
         }
         let inList = keystrokes(record.editor.textView)
         // The same text in a plain editor, measured the same way.
+        writingToolsOffForTesting = true
         let editor = EditorView(text: record.text, grammar: JSONLLanguage().grammar)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600), styleMask: [.titled],
                               backing: .buffered, defer: false)

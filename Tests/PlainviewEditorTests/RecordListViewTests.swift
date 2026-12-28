@@ -38,6 +38,7 @@ import Synchronization
 
     /// Puts the list in a window and lays it out, so the table makes its row views.
     func inWindow(_ list: RecordListView) -> NSWindow {
+        writingToolsOffForTesting = true
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
                               styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false

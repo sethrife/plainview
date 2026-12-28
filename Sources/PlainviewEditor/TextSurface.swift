@@ -31,9 +31,19 @@ func makeScrollingTextView(text: String, textKit2: Bool) -> (NSScrollView, NSTex
     makeScrollingTextView(text: text, textView: NSTextView(usingTextLayoutManager: textKit2))
 }
 
+#if DEBUG
+/// Turns Writing Tools off in every editing area made from now on, for tests. Writing Tools shows its button in a child
+/// window a moment after the selection changes, and crashes the process if that window was dropped by then, which tests
+/// do with every window they make.
+@MainActor public var writingToolsOffForTesting = false
+#endif
+
 /// The same, with a text view made by the caller, such as a subclass.
 @MainActor
 func makeScrollingTextView(text: String, textView: NSTextView) -> (NSScrollView, NSTextView) {
+    #if DEBUG
+    if writingToolsOffForTesting { textView.writingToolsBehavior = .none }
+    #endif
     if textView.textLayoutManager == nil { textView.layoutManager?.allowsNonContiguousLayout = true }
     textView.isRichText = false
     textView.allowsUndo = true

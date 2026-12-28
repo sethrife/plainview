@@ -26,6 +26,7 @@ private let sample = """
     let collapsedLines = [1, 2, 3, 7, 8]
 
     init() {
+        writingToolsOffForTesting = true
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 500),
                           styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false

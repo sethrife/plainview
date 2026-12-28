@@ -228,6 +228,7 @@ import PlainviewKit
     /// An editor in a window, so TextKit lays out and keeps the colored paragraphs, with texts over 10 characters
     /// colored in the background.
     func windowedEditor(_ text: String) -> (EditorView, NSWindow) {
+        writingToolsOffForTesting = true
         let editor = EditorView(text: "")
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled],
                               backing: .buffered, defer: false)

@@ -16,6 +16,7 @@ private final class CSVFixture {
     var textView: NSTextView { editor.textView }
 
     init(_ text: String = sample) {
+        writingToolsOffForTesting = true
         editor = EditorView(text: text)
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 500),
                           styleMask: [.titled], backing: .buffered, defer: false)
