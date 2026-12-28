@@ -65,10 +65,16 @@ public final class Document: NSDocument {
     /// changes left then says nothing.
     private var isDiskUnknown = false
 
-    public override init() {
-        super.init()
-        // The window blocks it while Format runs on every line of the record list.
-        undoManager = BlockableUndoManager()
+    /// The document's undo manager, which the window blocks while Format runs on every line of the record list.
+    private let documentUndo = BlockableUndoManager()
+
+    /// Given without letting NSDocument watch it. NSDocument counts changes by watching its undo manager, and an undo
+    /// step it sees registered while a save is running waits on the main thread until the save ends: expanding a record
+    /// while a large file saves would hang the window. The document counts its own changes (`markEdited()`) and clears
+    /// AppKit's count when nothing is left to save, so it needs none of that.
+    public override var undoManager: UndoManager? {
+        get { documentUndo }
+        set {}
     }
 
     /// Counts changes to what the document holds: every change to the text or the lines, undo included
