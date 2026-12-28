@@ -182,6 +182,8 @@ public final class Document: NSDocument {
 
     /// Whether the document has no text. Never in line mode, which is only for large files.
     var isEmpty: Bool { !isLineMode && text.isEmpty }
+    /// `isEmpty` for after every keystroke: reads only the start of the text shown.
+    var isEmptyNow: Bool { !isLineMode && (textPrefixSource?(1).isEmpty ?? text.isEmpty) }
 
     /// The text as last read from disk.
     var reloadedText: String { loadedText }
