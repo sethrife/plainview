@@ -40,8 +40,11 @@ extension AppTests {
             let (_, first) = try draft("one")
             #expect(hasX(first))
             // With two tabs, macOS shows its own.
+            let button = try #require((first.window?.tab.accessoryView as? TabCloseButton)?.button)
+            #expect(button.window != nil)
             let (second, secondWindow) = try draft("two")
             #expect(!hasX(first) && !hasX(secondWindow))
+            #expect(button.superview == nil)
             second.close()
             #expect(hasX(first))
         }
@@ -50,7 +53,7 @@ extension AppTests {
             let (document, window) = try draft("one")
             let url = try #require(document.fileURL)
             window.surface.textView.insertText("!", replacementRange: NSRange(location: 3, length: 0))
-            let button = try #require(window.window?.tab.accessoryView as? NSButton)
+            let button = try #require((window.window?.tab.accessoryView as? TabCloseButton)?.button)
             // Not `performClick`, which would end the test process.
             #expect(button.target === window)
             NSApplication.shared.sendAction(try #require(button.action), to: button.target, from: button)
@@ -90,13 +93,15 @@ extension AppTests {
         @Test func aClickOnTheXReachesIt() throws {
             let (_, window) = try draft("one")
             let shown = try #require(window.window)
-            let button = try #require(shown.tab.accessoryView)
+            let button = try #require((shown.tab.accessoryView as? TabCloseButton)?.button)
             shown.layoutIfNeeded()
             let frame = try #require(shown.contentView?.superview)
             #expect(button.window != nil)
             let center = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
             let hit = frame.hitTest(frame.superview?.convert(center, from: nil) ?? center)
             #expect(hit === button)
+            // At the start of the tab, where macOS puts its own X once there are two tabs, not at the end.
+            #expect(center.x < 40)
         }
 
         // `closeTab` closes anything else as macOS does (`performClose`), which would end the test process.

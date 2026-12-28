@@ -17,15 +17,7 @@ extension DocumentWindowController {
             return
         }
         guard tab.accessoryView == nil else { return }
-        let image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close Draft")?
-            .withSymbolConfiguration(.init(pointSize: 9, weight: .semibold))
-        let button = NSButton(image: image ?? NSImage(), target: self, action: #selector(closeTab(_:)))
-        button.isBordered = false
-        button.contentTintColor = .secondaryLabelColor
-        button.toolTip = "Close this draft and start a new one (⌘W)"
-        button.widthAnchor.constraint(equalToConstant: 18).isActive = true
-        button.heightAnchor.constraint(equalToConstant: 18).isActive = true
-        tab.accessoryView = button
+        tab.accessoryView = TabCloseButton(target: self, action: #selector(closeTab(_:)))
     }
 
     /// File > Close, and the X on the only draft's tab.
@@ -42,5 +34,44 @@ extension DocumentWindowController {
     public override func synchronizeWindowTitleWithDocumentName() {
         super.synchronizeWindowTitleWithDocumentName()
         updateCloseButton()
+    }
+}
+
+/// An X for a tab, where macOS puts its own once there are two: at the start of the tab. The place macOS gives for a
+/// view on a tab is at the end, so this view takes that place, empty, and puts its button as far from the other end. The
+/// button is beside this view, not in it: outside its parent it would show, but ignore clicks.
+final class TabCloseButton: NSView {
+    /// The size of the X macOS shows.
+    private static let size: CGFloat = 16
+    let button: NSButton
+
+    init(target: AnyObject, action: Selector) {
+        let image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close Draft")?
+            .withSymbolConfiguration(.init(pointSize: 9, weight: .semibold))
+        button = NSButton(image: image ?? NSImage(), target: target, action: action)
+        super.init(frame: .zero)
+        button.isBordered = false
+        button.contentTintColor = .secondaryLabelColor
+        button.toolTip = "Close this draft and start a new one (⌘W)"
+        button.translatesAutoresizingMaskIntoConstraints = false
+        for view in [self, button] {
+            view.widthAnchor.constraint(equalToConstant: Self.size).isActive = true
+            view.heightAnchor.constraint(equalToConstant: Self.size).isActive = true
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("not supported") }
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        button.removeFromSuperview()
+        guard let tab = superview else { return }
+        tab.addSubview(button)
+        NSLayoutConstraint.activate([
+            button.centerYAnchor.constraint(equalTo: centerYAnchor),
+            tab.leadingAnchor.anchorWithOffset(to: button.leadingAnchor)
+                .constraint(equalTo: trailingAnchor.anchorWithOffset(to: tab.trailingAnchor)),
+        ])
     }
 }
