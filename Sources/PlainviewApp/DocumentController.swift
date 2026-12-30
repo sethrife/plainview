@@ -69,9 +69,9 @@ public final class DocumentController: NSDocumentController {
         if draft.isEmpty { draft.close() }
     }
 
-    /// Closes the only document open, a draft, once it is saved, with a new draft in its place.
-    func replaceOnlyDraft(_ draft: Document) {
-        draft.canClose(withDelegate: self, shouldClose: #selector(document(_:mayClose:contextInfo:)), contextInfo: nil)
+    /// Closes the only document open once it is saved, with a new draft in its place.
+    func replaceOnlyDocument(_ document: Document) {
+        document.canClose(withDelegate: self, shouldClose: #selector(document(_:mayClose:contextInfo:)), contextInfo: nil)
     }
 
     @objc private func document(_ document: NSDocument, mayClose: Bool, contextInfo: UnsafeMutableRawPointer?) {
@@ -84,7 +84,7 @@ public final class DocumentController: NSDocumentController {
         document.close()
     }
 
-    // What is open decides whether the only draft shows its X.
+    // What is open decides whether the only tab shows our X.
     public override func addDocument(_ document: NSDocument) {
         super.addDocument(document)
         updateCloseButtons()

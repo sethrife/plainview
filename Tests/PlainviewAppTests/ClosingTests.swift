@@ -3,7 +3,7 @@ import Testing
 @testable import PlainviewApp
 
 extension AppTests {
-    /// Closing a draft that is all there is open, which macOS gives no X.
+    /// Closing the only document open, a draft or a file, which macOS gives no X.
     @MainActor @Suite(.serialized) final class ClosingTests {
         init() {
             // Other suites leave documents open.
@@ -108,18 +108,44 @@ extension AppTests {
 
         @Test func closingAnEmptyDraftReplacesNothing() throws {
             let (_, window) = try draft("")
-            #expect(!window.isOnlyDraft)
+            #expect(!window.closesToNewDraft)
         }
 
-        @Test func aFileHasNoXAndIsNotReplaced() throws {
+        @Test(arguments: ["a", ""]) func theOnlyFileHasAnXAndClosesToANewDraft(text: String) async throws {
             let url = FileManager.default.temporaryDirectory.appending(path: "plainview-files-\(UUID().uuidString).txt")
-            try Data("a".utf8).write(to: url)
+            try Data(text.utf8).write(to: url)
+            defer { try? FileManager.default.removeItem(at: url) }
             let document = try Document(contentsOf: url, ofType: "public.data")
             testController.addDocument(document)
             document.makeWindowControllers()
             document.showWindows()
             let window = try #require(document.windowControllers.first as? DocumentWindowController)
-            #expect(!hasX(window) && !window.isOnlyDraft)
+            #expect(hasX(window))
+            let button = try #require((window.window?.tab.accessoryView as? TabCloseButton)?.button)
+            #expect(button.toolTip == "Close this file and start a new draft (⌘W)")
+            NSApplication.shared.sendAction(try #require(button.action), to: button.target, from: button)
+            #expect(await waitUntil { !testController.documents.contains(document) })
+            // The file stays as it was.
+            #expect(try String(contentsOf: url, encoding: .utf8) == text)
+            let new = try #require(testController.documents.first as? Document)
+            #expect(testController.documents.count == 1)
+            #expect(new.isPlainviewDraft && new.isEmpty)
+            #expect(new.windowControllers.first?.window?.isVisible == true)
+        }
+
+        @Test func aFileNextToADraftHasNoXOfOurs() throws {
+            let url = FileManager.default.temporaryDirectory.appending(path: "plainview-files-\(UUID().uuidString).txt")
+            try Data("a".utf8).write(to: url)
+            defer { try? FileManager.default.removeItem(at: url) }
+            let (draft, draftWindow) = try draft("one")
+            let document = try Document(contentsOf: url, ofType: "public.data")
+            testController.addDocument(document)
+            document.makeWindowControllers()
+            document.showWindows()
+            let window = try #require(document.windowControllers.first as? DocumentWindowController)
+            #expect(!hasX(window) && !hasX(draftWindow))
+            draft.close()
+            #expect(hasX(window))
         }
     }
 }

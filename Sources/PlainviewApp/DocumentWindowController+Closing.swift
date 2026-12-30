@@ -1,30 +1,32 @@
 import AppKit
 
-/// Closing the only draft. macOS leaves the X off a window's only tab, and closing it would leave no window, so a draft
-/// that is all there is open gets an X of its own, and a new draft takes its place.
+/// Closing the only document. macOS leaves the X off a window's only tab, and closing it would leave no window, so a
+/// draft or file that is all there is open gets an X of its own, and a new draft takes its place.
 extension DocumentWindowController {
-    /// Whether closing puts a new draft in this one's place: it has text, and nothing else is open. An empty one is
-    /// already what would take its place, so closing that closes the window.
-    var isOnlyDraft: Bool {
-        source.isPlainviewDraft && !source.isEmptyNow && NSDocumentController.shared.documents.allSatisfy { $0 === source }
+    /// Whether closing puts a new draft in this document's place: nothing else is open. An empty draft is already what
+    /// would take its place, so closing that closes the window.
+    var closesToNewDraft: Bool {
+        !(source.isPlainviewDraft && source.isEmptyNow) && NSDocumentController.shared.documents.allSatisfy { $0 === source }
     }
 
     /// Shows the X on the tab while it is needed.
     func updateCloseButton() {
         guard let tab = window?.tab else { return }
-        guard !isClosed, isOnlyDraft else {
+        guard !isClosed, closesToNewDraft else {
             if tab.accessoryView != nil { tab.accessoryView = nil }
             return
         }
-        guard tab.accessoryView == nil else { return }
-        tab.accessoryView = TabCloseButton(target: self, action: #selector(closeTab(_:)))
+        let button = tab.accessoryView as? TabCloseButton ?? TabCloseButton(target: self, action: #selector(closeTab(_:)))
+        // Again each time, as a draft can become a file.
+        button.isForDraft = source.isPlainviewDraft
+        if tab.accessoryView !== button { tab.accessoryView = button }
     }
 
-    /// File > Close, and the X on the only draft's tab.
+    /// File > Close, and the X on the only tab.
     @objc func closeTab(_ sender: Any?) {
         guard let window, window.attachedSheet == nil else { return }
-        if isOnlyDraft, let controller = NSDocumentController.shared as? DocumentController {
-            controller.replaceOnlyDraft(source)
+        if closesToNewDraft, let controller = NSDocumentController.shared as? DocumentController {
+            controller.replaceOnlyDocument(source)
         } else {
             window.performClose(sender)
         }
@@ -44,15 +46,19 @@ final class TabCloseButton: NSView {
     /// The size of the X macOS shows.
     private static let size: CGFloat = 16
     let button: NSButton
+    /// Whether the tab is a draft's or a file's, which the button's name and help say.
+    var isForDraft = true {
+        didSet { if isForDraft != oldValue { nameButton() } }
+    }
 
     init(target: AnyObject, action: Selector) {
-        let image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close Draft")?
+        let image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 9, weight: .semibold))
         button = NSButton(image: image ?? NSImage(), target: target, action: action)
         super.init(frame: .zero)
         button.isBordered = false
         button.contentTintColor = .secondaryLabelColor
-        button.toolTip = "Close this draft and start a new one (⌘W)"
+        nameButton()
         button.translatesAutoresizingMaskIntoConstraints = false
         for view in [self, button] {
             view.widthAnchor.constraint(equalToConstant: Self.size).isActive = true
@@ -62,6 +68,11 @@ final class TabCloseButton: NSView {
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("not supported") }
+
+    private func nameButton() {
+        button.setAccessibilityLabel(isForDraft ? "Close Draft" : "Close File")
+        button.toolTip = isForDraft ? "Close this draft and start a new one (⌘W)" : "Close this file and start a new draft (⌘W)"
+    }
 
     override func viewDidMoveToSuperview() {
         super.viewDidMoveToSuperview()
