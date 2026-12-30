@@ -73,14 +73,37 @@ extension AppTests {
             let shown = try #require(window.window)
             func isTab(_ view: NSView) -> Bool { view.accessibilityRole() == .radioButton }
             let tab = try place(in: shown, where: isTab)
-            #expect(window.renamingAnchor(at: tab).map(isTab) == true)
+            #expect(window.renamingAnchor(at: tab).map { isTab($0.view) } == true)
             let title = try place(in: shown) { ($0 as? NSTextField)?.stringValue == "one" }
-            #expect(window.renamingAnchor(at: title) is NSTextField)
+            #expect(window.renamingAnchor(at: title)?.view is NSTextField)
             // Our X, the empty title bar, and the text.
             let x = try #require((shown.tab.accessoryView as? TabCloseButton)?.button)
             #expect(window.renamingAnchor(at: x.convert(NSPoint(x: 8, y: 8), to: nil)) == nil)
             #expect(window.renamingAnchor(at: NSPoint(x: title.x + 200, y: title.y)) == nil)
             #expect(window.renamingAnchor(at: NSPoint(x: 200, y: 200)) == nil)
+        }
+
+        /// As on macOS 26, whose tabs don't say what they are the way those of macOS 27 do.
+        @Test func aTabThatDoesNotSayWhatItIsIsFoundByItsPlace() throws {
+            tabsAreSilentForTesting = true
+            defer { tabsAreSilentForTesting = false }
+            let (_, window) = try draft("one")
+            let shown = try #require(window.window)
+            let tab = try place(in: shown) { $0.accessibilityRole() == .radioButton }
+            for x in [60, tab.x, shown.frame.width - 60] { #expect(window.renamingAnchor(at: NSPoint(x: x, y: tab.y)) != nil) }
+            let x = try #require((shown.tab.accessoryView as? TabCloseButton)?.button)
+            #expect(window.renamingAnchor(at: x.convert(NSPoint(x: 8, y: 8), to: nil)) == nil)
+            // The + button, the empty title bar, the title, and the text.
+            #expect(window.renamingAnchor(at: NSPoint(x: shown.frame.width - 22, y: tab.y)) == nil)
+            let title = try place(in: shown) { ($0 as? NSTextField)?.stringValue == "one" }
+            #expect(window.renamingAnchor(at: NSPoint(x: title.x + 200, y: title.y)) == nil)
+            #expect(window.renamingAnchor(at: title)?.view is NSTextField)
+            #expect(window.renamingAnchor(at: NSPoint(x: 200, y: 200)) == nil)
+            // With two tabs, either end of the strip.
+            let (_, second) = try draft("two")
+            let both = try #require(second.window)
+            both.layoutIfNeeded()
+            #expect(second.renamingAnchor(at: NSPoint(x: both.frame.width - 200, y: tab.y)) != nil)
         }
 
         @Test func theButtonAfterTheTitleRenames() throws {
@@ -126,13 +149,15 @@ extension AppTests {
             #expect(names == ["c"])
         }
 
-        @Test func twoClicksInDifferentWindowsAreADoubleClickWhenCloseTogether() {
+        @Test func twoClicksCloseTogetherAreADoubleClickWhateverTheirCount() {
             let renamer = DraftRenamer()
-            #expect(!renamer.isDoubleClick(count: 1, time: 10, place: .zero, window: 1))
-            #expect(renamer.isDoubleClick(count: 1, time: 10.1, place: NSPoint(x: 1, y: 1), window: 2))
-            #expect(!renamer.isDoubleClick(count: 1, time: 20, place: .zero, window: 1))
-            #expect(!renamer.isDoubleClick(count: 1, time: 20.1, place: NSPoint(x: 90, y: 0), window: 2))
-            #expect(renamer.isDoubleClick(count: 2, time: 20.2, place: NSPoint(x: 90, y: 0), window: 2))
+            #expect(!renamer.isDoubleClick(count: 1, time: 10, place: .zero))
+            #expect(renamer.isDoubleClick(count: 1, time: 10.1, place: NSPoint(x: 1, y: 1)))
+            // A third starts over.
+            #expect(!renamer.isDoubleClick(count: 3, time: 10.2, place: NSPoint(x: 1, y: 1)))
+            #expect(!renamer.isDoubleClick(count: 1, time: 20, place: .zero))
+            #expect(!renamer.isDoubleClick(count: 1, time: 20.1, place: NSPoint(x: 90, y: 0)))
+            #expect(renamer.isDoubleClick(count: 2, time: 20.2, place: NSPoint(x: 90, y: 0)))
         }
     }
 }
