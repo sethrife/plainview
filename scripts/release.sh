@@ -36,7 +36,7 @@ rm -rf "$folder"
 mkdir -p "$folder"
 
 scripts/test.sh
-OUTPUT="$work/image" VERSION="$version" SIGN_IDENTITY="$identity" scripts/build-app.sh --arch arm64 --arch x86_64
+OUTPUT="$work/image" VERSION="$version" SIGN_IDENTITY="$identity" scripts/build-app.sh --arch arm64
 app="$work/image/Plainview.app"
 if [ -n "$profile" ]; then
     ditto -c -k --keepParent "$app" "$work/Plainview.zip"
@@ -63,15 +63,10 @@ codesign --verify --strict --deep "$app"
 [ -L "$mounted/Applications" ] || fail "no Applications link"
 ! grep -aqF "$HOME" "$app/Contents/MacOS/Plainview" || fail "the app contains the path of your home folder"
 echo '{"a": 1}' > "$work/sample.json"
-for arch in arm64 x86_64; do
-    lipo "$app/Contents/MacOS/Plainview" -verify_arch "$arch" || fail "no $arch version"
-    if arch "-$arch" /usr/bin/true 2> /dev/null; then
-        arch "-$arch" "$app/Contents/MacOS/Plainview" --snapshot "$work/sample.json" "$work/$arch.png"
-        [ -s "$work/$arch.png" ] || fail "the $arch version does not run"
-    else
-        echo "Not run here: $arch"
-    fi
-done
+# 0.8.5 was the last version for Intel.
+[ "$(lipo -archs "$app/Contents/MacOS/Plainview")" = arm64 ] || fail "the app is not for Apple silicon only"
+"$app/Contents/MacOS/Plainview" --snapshot "$work/sample.json" "$work/sample.png"
+[ -s "$work/sample.png" ] || fail "the app does not run"
 
 (cd "$folder" && shasum -a 256 "Plainview-$version.dmg" > "Plainview-$version.dmg.sha256")
 git rev-parse HEAD > "$folder/commit"
