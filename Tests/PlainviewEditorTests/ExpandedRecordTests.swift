@@ -140,14 +140,14 @@ import PlainviewKit
         #expect(list.expandedSavedLines() == [1: "[2,"])
     }
 
-    @Test func theRowGrowsWithItsTextUpToTwoThirdsOfTheWindow() async throws {
+    @Test func theRowGrowsWithItsWholeText() async throws {
         let list = try await makeList()
         list.expand(line: 1)
         let before = list.rows.expansion(ofLine: 1)!.rows
         list.expandedRecord(ofLine: 1)!.text = "[\n" + (0..<200).map { "  \($0)," }.joined(separator: "\n") + "\n  0\n]"
         let after = list.rows.expansion(ofLine: 1)!.rows
         #expect(after > before)
-        #expect(CGFloat(after) * list.tableView.rowHeight <= list.scrollView.contentSize.height * 2 / 3 + list.tableView.rowHeight)
+        #expect(CGFloat(after) * list.tableView.rowHeight > list.scrollView.contentSize.height)
         #expect(list.tableView.numberOfRows == 5 + after - 1)
         // And shrinks again.
         list.expandedRecord(ofLine: 1)!.text = "[2]"
@@ -419,13 +419,123 @@ import PlainviewKit
         #expect(window.firstResponder === list.findBar.field.currentEditor())
     }
 
-    @Test func onlyARecordTooTallForItsRowsScrolls() async throws {
+    /// An array of numbers, one to a line once expanded.
+    func tallText(_ count: Int) -> String { "[\n" + (0..<count).map { "  \($0)," }.joined(separator: "\n") + "\n  0\n]" }
+
+    /// Whether a range of a record's text is in sight in the list, not only in the record.
+    func isInSight(_ range: NSRange, of record: ExpandedRecordView, _ list: RecordListView) throws -> Bool {
+        let window = try #require(list.scrollView.window)
+        let onScreen = record.editor.textView.firstRect(forCharacterRange: range, actualRange: nil)
+        let rect = window.convertFromScreen(onScreen)
+        let clip = list.scrollView.contentView
+        let sight = clip.convert(clip.bounds, to: nil)
+        return rect.height > 0 && rect.minY >= sight.minY - 1 && rect.maxY <= sight.maxY + 1
+    }
+
+    @Test func expandingATallRecordShowsItsStart() async throws {
+        let list = try await makeList("[1]\n[" + (0..<200).map(String.init).joined(separator: ",") + "]\n[3]\n")
+        list.expand(line: 1)
+        layOut(list)
+        let record = list.expandedRecord(ofLine: 1)!
+        #expect(!record.scrolls)
+        #expect(record.frame.height > list.scrollView.contentSize.height)
+        #expect(try isInSight(NSRange(location: 0, length: 1), of: record, list))
+    }
+
+    @Test func theCaretStaysInSightInATallRecord() async throws {
+        let list = try await makeList()
+        list.expand(line: 1)
+        let record = list.expandedRecord(ofLine: 1)!
+        record.text = tallText(200)
+        layOut(list)
+        let textView = record.editor.textView
+        list.scrollView.window?.makeFirstResponder(textView)
+        let end = (textView.string as NSString).length
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+        textView.doCommand(by: #selector(NSResponder.moveToEndOfDocument(_:)))
+        layOut(list)
+        #expect(try isInSight(NSRange(location: end - 1, length: 1), of: record, list))
+        for _ in 0..<60 { textView.insertNewline(nil) }
+        layOut(list)
+        #expect(try isInSight(NSRange(location: (textView.string as NSString).length - 1, length: 1), of: record, list))
+        textView.doCommand(by: #selector(NSResponder.moveToBeginningOfDocument(_:)))
+        layOut(list)
+        #expect(try isInSight(NSRange(location: 0, length: 1), of: record, list))
+    }
+
+    @Test func aMatchFarDownATallRecordIsShown() async throws {
+        let list = try await makeList()
+        list.expand(line: 1)
+        let record = list.expandedRecord(ofLine: 1)!
+        record.text = tallText(200)
+        layOut(list)
+        let match = (record.text as NSString).range(of: "150")
+        list.reveal(match, in: record)
+        layOut(list)
+        #expect(try isInSight(match, of: record, list))
+    }
+
+    @Test func collapsingATallRecordFromItsEndShowsItsLine() async throws {
+        let numbers = "[" + (0..<200).map(String.init).joined(separator: ",") + "]"
+        let list = try await makeList("[1]\n\(numbers)\n" + (0..<300).map { "[\($0)]" }.joined(separator: "\n") + "\n")
+        list.expand(line: 1)
+        let record = list.expandedRecord(ofLine: 1)!
+        layOut(list)
+        let textView = record.editor.textView
+        list.scrollView.window?.makeFirstResponder(textView)
+        textView.doCommand(by: #selector(NSResponder.moveToEndOfDocument(_:)))
+        layOut(list)
+        textView.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+        layOut(list)
+        #expect(list.expandedRecord(ofLine: 1) == nil)
+        #expect(list.tableView.visibleRect.intersects(list.tableView.rect(ofRow: 1)))
+    }
+
+    @Test func pageKeysInATallRecordScrollTheList() async throws {
+        let list = try await makeList()
+        list.expand(line: 1)
+        let record = list.expandedRecord(ofLine: 1)!
+        record.text = tallText(200)
+        layOut(list)
+        let clip = list.scrollView.contentView
+        let top = clip.bounds.minY
+        record.editor.textView.doCommand(by: #selector(NSResponder.scrollPageDown(_:)))
+        #expect(clip.bounds.minY > top + clip.bounds.height / 2)
+        record.editor.textView.doCommand(by: #selector(NSResponder.scrollPageUp(_:)))
+        #expect(clip.bounds.minY <= top)
+    }
+
+    @Test func aTallRecordStillScrollsSidewaysWithoutWrapping() async throws {
+        let list = try await makeList()
+        list.wrapsLines = false
+        list.expand(line: 1)
+        let record = list.expandedRecord(ofLine: 1)!
+        record.text = "[\n  \"" + String(repeating: "long ", count: 400) + "\"," + tallText(200).dropFirst()
+        layOut(list)
+        try await Task.sleep(for: .milliseconds(100))   // the text view widens a moment later
+        layOut(list)
+        let scroll = try #require(record.editor.scrollView as? RecordScrollView)
+        #expect(scroll.hasHorizontalScroller && !scroll.hasVerticalScroller)
+        #expect(scroll.passesOn(dx: 10, dy: 1) == false)
+        #expect(scroll.passesOn(dx: 1, dy: 10) == true)
+        // Without the long line, there is nothing to scroll to.
+        record.text = tallText(200)
+        try await Task.sleep(for: .milliseconds(100))
+        layOut(list)
+        #expect(scroll.passesOn(dx: 10, dy: 1) == true)
+    }
+
+    @Test func onlyARecordOfMoreThanTheMostRowsScrolls() async throws {
         let list = try await makeList()
         list.expand(line: 1)
         let record = list.expandedRecord(ofLine: 1)!
         #expect(!record.scrolls)
         #expect(!record.editor.scrollView.hasVerticalScroller)
-        record.text = "[\n" + (0..<200).map { "  \($0)," }.joined(separator: "\n") + "\n  0\n]"
+        record.text = tallText(200)
+        #expect(!record.scrolls)
+        #expect(!record.editor.scrollView.hasVerticalScroller)
+        record.text = tallText(RecordListView.mostRecordRows * 2)
+        #expect(list.rows.expansion(ofLine: 1)!.rows == RecordListView.mostRecordRows)
         #expect(record.scrolls)
         #expect(record.editor.scrollView.hasVerticalScroller)
     }
