@@ -11,7 +11,7 @@ A plain text editor for the Mac that saves as you type.
 
 ## Features
 
-- **Never save by hand.** Files save as you type. New documents are kept as drafts until you give them a place, and drafts reopen as tabs the next time you start Plainview.
+- **Never save by hand.** Files save as you type. New documents are kept as drafts until you give them a place, and drafts reopen as tabs the next time you start Plainview. A draft is named after its first line; double-click its tab or title to give it another name.
 - **JSON, JSONL and YAML.** Colors, collapsible sections, error checking, formatting and sorting by key. You can also convert between JSON and YAML. In JSONL files, expand up to 10 records at a time to read and edit them as indented JSON; they're saved as one line each.
 - **CSV and TSV.** Colors, error checking and Format, which quotes only what needs it. Expand up to 10 rows at a time to read and edit them with each value next to its column's name; they're saved as rows again. Plainview notices semicolon and pipe files, and you can choose any separator in the status bar or under View > Separator, turn off View > First Row Is Header, or rewrite the file with another separator using View > Convert Separator To…. Plainview remembers these settings for each file. CSV and TSV files over 5 MB open as a list with one row per CSV row, like large JSONL files: a line break inside a quoted field shows as ↵, and line numbers match the file.
 - **Formatting that keeps your work.** YAML comments stay, JSON numbers keep every digit, and each format is a single undo step.

@@ -3,7 +3,7 @@ import AppKit
 /// Opens any file as a `Document` and manages drafts.
 public final class DocumentController: NSDocumentController {
     public let drafts: DraftStore
-    private var lastDeleted: URL?
+    private var lastDeleted: (trashed: URL, name: String?)?
     /// The empty draft made because nothing else was open. Opening a file replaces it while it is still empty.
     private weak var launchDraft: Document?
 
@@ -126,18 +126,21 @@ public final class DocumentController: NSDocumentController {
             }
             document.close()
             if FileManager.default.fileExists(atPath: url.path) {
-                do { lastDeleted = try drafts.trash(url) } catch { presentError(error) }
+                let name = drafts.customName(of: url)
+                do { lastDeleted = try drafts.trash(url).map { ($0, name) } } catch { presentError(error) }
             }
             completion?()
         }
     }
 
-    public var canRestoreDraft: Bool { lastDeleted.map { FileManager.default.fileExists(atPath: $0.path) } ?? false }
+    public var canRestoreDraft: Bool { lastDeleted.map { FileManager.default.fileExists(atPath: $0.trashed.path) } ?? false }
 
     @discardableResult
     public func restoreDeletedDraft(display: Bool = true) throws -> Document? {
-        guard let trashed = lastDeleted else { return nil }
-        let document = try openDraft(drafts.restore(trashed), display: display)
+        guard let (trashed, name) = lastDeleted else { return nil }
+        let url = try drafts.restore(trashed)
+        if let name { try? drafts.setCustomName(name, of: url) }
+        let document = try openDraft(url, display: display)
         lastDeleted = nil
         replaceLaunchDraft(with: document)
         return document

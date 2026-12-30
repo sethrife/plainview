@@ -8,6 +8,22 @@ import PlainviewApp
     #expect(DraftStore.name(for: String(repeating: "a", count: 90)).count == 40)
 }
 
+@Test func aDraftKeepsTheNameItIsGiven() throws {
+    let folder = URL.temporaryDirectory.appending(path: "plainview-store-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let store = DraftStore(directory: folder)
+    let url = try store.create()
+    try Data("first line".utf8).write(to: url)
+    try store.setType("json", of: url)
+    #expect(store.name(of: url) == "first line")
+    try store.setCustomName("Mine", of: url)
+    #expect(DraftStore(directory: folder).name(of: url) == "Mine")
+    #expect(store.type(of: url) == "json")
+    #expect(store.all().count == 1)
+    try store.setCustomName(nil, of: url)
+    #expect(store.name(of: url) == "first line")
+}
+
 @Test func draftFilesAreCreatedListedAndRecognized() throws {
     let folder = URL.temporaryDirectory.appending(path: "plainview-store-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: folder) }

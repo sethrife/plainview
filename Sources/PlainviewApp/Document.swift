@@ -155,7 +155,7 @@ public final class Document: NSDocument {
 
     public var isPlainviewDraft: Bool { drafts.contains(fileURL) }
 
-    /// A draft is named after its first line. AppKit also reads and sets this from a background queue while saving.
+    /// A draft has the name the user gave it, or its first line. AppKit also reads and sets this from a background queue while saving.
     /// There the text can't be read, so the name comes from the file, and setting it waits for the main thread.
     public nonisolated override var displayName: String! {
         get {
@@ -171,8 +171,35 @@ public final class Document: NSDocument {
         }
     }
 
-    private var draftName: String? {
-        isPlainviewDraft ? DraftStore.name(for: linesPrefix ?? textPrefixSource?(4096) ?? String(text.prefix(4096))) : nil
+    private var draftName: String? { isPlainviewDraft ? customName ?? automaticName : nil }
+    /// The name the user gave the draft, if any.
+    private var customName: String?
+    /// The draft's first line, its name unless the user gives it one.
+    var automaticName: String { DraftStore.name(for: linesPrefix ?? textPrefixSource?(4096) ?? String(text.prefix(4096))) }
+    /// The name to start from when renaming the draft: none for one still untitled.
+    var nameToEdit: String { customName ?? (isEmptyNow ? "" : automaticName) }
+
+    /// Names the draft. An empty name, or the first line as it is, names it after its first line, now and as it changes.
+    func setDraftName(_ name: String) {
+        guard isPlainviewDraft, let fileURL else { return }
+        let name = name.split(whereSeparator: \.isNewline).joined(separator: " ").trimmingCharacters(in: .whitespaces)
+        let custom = name.isEmpty || (customName == nil && name == automaticName) ? nil : name
+        guard custom != customName else { return }
+        do { try drafts.setCustomName(custom, of: fileURL) } catch {
+            presentError(error)
+            return
+        }
+        customName = custom
+        for controller in windowControllers { controller.synchronizeWindowTitleWithDocumentName() }
+    }
+
+    /// File > Rename…. AppKit would rename the draft's own file, whose name is never shown.
+    @IBAction public override func rename(_ sender: Any?) {
+        if isPlainviewDraft, let window = windowControllers.first as? DocumentWindowController {
+            window.renameDraft()
+        } else {
+            super.rename(sender)
+        }
     }
 
     /// In line mode, about the first 4,096 bytes of the lines, with their changes (`LineEdits.textPrefix(in:)`).
@@ -381,7 +408,10 @@ public final class Document: NSDocument {
     }
 
     private func fileURLDidChange() {
-        if let fileURL, isPlainviewDraft { chosenType = drafts.type(of: fileURL) }
+        if let fileURL, isPlainviewDraft {
+            chosenType = drafts.type(of: fileURL)
+            customName = drafts.customName(of: fileURL)
+        }
         onTypeChange?()
     }
 

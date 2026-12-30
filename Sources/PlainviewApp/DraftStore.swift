@@ -40,29 +40,41 @@ public struct DraftStore: Sendable {
         return line.map { String($0.prefix(40)) } ?? "Untitled"
     }
 
-    /// Reads only the start of the file.
+    /// The name the user gave the draft, or its first line. Reads only the start of the file.
     public func name(of url: URL) -> String {
+        if let name = customName(of: url) { return name }
         guard let handle = try? FileHandle(forReadingFrom: url) else { return "Untitled" }
         defer { try? handle.close() }
         let data = (try? handle.read(upToCount: 4096)) ?? Data()
         return Self.name(for: String(decoding: data, as: UTF8.self))
     }
 
-    // MARK: File types chosen for drafts
+    // MARK: Names and file types chosen for drafts
 
     private var typesURL: URL { directory.appending(path: "Types.plist") }
+    private var namesURL: URL { directory.appending(path: "Names.plist") }
+
+    /// The name the user gave a draft, if any.
+    public func customName(of url: URL) -> String? { values(in: namesURL)[url.lastPathComponent] }
+
+    /// Names a draft, or with nil, names it after its first line again.
+    public func setCustomName(_ name: String?, of url: URL) throws { try set(name, of: url, in: namesURL) }
 
     /// The bundle id chosen for a draft, if any.
-    public func type(of url: URL) -> String? { types()[url.lastPathComponent] }
+    public func type(of url: URL) -> String? { values(in: typesURL)[url.lastPathComponent] }
 
-    public func setType(_ id: String?, of url: URL) throws {
-        var types = types().filter { FileManager.default.fileExists(atPath: directory.appending(path: $0.key).path) }
-        types[url.lastPathComponent] = id
-        try PropertyListEncoder().encode(types).write(to: typesURL, options: .atomic)
+    public func setType(_ id: String?, of url: URL) throws { try set(id, of: url, in: typesURL) }
+
+    /// Sets a draft's value in a file of them, leaving out those of drafts that are gone.
+    private func set(_ value: String?, of url: URL, in file: URL) throws {
+        var values = values(in: file).filter { FileManager.default.fileExists(atPath: directory.appending(path: $0.key).path) }
+        values[url.lastPathComponent] = value
+        try PropertyListEncoder().encode(values).write(to: file, options: .atomic)
     }
 
-    private func types() -> [String: String] {
-        guard let data = try? Data(contentsOf: typesURL) else { return [:] }
+    /// Values by the draft's file name.
+    private func values(in file: URL) -> [String: String] {
+        guard let data = try? Data(contentsOf: file) else { return [:] }
         return (try? PropertyListDecoder().decode([String: String].self, from: data)) ?? [:]
     }
 

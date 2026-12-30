@@ -31,7 +31,7 @@ In **line mode**, a file is never held as text. `LineList` knows where each row 
 | Type | Files |
 |---|---|
 | `Document` | reading, saving, changes on disk. `SeparatorSettings.swift`: how a CSV file is read, and when that is written to it |
-| `DocumentWindowController` | surfaces and types. `+Commands`: menus and when they are on. `+Checking`: problems. `+Closing`: closing the only document. `+LineChanges`, `+LineWork`, `+Records`, `+Separator`: the record list's undo steps |
+| `DocumentWindowController` | surfaces and types. `+Commands`: menus and when they are on. `+Checking`: problems. `+Closing`: closing the only document. `+Renaming`: naming a draft. `+LineChanges`, `+LineWork`, `+Records`, `+Separator`: the record list's undo steps |
 | `RecordListView` | rows, scanning, selection. `+Find`, `+Sideways`, `+Copying`, `+Records` (expanded records). `RecordTable`, `RecordRow`, `RowTextView`: its views |
 | `RecordEditor` | expanded records in the editor; `ExpandedRecordView` is the list's |
 
