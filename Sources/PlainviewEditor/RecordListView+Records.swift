@@ -268,6 +268,10 @@ extension RecordListView {
             guard let self, !isClosed else { return }
             tableView.onFind?(action)
         }
+        record.onScroll = { [weak self, weak record] scroll in
+            guard let self, let record, !isClosed, records[record.line] === record else { return }
+            self.scroll(scroll, for: record)
+        }
         record.onFoldChange = { [weak self, weak record] in
             guard let self, let record, !isClosed, records[record.line] === record else { return }
             resize(record)
@@ -319,6 +323,7 @@ extension RecordListView {
         record.onEscape = nil
         record.onFocus = nil
         record.onFind = nil
+        record.onScroll = nil
         record.onFoldChange = nil
         record.validation?.cancel()
         record.validation = nil
@@ -494,15 +499,19 @@ extension RecordListView {
 
     // MARK: Rows and layout
 
-    /// Rows for the record's text, at least 1, and at most about two-thirds of the window, past which it scrolls.
-    /// Tells the record whether it scrolls.
+    /// The most rows a record takes, past which it scrolls: only so that a huge one can't lay out all its text at once.
+    static let mostRecordRows = 5_000
+
+    /// Rows for the record's whole text, at least 1, so the list scrolls up and down rather than the record, up to
+    /// `mostRecordRows`. Tells the record whether it scrolls.
     private func rowCount(for record: ExpandedRecordView) -> Int {
         let height = tableView.rowHeight
-        let most = max(3, Int(scrollView.contentSize.height * 2 / 3 / height))
+        let most = Self.mostRecordRows
         // Laid out only to just past the most rows.
         let needed = record.contentHeight(upTo: CGFloat(most) * height + 1)
         let count = max(1, min(Int(ceil(needed / height)), most))
         record.scrolls = needed > CGFloat(count) * height
+        record.fitWidth()
         return count
     }
 
@@ -573,7 +582,34 @@ extension RecordListView {
         // Up and down only: the record is always in sight sideways.
         rect.origin.x = tableView.visibleRect.minX
         rect.size.width = tableView.visibleRect.width
+        // The start of a record taller than the window.
+        rect.size.height = min(rect.height, tableView.visibleRect.height)
         tableView.scrollToVisible(rect)
+    }
+
+    /// Scrolls the list up or down for a record, never sideways.
+    private func scroll(_ scroll: RecordScroll, for record: ExpandedRecordView) {
+        let clip = scrollView.contentView
+        let x = clip.bounds.minX
+        switch scroll {
+        case .to(let part):
+            // The record may have just grown, with the table's own height to follow.
+            tableView.layoutSubtreeIfNeeded()
+            var rect = tableView.convert(part, from: record.editor.textView)
+            rect.origin.x = tableView.visibleRect.minX
+            rect.size.width = tableView.visibleRect.width
+            tableView.scrollToVisible(rect)
+        case .page(let down):
+            let page = tableView.visibleRect.height - scrollView.verticalPageScroll
+            var rect = tableView.visibleRect.offsetBy(dx: 0, dy: down ? page : -page)
+            rect = rect.intersection(tableView.bounds)
+            if !rect.isEmpty { tableView.scrollToVisible(rect) }
+        case .drag(let event):
+            clip.autoscroll(with: event)
+        }
+        guard clip.bounds.minX != x else { return }
+        clip.scroll(to: NSPoint(x: x, y: clip.bounds.minY))
+        scrollView.reflectScrolledClipView(clip)
     }
 
     // MARK: Find

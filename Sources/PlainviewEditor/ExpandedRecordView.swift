@@ -49,6 +49,11 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
         get { (editor.textView as? RecordTextView)?.onFind }
         set { (editor.textView as? RecordTextView)?.onFind = newValue }
     }
+    /// Scrolling up or down that the record leaves to the list, as it shows all its text.
+    var onScroll: ((RecordScroll) -> Void)? {
+        get { (editor.textView as? RecordTextView)?.onScroll }
+        set { (editor.textView as? RecordTextView)?.onScroll = newValue }
+    }
 
     init(line: Int, fileLine: Int? = nil, original: String, text: String, isChanged: Bool, context: RecordContext = .none,
          grammar: Grammar?, tokenizer: (any Tokenizer)? = nil, font: NSFont, indentWidth: Int?) {
@@ -142,6 +147,9 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
         }
     }
 
+    /// Where the longest line laid out by `contentHeight(upTo:)` ends, in the text container.
+    private var longestLine: CGFloat = 0
+
     /// The height the text needs at the record's width, in points, with the border. Only the text up to `limit` is
     /// laid out, so a long record costs no more than what fits: past it, the height is somewhere over `limit`.
     func contentHeight(upTo limit: CGFloat = .greatestFiniteMagnitude) -> CGFloat {
@@ -152,12 +160,34 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
         let extra = textView.textContainerInset.height * 2 + Self.inset * 2 + scroller
         guard let layoutManager = textView.textLayoutManager else { return ceil(textView.intrinsicContentSize.height + extra) }
         var bottom: CGFloat = 0
+        var right: CGFloat = 0
+        defer { longestLine = right }
         layoutManager.enumerateTextLayoutFragments(from: layoutManager.documentRange.location,
                                                    options: [.ensuresLayout, .ensuresExtraLineFragment]) { fragment in
             bottom = max(bottom, fragment.layoutFragmentFrame.maxY)
+            for line in fragment.textLineFragments {
+                right = max(right, fragment.layoutFragmentFrame.minX + line.typographicBounds.maxX)
+            }
             return bottom + extra <= limit
         }
         return ceil(bottom + extra)
+    }
+
+    /// Makes the text view as wide as its longest line when lines don't wrap, so it scrolls sideways. AppKit does this
+    /// only for text that is about as tall as the window, not for a tall record shown whole. After `contentHeight(upTo:)`,
+    /// which lays the text out.
+    func fitWidth() {
+        guard let textView = editor.textView as? RecordTextView else { return }
+        guard !wrapsLines, !scrolls else {
+            textView.fittedWidth = nil
+            return
+        }
+        let insets = editor.scrollView.contentView.contentInsets
+        let room = editor.scrollView.contentSize.width - insets.left - insets.right
+        let width = max(room, ceil(longestLine + textView.textContainerInset.width * 2
+                                   + (textView.textContainer?.lineFragmentPadding ?? 0)))
+        textView.fittedWidth = width
+        if textView.frame.width != width { textView.setFrameSize(NSSize(width: width, height: textView.frame.height)) }
     }
 
     private func controllerChanged() {
@@ -181,6 +211,7 @@ public final class ExpandedRecordView: NSView, NSTextViewDelegate {
     var wrapsLines = true {
         didSet {
             guard wrapsLines != oldValue else { return }
+            (editor.textView as? RecordTextView)?.fittedWidth = nil
             setWrapping(wrapsLines, of: editor.textView, in: editor.scrollView)
             editor.scrollView.horizontalScrollElasticity = wrapsLines ? .none : .automatic
         }
@@ -265,10 +296,74 @@ final class RecordScrollView: NSScrollView {
     }
 }
 
+/// How a record asks the list to scroll up or down.
+enum RecordScroll {
+    /// Until this part of the record's text view is in sight.
+    case to(NSRect)
+    /// A page up or down.
+    case page(down: Bool)
+    /// As a drag that selects text goes past the window's edge.
+    case drag(NSEvent)
+}
+
 /// An expanded record's text view. Find, Find Next and Find Previous go to the list's find bar, which also searches
-/// the records, rather than to a find bar inside the record.
+/// the records, rather than to a find bar inside the record. Scrolling up and down also goes to the list, as the record
+/// shows all its text: without that, the caret would leave the window.
 final class RecordTextView: NSTextView {
     var onFind: ((NSTextFinder.Action) -> Void)?
+    var onScroll: ((RecordScroll) -> Void)?
+    /// The width of the longest line, which the view keeps while lines don't wrap: AppKit otherwise sets it back.
+    var fittedWidth: CGFloat?
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(NSSize(width: fittedWidth ?? newSize.width, height: newSize.height))
+    }
+
+    /// AppKit calls this with the end of the selection that moves, after typing and after moving the caret.
+    override func scrollRangeToVisible(_ range: NSRange) {
+        super.scrollRangeToVisible(range)
+        guard let onScroll, let rect = firstLineRect(of: range) else { return }
+        onScroll(.to(rect))
+    }
+
+    /// Where a range's first line is in the view, in sight or not: `firstRect(forCharacterRange:actualRange:)` gives
+    /// nothing for text out of sight.
+    private func firstLineRect(of range: NSRange) -> NSRect? {
+        guard let layout = textLayoutManager, let content = layout.textContentManager,
+              let start = content.location(content.documentRange.location, offsetBy: range.location),
+              let end = content.location(start, offsetBy: range.length),
+              let textRange = NSTextRange(location: start, end: end) else { return nil }
+        layout.ensureLayout(for: textRange)
+        var found: NSRect?
+        layout.enumerateTextSegments(in: textRange, type: .standard, options: []) { _, rect, _, _ in
+            found = rect
+            return false
+        }
+        return found?.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+    }
+
+    /// Whether the record scrolls its own text up and down, being taller than its rows.
+    private var scrollsItself: Bool { enclosingScrollView?.hasVerticalScroller == true }
+
+    override func scrollPageUp(_ sender: Any?) { page(down: false) { super.scrollPageUp(sender) } }
+    override func scrollPageDown(_ sender: Any?) { page(down: true) { super.scrollPageDown(sender) } }
+    override func pageUp(_ sender: Any?) { page(down: false) { super.pageUp(sender) } }
+    override func pageDown(_ sender: Any?) { page(down: true) { super.pageDown(sender) } }
+
+    private func page(down: Bool, itself: () -> Void) {
+        if let onScroll, !scrollsItself { onScroll(.page(down: down)) } else { itself() }
+    }
+
+    override func scrollToBeginningOfDocument(_ sender: Any?) { scrollRangeToVisible(NSRange(location: 0, length: 0)) }
+    override func scrollToEndOfDocument(_ sender: Any?) {
+        scrollRangeToVisible(NSRange(location: (string as NSString).length, length: 0))
+    }
+
+    override func autoscroll(with event: NSEvent) -> Bool {
+        let scrolled = super.autoscroll(with: event)
+        onScroll?(.drag(event))
+        return scrolled
+    }
 
     private func listAction(_ item: NSValidatedUserInterfaceItem) -> NSTextFinder.Action? {
         guard onFind != nil, item.action == #selector(performTextFinderAction(_:)),

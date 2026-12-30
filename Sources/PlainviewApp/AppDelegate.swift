@@ -5,6 +5,7 @@ import Observation
 public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var controller: DocumentController!
     private var menu: MainMenu!
+    private let renamer = DraftRenamer()
     private var settingsWindow: SettingsWindowController?
 
     public func applicationWillFinishLaunching(_ notification: Notification) {
