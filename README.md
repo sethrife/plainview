@@ -19,7 +19,7 @@ A plain text editor for the Mac that saves as you type.
 
 ## Install
 
-Plainview needs macOS 26 or later, on Apple silicon or Intel.
+Plainview needs macOS 26 or later and a Mac with Apple silicon. For an Intel Mac, use [0.8.5](../../releases/tag/v0.8.5), the last version that supports them.
 
 Download the disk image from [Releases](../../releases), open it, and drag Plainview to Applications.
 
