@@ -90,6 +90,49 @@ private final class Fixture {
         fixture.window.orderOut(nil)
     }
 
+    /// Without a flash of black. Nothing here waits, so the parse in the background can't be done yet.
+    @Test func aRecordInALongFileIsColoredAtOnce() async throws {
+        let fixture = Fixture()
+        fixture.editor.controller.immediateParseLimit = 10
+        fixture.window.orderFrontRegardless()
+        #expect(try await isShown("\"b\"", as: .key, in: fixture))
+        func shows(_ string: String, as kind: TokenKind) -> Bool {
+            fixture.window.displayIfNeeded()
+            fixture.textView.textLayoutManager?.textViewportLayoutController.layoutViewport()
+            return shownColor(of: string, in: fixture.textView) == TokenColors.color(for: kind)
+        }
+        fixture.records.toggle(line: 1)
+        #expect(fixture.textView.string == expandedSample)
+        #expect(shows("\"b\"", as: .key))
+        #expect(shows("2\n", as: .number))
+        // Another record, and edits before and in the first, all before the parse.
+        fixture.records.toggle(line: 8)
+        #expect(fixture.textView.string.contains("\n  \"c\": 3\n}"))
+        #expect(shows("\"c\"", as: .key))
+        #expect(shows("3\n", as: .number))
+        fixture.type(" ", at: 1)
+        fixture.type(" ", at: fixture.offset(of: "2\n"))
+        #expect(shows("\"b\"", as: .key))
+        #expect(shows("2\n", as: .number))
+        #expect(shows("\"c\"", as: .key))
+        // Once parsed, as before; then collapsing, undo and redo.
+        #expect(try await isShown("2\n", as: .number, in: fixture))
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(shows("2\n", as: .number))
+        fixture.records.toggle(line: 8)
+        #expect(shows("\"c\"", as: .key))
+        fixture.endEvent()
+        try await Task.sleep(for: .milliseconds(300))
+        fixture.undo.undo()
+        #expect(fixture.textView.string.contains("\n  \"c\""))
+        #expect(shows("\"c\"", as: .key))
+        try await Task.sleep(for: .milliseconds(300))
+        fixture.undo.redo()
+        #expect(!fixture.textView.string.contains("\n  \"c\""))
+        #expect(shows("\"c\"", as: .key))
+        fixture.window.orderOut(nil)
+    }
+
     /// As Format does, with another edit before the first is parsed.
     @Test func replacingTheTextKeepsTheColorsInALongFile() async throws {
         let fixture = Fixture()
