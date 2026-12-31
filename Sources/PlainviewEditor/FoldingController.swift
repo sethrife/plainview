@@ -51,6 +51,7 @@ public final class FoldingController: NSObject {
             if tree != nil, grammar == nil, tokenizer != nil { refresh(NSRange(location: 0, length: lines.length)) }
             tree = nil
             unparsedRange = nil
+            parsedAlone = []
             if grammar != nil { plainTokens = [] }
             state.setFolds([])
             parse(text: textView.string, afterEdit: false)
@@ -103,6 +104,11 @@ public final class FoldingController: NSObject {
     /// tree's tokens, so it is drawn again even where the new tree has the same structure, as after an edit of white
     /// space: Tree-sitter doesn't count that as a change.
     private var unparsedRange: NSRange?
+    /// Whole lines put in since `tree` was parsed, such as an expanded record, each parsed by itself: their colors until
+    /// the parse in the background is done, so they are never black meanwhile.
+    private var parsedAlone: [(range: NSRange, tree: SyntaxTree)] = []
+    /// The longest lines parsed by themselves, and the most at a time, as each is parsed at once.
+    private static let aloneParseLimit = 100_000, mostParsedAlone = 10
     private let layoutManager: NSTextLayoutManager
     private let contentStorage: NSTextContentStorage
 
@@ -203,6 +209,7 @@ public final class FoldingController: NSObject {
         if let changed { refresh(changed) }
         if let unparsedRange { refresh(unparsedRange) }
         unparsedRange = nil
+        parsedAlone = []
         if state.hiddenRanges != hiddenBefore { refresh(NSRange(location: 0, length: lines.length)) }
         onChange?()
     }
@@ -267,6 +274,37 @@ public final class FoldingController: NSObject {
             low += 1
         }
         return found
+    }
+
+    /// The tokens of lines parsed by themselves that overlap `range`, or nil when there are none.
+    private func tokensParsedAlone(in range: NSRange) -> [Token]? {
+        guard let (whole, tree) = parsedAlone.last(where: { NSIntersectionRange($0.range, range).length > 0 }) else { return nil }
+        let part = NSIntersectionRange(whole, range)
+        return tree.tokens(in: NSRange(location: part.location - whole.location, length: part.length)).map {
+            Token(range: NSRange(location: $0.range.location + whole.location, length: $0.range.length), kind: $0.kind)
+        }
+    }
+
+    /// Follows an edit, and parses the text it put in by itself when that is whole lines.
+    private func parseAlone(_ editedRange: NSRange, delta: Int, in text: NSString, grammar: Grammar) {
+        let oldEnd = NSMaxRange(editedRange) - delta
+        parsedAlone = parsedAlone.compactMap { range, tree in
+            if editedRange.location >= NSMaxRange(range) { return (range, tree) }
+            if oldEnd <= range.location { return (NSRange(location: range.location + delta, length: range.length), tree) }
+            // An edit past either end leaves nothing sure.
+            guard editedRange.location >= range.location, oldEnd <= NSMaxRange(range) else { return nil }
+            let inside = NSRange(location: editedRange.location - range.location, length: editedRange.length)
+            return (NSRange(location: range.location, length: range.length + delta), tree.edited(inside, delta: delta))
+        }
+        guard editedRange.length > 1, editedRange.length <= Self.aloneParseLimit else { return }
+        func isLineBreak(_ index: Int) -> Bool { [0x0A, 0x0D].contains(text.character(at: index)) }
+        let end = NSMaxRange(editedRange)
+        guard editedRange.location == 0 || isLineBreak(editedRange.location - 1),
+              end == text.length || isLineBreak(end) || isLineBreak(end - 1),
+              let tree = SyntaxTree.parse(text.substring(with: editedRange), grammar: grammar) else { return }
+        parsedAlone.removeAll { NSIntersectionRange($0.range, editedRange).length > 0 }
+        if parsedAlone.count == Self.mostParsedAlone { parsedAlone.removeFirst() }
+        parsedAlone.append((editedRange, tree))
     }
 
     /// Redraws a range once the current edit has finished.
@@ -340,7 +378,7 @@ extension FoldingController: @MainActor NSTextContentStorageDelegate {
         _ textContentStorage: NSTextContentStorage, textParagraphWith range: NSRange
     ) -> NSTextParagraph? {
         guard let storage = textContentStorage.textStorage, range.length > 0 else { return nil }
-        let tokens = tree?.tokens(in: range) ?? plainTokens(in: range)
+        let tokens = tokensParsedAlone(in: range) ?? tree?.tokens(in: range) ?? plainTokens(in: range)
         let problems = diagnostics.filter { NSIntersectionRange($0.range, range).length > 0 }
         let plain = storage.attributedSubstring(from: range)
         let matches = searchText.map { RowText.matches(of: $0, in: plain.string) } ?? []
@@ -411,7 +449,8 @@ extension FoldingController: @MainActor NSTextStorageDelegate {
         if !hiddenBefore.isEmpty { refresh(NSRange(location: 0, length: lines.length)) }
         tree = tree?.edited(editedRange, delta: delta)
         // A shorter text is parsed below, before TextKit draws the edit.
-        if grammar != nil, lines.length > immediateParseLimit {
+        if let grammar, lines.length > immediateParseLimit {
+            parseAlone(editedRange, delta: delta, in: textStorage.string as NSString, grammar: grammar)
             let start = min(unparsedRange?.location ?? editedRange.location, editedRange.location)
             let end = max(unparsedRange.map { NSMaxRange($0) + delta } ?? 0, NSMaxRange(editedRange))
             unparsedRange = NSRange(location: start, length: end - start)
