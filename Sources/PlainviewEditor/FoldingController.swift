@@ -50,6 +50,7 @@ public final class FoldingController: NSObject {
             // Without a grammar, the tokenizer's colors replace the old tree's everywhere.
             if tree != nil, grammar == nil, tokenizer != nil { refresh(NSRange(location: 0, length: lines.length)) }
             tree = nil
+            unparsedRange = nil
             if grammar != nil { plainTokens = [] }
             state.setFolds([])
             parse(text: textView.string, afterEdit: false)
@@ -98,6 +99,10 @@ public final class FoldingController: NSObject {
     private var editCount = 0
     private var parseTask: Task<Void, Never>?
     private var staleRange: NSRange?
+    /// The text edited since `tree` was parsed, while it waits for a parse in the background. It was drawn with the old
+    /// tree's tokens, so it is drawn again even where the new tree has the same structure, as after an edit of white
+    /// space: Tree-sitter doesn't count that as a change.
+    private var unparsedRange: NSRange?
     private let layoutManager: NSTextLayoutManager
     private let contentStorage: NSTextContentStorage
 
@@ -196,6 +201,8 @@ public final class FoldingController: NSObject {
         tree = new
         state.setFolds(folds)
         if let changed { refresh(changed) }
+        if let unparsedRange { refresh(unparsedRange) }
+        unparsedRange = nil
         if state.hiddenRanges != hiddenBefore { refresh(NSRange(location: 0, length: lines.length)) }
         onChange?()
     }
@@ -403,6 +410,12 @@ extension FoldingController: @MainActor NSTextStorageDelegate {
         state.applyEdit(editedRange: editedRange, delta: delta, lineDelta: lines.count - linesBefore)
         if !hiddenBefore.isEmpty { refresh(NSRange(location: 0, length: lines.length)) }
         tree = tree?.edited(editedRange, delta: delta)
+        // A shorter text is parsed below, before TextKit draws the edit.
+        if grammar != nil, lines.length > immediateParseLimit {
+            let start = min(unparsedRange?.location ?? editedRange.location, editedRange.location)
+            let end = max(unparsedRange.map { NSMaxRange($0) + delta } ?? 0, NSMaxRange(editedRange))
+            unparsedRange = NSRange(location: start, length: end - start)
+        }
         if !plainTokens.isEmpty { movePlainTokens(by: editedRange, delta: delta, in: textStorage.string as NSString) }
         if grammar != nil || tokenizer != nil {
             let text = lines.length <= immediateParseLimit ? textStorage.string : ""

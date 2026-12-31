@@ -47,6 +47,61 @@ private final class Fixture {
 }
 
 @MainActor @Suite(.serialized) struct RecordEditorTests {
+    /// The color `string` is laid out with, or nil when it isn't laid out. What is on screen, not what a new layout would
+    /// give, as text that isn't laid out again keeps its old colors.
+    private func shownColor(of string: String, in textView: NSTextView) -> NSColor? {
+        guard let layout = textView.textLayoutManager, let content = layout.textContentManager else { return nil }
+        let target = (textView.string as NSString).range(of: string).location
+        var color: NSColor?
+        layout.enumerateTextLayoutFragments(from: layout.documentRange.location, options: []) { fragment in
+            let start = content.offset(from: layout.documentRange.location, to: fragment.rangeInElement.location)
+            guard start <= target else { return false }
+            guard let line = fragment.textLineFragments.first, target - start < line.attributedString.length else { return true }
+            color = line.attributedString.attribute(.foregroundColor, at: target - start, effectiveRange: nil) as? NSColor
+            return true
+        }
+        return color
+    }
+
+    /// Waits until `string` is shown in the color of `kind`, or for 3 seconds.
+    private func isShown(_ string: String, as kind: TokenKind, in fixture: Fixture) async throws -> Bool {
+        for _ in 0..<150 {
+            fixture.window.displayIfNeeded()
+            if shownColor(of: string, in: fixture.textView) == TokenColors.color(for: kind) { return true }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        return false
+    }
+
+    /// In a file long enough to parse in the background. Expanding only adds white space, which the parser doesn't
+    /// count as a change.
+    @Test func expandingAndCollapsingKeepTheColorsInALongFile() async throws {
+        let fixture = Fixture()
+        fixture.editor.controller.immediateParseLimit = 10
+        fixture.window.orderFrontRegardless()
+        #expect(try await isShown("\"b\"", as: .key, in: fixture))
+        fixture.records.toggle(line: 1)
+        #expect(fixture.textView.string == expandedSample)
+        #expect(try await isShown("\"b\"", as: .key, in: fixture))
+        #expect(try await isShown("2\n", as: .number, in: fixture))
+        fixture.records.toggle(line: 1)
+        #expect(fixture.textView.string == sample)
+        #expect(try await isShown("\"b\"", as: .key, in: fixture))
+        fixture.window.orderOut(nil)
+    }
+
+    /// As Format does, with another edit before the first is parsed.
+    @Test func replacingTheTextKeepsTheColorsInALongFile() async throws {
+        let fixture = Fixture()
+        fixture.editor.controller.immediateParseLimit = 10
+        fixture.window.orderFrontRegardless()
+        #expect(try await isShown("\"c\"", as: .key, in: fixture))
+        fixture.records.replaceAll(with: "{ \"a\": 1 }\n{ \"b\": [ 1, 2 ] }\n\n{ \"c\": 3 }\n")
+        fixture.type(" ", at: 1)
+        for key in ["\"a\"", "\"b\"", "\"c\""] { #expect(try await isShown(key, as: .key, in: fixture)) }
+        fixture.window.orderOut(nil)
+    }
+
     @Test func expandingShowsIndentedJSONAndSavesTheOriginalLine() {
         let fixture = Fixture()
         fixture.records.toggle(line: 1)
