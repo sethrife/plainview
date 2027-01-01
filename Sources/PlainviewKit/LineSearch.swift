@@ -11,16 +11,17 @@ public struct LineMatch: Sendable, Equatable {
     }
 }
 
-/// Finds lines of a `LineList`, read through its `LineEdits`, containing a string, ignoring case.
+/// Finds lines of a `LineList`, read through its `LineEdits`, containing what Find looks for.
 public enum LineSearch {
     /// Matching lines of the document, `lines` read through `edits`, in order, at most `limit` of them.
     /// `isCancelled` is asked every 1,000 lines.
-    public static func lines(containing query: String, in lines: LineList, edits: LineEdits = LineEdits(),
+    public static func lines(containing query: FindQuery, in lines: LineList, edits: LineEdits = LineEdits(),
                              limit: Int = 100_000, isCancelled: () -> Bool = { false }) -> [LineMatch] {
-        guard !query.isEmpty, limit > 0 else { return [] }
-        // An ASCII query can only match a line that holds its bytes, ignoring the case of A–Z,
-        // or one of the few letters that fold to ASCII.
-        let folded: [UInt8]? = query.utf8.allSatisfy { $0 < 0x80 } ? query.utf8.map(fold) : nil
+        guard !query.text.isEmpty, limit > 0 else { return [] }
+        // An ASCII query can only match a line that holds its bytes, ignoring the case of A–Z unless it matches case,
+        // or one of the few letters that fold to ASCII, of which some are also the same letter to String, such as "K".
+        let ascii: [UInt8]? = query.text.utf8.allSatisfy { $0 < 0x80 }
+            ? query.text.utf8.map { query.matchesCase ? $0 : fold($0) } : nil
         var found: [LineMatch] = []
         var line = 0   // the document's line
         var isDone = false
@@ -32,7 +33,7 @@ public enum LineSearch {
             switch segment {
             case .text(let text, _):
                 if line % 1000 == 0, isCancelled() { isDone = true; break }
-                if let match = text.range(of: query, options: .caseInsensitive) {
+                if let match = query.firstMatch(in: text) {
                     add(LineMatch(line: line, range: NSRange(match, in: text)))
                 }
                 line += 1
@@ -42,12 +43,12 @@ public enum LineSearch {
                         let at = line + fileLine - range.lowerBound
                         if at % 1000 == 0, isCancelled() { isDone = true; return }
                         let bytes = UnsafeRawBufferPointer(rebasing: raw[list.byteRange(ofLine: fileLine)])
-                        if let folded {
-                            let start = firstIndex(of: folded, in: bytes)
+                        if let ascii {
+                            let start = firstIndex(of: ascii, in: bytes, matchesCase: query.matchesCase, wholeWords: query.wholeWords)
                             if isASCII(bytes) {
                                 // In ASCII a byte is a UTF-16 unit and a character, and only A–Z have another case,
                                 // so the first place the bytes match is String's match.
-                                if let start { add(LineMatch(line: at, range: NSRange(location: start, length: folded.count))) }
+                                if let start { add(LineMatch(line: at, range: NSRange(location: start, length: ascii.count))) }
                                 continue
                             }
                             if start == nil, !mayFoldToASCII(bytes) { continue }
@@ -56,7 +57,7 @@ public enum LineSearch {
                         // and joiners after ASCII, and for letters that fold to more than one, such as ᾳ, ﬆ and Å, even
                         // without marks. The prefilter above is exact for String's.
                         let text = String(decoding: bytes, as: UTF8.self)
-                        if let match = text.range(of: query, options: .caseInsensitive) {
+                        if let match = query.firstMatch(in: text) {
                             add(LineMatch(line: at, range: NSRange(match, in: text)))
                         }
                     }
@@ -67,15 +68,29 @@ public enum LineSearch {
         return found
     }
 
+    /// The same for plain text, ignoring case.
+    public static func lines(containing text: String, in lines: LineList, edits: LineEdits = LineEdits(),
+                             limit: Int = 100_000, isCancelled: () -> Bool = { false }) -> [LineMatch] {
+        self.lines(containing: FindQuery(text), in: lines, edits: edits, limit: limit, isCancelled: isCancelled)
+    }
+
     /// Lowercases A–Z and leaves every other byte alone.
     private static func fold(_ byte: UInt8) -> UInt8 { byte &- 0x41 < 26 ? byte | 0x20 : byte }
 
-    /// Where `bytes` first contain `query`, which is folded, ignoring the case of A–Z, or nil.
-    private static func firstIndex(of query: [UInt8], in bytes: UnsafeRawBufferPointer) -> Int? {
+    /// Where `bytes` first contain `query`, or nil: ignoring the case of A–Z, with `query` folded, unless `matchesCase`,
+    /// and with `wholeWords` only without part of a word next to it, as far as ASCII tells.
+    private static func firstIndex(of query: [UInt8], in bytes: UnsafeRawBufferPointer, matchesCase: Bool,
+                                   wholeWords: Bool) -> Int? {
         guard let base = bytes.baseAddress, bytes.count >= query.count else { return nil }
         let end = bytes.count - query.count + 1   // just after the last place a match can start
         let lower = query[0]
-        let upper = lower &- 0x61 < 26 ? lower ^ 0x20 : lower
+        let upper = !matchesCase && lower &- 0x61 < 26 ? lower ^ 0x20 : lower
+        let startsWord = wholeWords && FindQuery.isWordPart(lower), endsWord = wholeWords && FindQuery.isWordPart(query[query.count - 1])
+        func isWhole(_ start: Int) -> Bool {
+            if startsWord, start > 0, FindQuery.isWordPart(bytes[start - 1]) { return false }
+            let after = start + query.count
+            return !(endsWord && after < bytes.count && FindQuery.isWordPart(bytes[after]))
+        }
         /// The next `byte` at or after `start`, or `end`.
         func next(_ byte: UInt8, from start: Int) -> Int {
             guard start < end, let hit = memchr(base + start, Int32(byte), end - start) else { return end }
@@ -86,8 +101,8 @@ public enum LineSearch {
             let start = min(nextLower, nextUpper)
             guard start < end else { return nil }
             var index = 1
-            while index < query.count, fold(bytes[start + index]) == query[index] { index += 1 }
-            if index == query.count { return start }
+            while index < query.count, (matchesCase ? bytes[start + index] : fold(bytes[start + index])) == query[index] { index += 1 }
+            if index == query.count, isWhole(start) { return start }
             if start == nextLower { nextLower = next(lower, from: start + 1) }
             if start == nextUpper { nextUpper = next(upper, from: start + 1) }
         }

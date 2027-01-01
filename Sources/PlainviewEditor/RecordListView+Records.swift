@@ -247,7 +247,7 @@ extension RecordListView {
                                         font: font, indentWidth: options().tabWidth)
         record.isReadOnly = isReadOnly
         record.wrapsLines = wrapsLines
-        record.editor.controller.searchText = shownQuery
+        record.editor.controller.findQuery = shownQuery
         record.onTextChange = { [weak self, weak record] in
             guard let self, let record else { return }
             textChanged(in: record)
@@ -616,7 +616,7 @@ extension RecordListView {
 
     /// The search's matches, with expanded records matched in their own text instead of their lines'.
     /// A search that stopped at its limit only had lines up to its last match searched.
-    func withRecords(_ found: [LineMatch], query: String, limit: Int) -> [LineMatch] {
+    func withRecords(_ found: [LineMatch], query: FindQuery, limit: Int) -> [LineMatch] {
         guard !records.isEmpty else { return found }
         let searched = found.count >= limit ? found.last?.line ?? -1 : Int.max
         var result = found.filter { records[$0.line] == nil }
@@ -626,9 +626,9 @@ extension RecordListView {
         return result.sorted { $0.line < $1.line }
     }
 
-    private static func match(of query: String, in record: ExpandedRecordView) -> LineMatch? {
+    private static func match(of query: FindQuery, in record: ExpandedRecordView) -> LineMatch? {
         let text = record.text
-        guard let found = text.range(of: query, options: .caseInsensitive) else { return nil }
+        guard let found = query.firstMatch(in: text) else { return nil }
         return LineMatch(line: record.line, range: NSRange(found, in: text))
     }
 

@@ -87,10 +87,10 @@ public final class FoldingController: NSObject {
         }
     }
 
-    /// What Find looks for: every place it is in a paragraph is highlighted, ignoring case. Nil or empty for nothing.
-    public var searchText: String? {
+    /// What Find looks for: every place it is in a paragraph is highlighted. Nil or empty for nothing.
+    public var findQuery: FindQuery? {
         didSet {
-            guard searchText != oldValue else { return }
+            guard findQuery != oldValue else { return }
             // At once, so scrolling to a match after this isn't undone by a later layout.
             relayout(from: 0, to: textView.textStorage?.length ?? 0)
         }
@@ -381,7 +381,7 @@ extension FoldingController: @MainActor NSTextContentStorageDelegate {
         let tokens = tokensParsedAlone(in: range) ?? tree?.tokens(in: range) ?? plainTokens(in: range)
         let problems = diagnostics.filter { NSIntersectionRange($0.range, range).length > 0 }
         let plain = storage.attributedSubstring(from: range)
-        let matches = searchText.map { RowText.matches(of: $0, in: plain.string) } ?? []
+        let matches = findQuery.map { RowText.matches(of: $0, in: plain.string) } ?? []
         guard !tokens.isEmpty || !problems.isEmpty || !matches.isEmpty else { return nil }
 
         let text = NSMutableAttributedString(attributedString: plain)

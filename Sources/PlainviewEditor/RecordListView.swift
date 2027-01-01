@@ -83,10 +83,10 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     }
     /// The query of the last search, while its matches are shown. Typing in a record finds it again there.
     /// Every place it is in the rows and the records is highlighted.
-    var shownQuery: String? {
+    var shownQuery: FindQuery? {
         didSet {
             guard shownQuery != oldValue else { return }
-            for record in records.values { record.editor.controller.searchText = shownQuery }
+            for record in records.values { record.editor.controller.findQuery = shownQuery }
             updateRows()
         }
     }
@@ -167,7 +167,7 @@ public final class RecordListView: NSObject, TextSurface, NSTableViewDataSource,
     static var searchLimit = 100_000
     /// This list's limit instead of `searchLimit`, in tests.
     var findLimit: Int?
-    typealias Searcher = @Sendable (String, LineList, LineEdits, Int, () -> Bool) -> [LineMatch]
+    typealias Searcher = @Sendable (FindQuery, LineList, LineEdits, Int, () -> Bool) -> [LineMatch]
     /// Finds the matching lines, off the main thread. Slowed down in tests.
     var searcher: Searcher = { LineSearch.lines(containing: $0, in: $1, edits: $2, limit: $3, isCancelled: $4) }
 

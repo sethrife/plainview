@@ -647,6 +647,47 @@ import Synchronization
         #expect(list.highlight == nil)
     }
 
+    /// Clicking a button of the find bar searches again, and the highlights and expanded records follow.
+    @Test func matchCaseAndWholeWordSearchAgain() async throws {
+        let list = try makeList("{\"a\":\"Ada\"}\n{\"a\":\"ada\"}\n{\"a\":\"adapt ada\"}\n{\"a\":\"Adapt\"}\n")
+        #expect(await scanned(list))
+        list.expander = JSONLLanguage().recordExpander
+        list.showFind()
+        let bar = list.findBar
+        bar.field.stringValue = "ada"
+        await list.find("ada")
+        #expect(bar.count.stringValue == "4 lines")
+        func click(_ segment: Int) {
+            bar.options.setSelected(!bar.options.isSelected(forSegment: segment), forSegment: segment)
+            bar.options.sendAction(bar.options.action, to: bar.options.target)
+        }
+        click(0)
+        #expect(await eventually { bar.count.stringValue == "2 lines" })
+        #expect(list.matches.map(\.line) == [1, 2])
+        click(1)
+        #expect(await eventually { list.shownQuery == FindQuery("ada", matchesCase: true, wholeWords: true) })
+        #expect(list.matches == [LineMatch(line: 1, range: NSRange(location: 6, length: 3)),
+                                 LineMatch(line: 2, range: NSRange(location: 12, length: 3))])
+        // Expanded, the record's own text is searched the same way.
+        list.expand(line: 2)
+        let record = try #require(list.expandedRecord(ofLine: 2))
+        #expect(record.editor.controller.findQuery == list.shownQuery)
+        record.text = "{\n  \"a\": \"adapt\"\n}"
+        #expect(bar.count.stringValue == "1 line")
+        click(0)
+        #expect(await eventually { list.matches.map(\.line) == [0, 1] })
+        // Kept when the bar is closed and opened again.
+        list.hideFind()
+        list.showFind()
+        #expect(await eventually { list.matches.map(\.line) == [0, 1] })
+        #expect(!bar.matchesCase && bar.wholeWords)
+        // Short names where the full ones don't fit.
+        #expect(bar.options.label(forSegment: 1) == "Whole Word")
+        bar.setFrameSize(NSSize(width: 480, height: 32))
+        #expect(bar.options.label(forSegment: 1) == "Word")
+        #expect(!bar.matchesCase && bar.wholeWords)
+    }
+
     /// A search that takes 300 ms, to close the bar or type while it runs.
     static let slowSearch: RecordListView.Searcher = { query, lines, edits, limit, isCancelled in
         Thread.sleep(forTimeInterval: 0.3)
