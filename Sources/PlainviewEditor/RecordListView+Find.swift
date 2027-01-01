@@ -68,7 +68,7 @@ extension RecordListView {
         tableView.window?.makeFirstResponder(tableView)
     }
 
-    /// Searches every line found so far in the background, then selects the first match at or after the selection.
+    /// Searches every line found so far in the background, as the find bar's buttons say, then selects the first match at or after the selection.
     public func find(_ query: String) async {
         await find(query, movesSelection: true)
     }
@@ -76,10 +76,11 @@ extension RecordListView {
     /// Searches, then selects a match unless `movesSelection` is false, which only updates the matches and the count.
     /// After `movesSelection` false, the highlight moves to the new match on its line, or goes when the line no longer
     /// matches. Matches on lines the list no longer has, as after a save of a file another program changed, are dropped.
-    func find(_ query: String, movesSelection: Bool) async {
+    func find(_ text: String, movesSelection: Bool) async {
+        let query = FindQuery(text, matchesCase: findBar.matchesCase, wholeWords: findBar.wholeWords)
         guard !isClosed else { return }
         searchTask?.cancel()
-        guard !query.isEmpty else {
+        guard !text.isEmpty else {
             searchTask = nil
             matches = []
             shownQuery = nil

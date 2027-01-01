@@ -38,17 +38,9 @@ enum RowText {
         return result
     }
 
-    /// Every place `query` is in `text`, ignoring case, as Find finds it, without overlaps.
-    static func matches(of query: String, in text: String) -> [NSRange] {
-        guard !query.isEmpty else { return [] }
-        var found: [NSRange] = []
-        var start = text.startIndex
-        while start < text.endIndex, let match = text.range(of: query, options: .caseInsensitive, range: start..<text.endIndex),
-              !match.isEmpty {
-            found.append(NSRange(match, in: text))
-            start = match.upperBound
-        }
-        return found
+    /// Every place `query` is in `text`, without overlaps.
+    static func matches(of query: FindQuery, in text: String) -> [NSRange] {
+        query.matches(in: text).map { NSRange($0, in: text) }
     }
 
     /// What marks a match from Find. The find color is yellow in both appearances, so the match is black on it.

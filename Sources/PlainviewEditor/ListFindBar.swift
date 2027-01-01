@@ -1,6 +1,6 @@
 import AppKit
 
-/// The record list's find bar: a search field, how many lines match, Previous, Next and Done.
+/// The record list's find bar: a search field, Match Case and Whole Word, how many lines match, Previous, Next and Done.
 /// The standard find bar only works with text views. It takes Find, Find Next and Find Previous
 /// from the menu while the field has focus.
 @MainActor
@@ -8,7 +8,10 @@ final class ListFindBar: NSView, NSSearchFieldDelegate, NSMenuItemValidation {
     let field = FindField()
     let count = NSTextField(labelWithString: "")
     let steps = NSSegmentedControl()
+    /// Match Case and Whole Word, each on or off.
+    let options = NSSegmentedControl()
     private let done = NSButton(title: "Done", target: nil, action: nil)
+    /// The query, or how to look for it, changed.
     var onChange: ((String) -> Void)?
     var onNext: (() -> Void)?
     var onPrevious: (() -> Void)?
@@ -37,11 +40,20 @@ final class ListFindBar: NSView, NSSearchFieldDelegate, NSMenuItemValidation {
         steps.setToolTip("Next match", forSegment: 1)
         steps.target = self
         steps.action = #selector(step(_:))
+        options.segmentCount = 2
+        options.trackingMode = .selectAny
+        labelOptions(width: frame.width)
+        options.setToolTip("Find only text with the same capital and small letters", forSegment: 0)
+        options.setToolTip("Leave out matches inside longer words", forSegment: 1)
+        options.controlSize = .small
+        options.target = self
+        options.action = #selector(changeOptions(_:))
+        options.setAccessibilityLabel("Find options")
         done.bezelStyle = .push
         done.controlSize = .small
         done.target = self
         done.action = #selector(close(_:))
-        let row = NSStackView(views: [field, count, steps, done])
+        let row = NSStackView(views: [field, options, count, steps, done])
         row.edgeInsets = NSEdgeInsets(top: 4, left: 8, bottom: 4, right: 8)
         row.translatesAutoresizingMaskIntoConstraints = false
         addSubview(row)
@@ -54,6 +66,24 @@ final class ListFindBar: NSView, NSSearchFieldDelegate, NSMenuItemValidation {
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("not supported") }
+
+    /// Shorter names in a narrow window, where the full ones would be cut off.
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        labelOptions(width: newSize.width)
+    }
+
+    private func labelOptions(width: CGFloat) {
+        let names = width < 620 ? ["Aa", "Word"] : ["Match Case", "Whole Word"]
+        for (segment, name) in names.enumerated() where options.label(forSegment: segment) != name {
+            options.setLabel(name, forSegment: segment)
+        }
+    }
+
+    var matchesCase: Bool { options.isSelected(forSegment: 0) }
+    var wholeWords: Bool { options.isSelected(forSegment: 1) }
+
+    @objc private func changeOptions(_ sender: Any?) { onChange?(field.stringValue) }
 
     func controlTextDidChange(_ notification: Notification) { onChange?(field.stringValue) }
 
